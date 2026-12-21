@@ -49,6 +49,11 @@ pub fn default_lexicon_candidates() -> Vec<PathBuf> {
         out.push(Path::new(&home).join(".local/share/norma/norma_lexicon_v3.nlx"));
     }
     out.push(PathBuf::from(".local_cache/norma_lexicon_v3.nlx"));
-    out.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local_cache/norma_lexicon_v3.nlx"));
+    // A distributed binary must not search the packager's source checkout.
+    if option_env!("NORMA_DISTRIBUTION").is_none() {
+        out.push(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local_cache/norma_lexicon_v3.nlx"),
+        );
+    }
     out
 }

@@ -13,6 +13,12 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 
 **[源码预览版](docs/source-preview.md)**：请在可信的单用户 Linux 机器上，用临时目录和模拟数据试用。存储格式与接口可能变化。导入数据前，请阅读[安全与隐私说明](SECURITY.md)。
 
+**Linux x86-64 本地候选包尚未公开下载。** 若已拿到可信的包和校验文件，在两者所在目录执行下列命令（Python 3.9+、glibc 2.39+）。[安装、接入 Codex 或卸载](docs/linux-preview.md) · [45 秒实拍](docs/norma-45s.mp4) · [终端截图](docs/norma-cover.png)
+
+```bash
+sha256sum -c norma-0.4.1-linux-x86_64.pyz.sha256 && python3 norma-0.4.1-linux-x86_64.pyz
+```
+
 ## 命令行示例
 
 准备 Git、稳定版 Rust 和 Cargo（支持 2024 版）、C 工具链、Bash 与 `jq`。Cargo 需要从软件源或本地缓存获取锁定版本的依赖。请在同一个终端中依次运行以下代码。

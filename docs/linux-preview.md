@@ -1,0 +1,59 @@
+# Linux x86-64 trial · 免编译试用
+
+**Local candidate only.** No public binary download yet. Use a trusted copy of both files in the same directory. The `.pyz` is a ZIP containing the native executable and a standard-library Python launcher. Requires Python 3.9+, glibc 2.39+, libgcc_s, `sha256sum` and an executable temporary directory. Tested on Debian 13 only. No Rust, root, model or account needed for the demo.
+
+**仅限本地候选包，尚未公开下载。** 将可信来源的两个文件放在同一目录。`.pyz` 是包含原生程序与 Python 标准库启动器的 ZIP。需要 Python 3.9+、glibc 2.39+、libgcc_s、`sha256sum` 和允许执行程序的临时目录。仅实测 Debian 13；演示无需 Rust、root、模型或账号。
+
+```bash
+sha256sum -c norma-0.4.1-linux-x86_64.pyz.sha256 && python3 norma-0.4.1-linux-x86_64.pyz
+```
+
+Add `--step` to pause between writes. Check the record ID, then `9090` without `8080`. The independent `7070` triggers `!CONFLICT`. MCP hides the values (`ARBITRATION_REQUIRED`); after the writer closes, the CLI shows `PROBE_REQUIRED`. The demo restarts MCP on the same temporary store, checks the conflict and removes the store on normal exit. It never probes a real port.
+
+加 `--step` 可逐步查看记录 ID 和替换结果。独立写入 `7070` 后，MCP 隐藏冲突值并提示 `ARBITRATION_REQUIRED`。关闭写入进程后，CLI 展示两个候选值和 `PROBE_REQUIRED`。演示在同一临时库重启 MCP 验证冲突，正常退出后清理。不会探测真实端口。
+
+## Install, then opt into Codex · 安装与授权注册分开
+
+After verification, run only the actions you want. Installation tests a fresh store before switching the link at `~/.local/opt/norma-preview/norma`. It changes neither PATH nor client settings. Keep the archive for notices and removal.
+
+校验后按需执行。安装先在新临时库自测，再切换 `~/.local/opt/norma-preview/norma` 链接，不改 PATH 或客户端设置。保留原包以便查阅许可和卸载。
+
+```bash
+python3 norma-0.4.1-linux-x86_64.pyz --install
+```
+
+Only `--codex-add` changes your current Codex profile. It refuses a duplicate `norma-preview`, creates a fresh private store under `~/.local/share/norma-preview-*` and prints its path. This enables local read/write tools across sessions in that profile. Use synthetic data and a separate profile per trust boundary. Restart Codex and inspect `/mcp`. For other clients use [stdio JSON](mcp.md#configure-a-client) with the installed absolute path.
+
+只有 `--codex-add` 会修改当前 Codex 配置。若 `norma-preview` 已存在则停止，否则会在 `~/.local/share/norma-preview-*` 新建私有库并打印路径。同一配置的会话可通过工具读写该库，请用模拟数据，不同信任范围分开配置。重启 Codex 后查看 `/mcp`。其他客户端参照 [stdio JSON](mcp.md#configure-a-client)，替换为安装后的绝对路径。
+
+```bash
+python3 norma-0.4.1-linux-x86_64.pyz --codex-add
+codex mcp get norma-preview
+```
+
+## Remove or recover · 卸载与失败处理
+
+Stop clients first. Remove only a registration you created. Uninstall leaves client settings, stores and unrelated files intact. Re-registering creates a different store. Save the original path if you need it.
+
+先停止客户端。仅当上一步由你注册成功时才运行第一行。第二行仅移除预览链接与内容匹配的程序，保留数据、配置和其他文件。重新注册会新建库，请记下原路径。
+
+```bash
+codex mcp remove norma-preview
+python3 norma-0.4.1-linux-x86_64.pyz --uninstall
+```
+
+Stop on checksum failure. Compare with a separately trusted digest: a sidecar alone cannot authenticate the publisher. For `Permission denied` use a private executable `TMPDIR`; for missing runtime libraries use the source build on a compatible host. On a failed upgrade the previous link stays active. To revert after a successful switch, reinstall the previous verified package. Never open a newer store with older software: use a fresh profile or an offline backup. A failed Codex add may leave an empty store; check `codex mcp get` before retrying.
+
+校验失败不要运行。用独立可信渠道核对摘要，同源校验文件不能验证发布者。权限错误时指定允许执行的私有 `TMPDIR`；运行库不兼容则在合适环境从源码构建。升级自测失败不会切换旧链接。成功后如需回退，重装原已验证包；不要用旧程序打开新版库，请换新配置或离线备份。Codex 注册失败可能留下空库，先用 `codex mcp get` 确认状态再重试。
+
+## Build and audit · 构建与核验
+
+From a clean checkout of the same revision, use rustup Rust 1.95.0 (minimal), GCC 14.2, Python 3.13.5 and Debian 13 x86-64. The packager reads the workspace version, locks Cargo dependencies and fixes ZIP order and timestamps. Compare outputs from two clean paths on the same toolchain. Keep `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `licenses/`, `Cargo.lock`, `dependencies.txt` and Rust library notices together in the archive. System glibc and libgcc_s are dynamically linked, not bundled. Review notices again before redistribution.
+
+在同一提交的干净源码目录中使用上述工具链，重复构建并比较摘要。版本取自工作区，依赖按锁文件构建，ZIP 顺序和时间戳固定。保留包内许可、依赖清单、内置数据与 Rust 标准库声明；系统动态库不随包分发。公开发布前再次核对实际内容。测试脚本在临时配置中运行，只有 PATH 中有 Codex 时才测注册。
+
+```bash
+bash scripts/package-linux.sh
+bash scripts/test-preview.sh target/norma-0.4.1-linux-x86_64.pyz
+python3 -m zipfile -l target/norma-0.4.1-linux-x86_64.pyz
+```

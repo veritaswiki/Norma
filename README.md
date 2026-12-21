@@ -13,6 +13,12 @@ Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. W
 
 **[Source preview](docs/source-preview.md).** Use synthetic data in a disposable store on a trusted, single-user Linux machine. The storage format and interfaces may change. Read [Security and privacy](SECURITY.md) before importing anything.
 
+**Linux x86-64 · local candidate only.** No public binary yet. Already have the verified candidate pair? Run this in their directory (Python 3.9+, glibc 2.39+). [Install, connect Codex or uninstall](docs/linux-preview.md) · [45-second demo](docs/norma-45s.mp4) · [Terminal capture](docs/norma-cover.png)
+
+```bash
+sha256sum -c norma-0.4.1-linux-x86_64.pyz.sha256 && python3 norma-0.4.1-linux-x86_64.pyz
+```
+
 ## Try the CLI
 
 You'll need Git, stable Rust with Cargo (edition 2024), a C toolchain, Bash and `jq`. Cargo needs the locked dependencies from the registry or a local cache. Run these blocks in one shell.
