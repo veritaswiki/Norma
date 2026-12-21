@@ -58,6 +58,8 @@ The `SCOPED_DELTA` section should show `svc:api.port = "9090"`. Python closes th
 
 ## Configure a client
 
+For the installed Linux preview, see [client commands, verification and removal · 客户端接入、验证和移除](clients.md).
+
 For clients that use `mcpServers`, replace both absolute paths below. Create an empty directory accessible only to your account. Use a separate store for each trust boundary. See [Security and privacy](../SECURITY.md).
 
 ```json

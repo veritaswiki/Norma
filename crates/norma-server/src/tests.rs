@@ -354,6 +354,49 @@ fn mcp_dispatcher_full_lifecycle_all_seven_tools_and_errors() {
     let st = call_tool(&disp, 10, "mem_status", json_obj!({ "space_id": space }));
     assert!(st["total_atoms"].as_u64().unwrap_or(0) >= 1);
 
+    for (tool, args, expected) in [
+        (
+            "mem_deref",
+            json_obj!({"atom_ids": ["a"], "byte_limit": 0}),
+            "byte_limit",
+        ),
+        (
+            "mem_compile",
+            json_obj!({"deref_byte_limit": 0}),
+            "deref_byte_limit",
+        ),
+        (
+            "mem_feedback",
+            json_obj!({"frame_id": "f", "verdict": "bad"}),
+            "verified_success",
+        ),
+        (
+            "mem_transition",
+            json_obj!({"atom_id": "a", "action": "bad"}),
+            "retract",
+        ),
+    ] {
+        let reply = disp
+            .handle_json_rpc(
+                json_obj!({
+                    "jsonrpc": "2.0", "id": 12i64, "method": "tools/call",
+                    "params": {"name": tool, "arguments": (args)}
+                }),
+                "h",
+                "a",
+                "s",
+            )
+            .unwrap();
+        assert_eq!(reply["result"]["isError"].as_bool(), Some(true), "{reply}");
+        assert!(
+            reply
+                .pointer("/result/content/0/text")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains(expected)),
+            "{reply}"
+        );
+    }
+
     let unknown_method = disp
         .handle_json_rpc(
             json_obj!({ "jsonrpc": "2.0", "id": 11i64, "method": "bogus/method" }),

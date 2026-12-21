@@ -1,0 +1,100 @@
+# Local MCP clients · 本地 MCP 客户端
+
+Norma 0.4.1 is a local stdio server, not an editor plugin. [Verify and install the Linux preview](linux-preview.md) first. The one-shot demo deletes its temporary server. For [Codex](https://developers.openai.com/codex/mcp/), use the separate `--codex-add` step in that guide, then `codex mcp get norma-preview`. Remove with `codex mcp remove norma-preview`.
+
+Norma 0.4.1 提供本地 stdio 服务，不需要 Norma 编辑器插件。先按[试用说明](linux-preview.md)校验并执行 `--install`，一次性演示不保留程序。Codex 另行执行 `--codex-add`，用上面的命令检查和移除。
+
+## Choose one client · 每次只选一个客户端
+
+Use a disposable profile. Check for an existing `norma-preview` first: Pi and agy can overwrite it. Stop if present. Run this Bash block once per client, keep the printed paths, and use synthetic data. Never start two writers on one store. A client can read and modify its entire store.
+
+使用临时配置。先检查是否已有同名项，若有就停止，Pi 和 agy 可能覆盖它。每个客户端单独执行下面的 Bash 命令，保存输出的路径。只用合成数据。客户端能读写整个库，不要让两个进程同时写同一库。
+
+```bash
+N="$HOME/.local/opt/norma-preview/norma"
+unset D
+test -x "$N" && mkdir -p "$HOME/.local/share" &&
+  D=$(mktemp -d "$HOME/.local/share/norma-preview.XXXXXXXX") &&
+  printf '%s\n' "$N" "$D"
+```
+
+Continue only if two paths printed. Run **one** add command in the same shell. These commands edit client settings. The last line in each group is for removal **after** testing.
+
+仅在成功输出两个路径后继续。在同一终端选一组执行，注册会修改客户端配置。每组最后一行是测试结束后的移除命令。
+
+### [Pi 1.10.0](https://docs.pi.dev/latest/mcp)
+
+Native MCP, user scope. `direct` exposes tools by name; the default `codemode` also connects. An extension owning `/mcp` can replace the built-in integration. Check `/mcp` in the session and `/reload` after changes.
+
+原生支持，默认写入用户配置。`direct` 直接展示工具，默认 `codemode` 也能连接。若扩展接管 `/mcp`，会替代内置实现。会话内检查 `/mcp`，修改后执行 `/reload`。
+
+```bash
+pi mcp add --exposure direct norma-preview -- "${N:?}" --data-dir "${D:?}" mcp
+pi mcp list
+# After testing / 测完再移除
+# pi mcp remove norma-preview
+```
+
+### [Claude Code 2.1.353](https://code.claude.com/docs/en/mcp)
+
+Native stdio, private to the current project by default. Run removal from the same directory. `Connected` verifies health only. No Claude model was used.
+
+原生 stdio，默认仅当前项目的个人配置可见。在同一目录移除。`Connected` 仅表示健康检查通过，未调用 Claude 模型。
+
+```bash
+claude mcp add norma-preview -- "${N:?}" --data-dir "${D:?}" mcp
+claude mcp list
+# After testing / 测完再移除
+# claude mcp remove norma-preview
+```
+
+### [Google Antigravity CLI 1.6.1](https://antigravity.google/docs/cli/mcp)
+
+Native stdio. These commands edit the user's `~/.gemini/config/mcp_config.json`. For workspace scope use `.agents/mcp_config.json` instead. `enabled` does not mean connected. Sign in normally and inspect `/mcp` before calling tools.
+
+原生 stdio。下列命令修改用户配置。若只想配置工作区，改用 `.agents/mcp_config.json`。`enabled` 只表示启用。正常登录后在 `/mcp` 中检查连接。
+
+```bash
+agy mcp add norma-preview -- "${N:?}" --data-dir "${D:?}" mcp
+agy mcp list
+# After testing / 测完再移除
+# agy mcp remove norma-preview
+```
+
+## JSON clients · JSON 配置
+
+Replace both paths with the printed absolute paths. Merge only the named entry. Never replace a settings file. After testing remove just that entry and restart the client.
+
+用上面输出的绝对路径替换两个占位符。只合并具名条目，不覆盖整个文件。测完仅移除该条并重启客户端。
+
+```json
+{
+  "mcpServers": {
+    "norma-preview": {
+      "command": "/absolute/path/to/norma",
+      "args": ["--data-dir", "/absolute/path/to/private-store", "mcp"]
+    }
+  }
+}
+```
+
+| Client · 客户端 | Where · 位置 | Verified on Linux · 实测范围 |
+| --- | --- | --- |
+| [VS Code](https://code.visualstudio.com/docs/copilot/customization/mcp-servers) 1.151.1 | `.vscode/mcp.json`: change `mcpServers` to `servers`, add `"type":"stdio"` next to `command` | Start server and approve calls. 7/7 via `vscode.lm.invokeTool`, restart passed · 启动并确认调用，七项和重启通过 |
+| [Cursor](https://cursor.com/docs/context/mcp) 3.35.11 | `.cursor/mcp.json` or `~/.cursor/mcp.json` | User config detected; sign-in required here · 识别用户配置，未登录阻塞 |
+| [Amp](https://ampcode.com/manual) 0.0.1797814751-g738ab7 | `.amp/settings.json`: change `mcpServers` to `amp.mcpServers` | `amp mcp doctor norma-preview` checks discovery only · 仅发现七项，需确认信任 |
+| [T3 Code](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md) 0.1.17 | Settings → Tools or `~/.t3/userdata/settings.json` | Provider forwards the server on a new session; `t3 mcp` serves T3 itself · 由提供方接入，未验会话调用 |
+
+## Verify before use · 如何验收
+
+Codex app-server and Pi's built-in MCP integration also ran all seven tools and retained conflicts across restarts. Programmatic calls do not prove autonomous model selection. Claude Code reconnected twice; agy only retained its configuration. No third-party bridge was required for Pi 1.10.0.
+
+Codex app-server 和 Pi 内置 MCP 也跑通七项和重启检查。程序调用不能证明模型自主选工具。Claude Code 两次健康检查通过，agy 只验证了配置保留。Pi 1.10.0 无需第三方桥接。
+
+1. Call `mem_status` with `{"space_id":"default"}`. A tool list is insufficient. 调用工具，不能只看列表。
+2. Follow the [port example](mcp.md). Use the first returned ID as `supersedes_id` for 9090. Check that 8080 disappears. 按示例用首次返回的 ID 显式替换，确认旧值消失。
+3. Write 7070 independently without `supersedes_id`, `frame_id` or `read_cut_seq`. Restart on the same store. `mem_compile` should show `!CONFLICT` and `ARBITRATION_REQUIRED`. 独立写入 7070，重启后在同一库和空间确认冲突。不要把冲突当作端口探测结果。
+
+On 0.4.1 use a positive `byte_limit` (1–16384). Zero can return the default slice. For `action` and `verdict`, use `tools/list` rather than error examples. Stop clients and remove registrations before [uninstalling](linux-preview.md). Data stays on disk.
+
+公开 0.4.1 请传正数 `byte_limit`（1–16384），零可能返回默认长度。`action` 和 `verdict` 以 `tools/list` 为准，错误示例可能过时。先停客户端、移除注册，再[卸载](linux-preview.md)，数据保留。

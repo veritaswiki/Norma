@@ -15,7 +15,19 @@ pub(crate) use super::args_ops::{
     parse_transition_args, parse_wiki_export_args,
 };
 
-const ERR_SPECS: &str = "prefix_ratio;prefix_ratio;0.0..=0.8;{\"prefix_ratio\":0.35}\natom_id|blob_id;atom_id|blob_id;non-empty atom_id or blob_id;{\"atom_id\":\"01J...\"}\ncardinality;cardinality;single|set;{\"cardinality\":\"single\"}\npolarity;polarity;require|forbid;{\"kind\":\"guard\",\"target\":\"x\",\"polarity\":\"forbid\",\"rule\":\"y\"}\nkind;kind;state|operator|guard;{\"kind\":\"state\",\"slot_key\":\"k\",\"value\":\"v\"}\nwitness_kind;witness_kind;test|command|review|human|self;{\"witness_kind\":\"test\"}\nattribution_verdict;attribution_verdict;attributed|confounded|no_entry;{\"attribution_verdict\":\"attributed\"}\nblob_kind;kind;log|diff|artifact|snippet|transcript;{\"kind\":\"log\",\"content\":\"...\"}\ntarget_tier;target_tier;E0|E1|E2|E3;{\"target_tier\":\"E2\"}\naction;action;promote|demote|supersede|quarantine|tombstone|resolve;{\"action\":\"promote\",\"atom_id\":\"01J...\"}\nframe_id;frame_id;non-empty frame_id string;{\"frame_id\":\"frm_123\",\"verdict\":\"confirmed\"}\nverdict;verdict;promoted|confirmed|contradicted|rejected;{\"frame_id\":\"frm_123\",\"verdict\":\"confirmed\"}\nlimit;limit;integer >= 1;{\"limit\":10}";
+const ERR_SPECS: &str = r#"prefix_ratio;prefix_ratio;0.0..=0.8;{"prefix_ratio":0.35}
+atom_id|blob_id;atom_id|blob_id;non-empty atom_id or blob_id;{"atom_id":"01J..."}
+cardinality;cardinality;single|set;{"cardinality":"single"}
+polarity;polarity;require|forbid;{"kind":"guard","target":"x","polarity":"forbid","rule":"y"}
+kind;kind;state|operator|guard;{"kind":"state","subject":"svc","slot":"port","value":"9090"}
+witness_kind;witness_kind;see tools/list for this tool;{"witness_kind":"tool_receipt"}
+attribution_verdict;attribution_verdict;attributed|confounded|no_entry;{"attribution_verdict":"attributed"}
+blob_kind;kind;json|unified_diff|code_slice|diagnostic_log|script|text_utf8;{"kind":"text_utf8","content":"..."}
+target_tier;target_tier;e0_hypothesis|e1_corroborated|e2_verified|e3_axiom;{"target_tier":"e2_verified"}
+action;action;promote|corroborate|drift|reverify|quarantine|supersede|retract|gc_compact;{"action":"retract","atom_id":"01J..."}
+frame_id;frame_id;non-empty frame_id string;{"frame_id":"frm_123","verdict":"verified_success"}
+verdict;verdict;verified_success|verified_failure|contradicted;{"frame_id":"frm_123","verdict":"verified_success"}
+limit;limit;integer >= 1;{"limit":10}"#;
 
 #[derive(Default)]
 pub(crate) struct FlatArgs {
@@ -369,6 +381,9 @@ pub(crate) fn parse_compile_args(v: JsonValue, sid: &str) -> Result<ParsedCompil
         None => DEFAULT_PREFIX_RATIO_MILLI,
     };
     let budget = parse_budget_tokens(a.max_tokens, "max_tokens")?;
+    if a.deref_byte_limit == Some(0) {
+        return Err("invalid 'deref_byte_limit': must be >= 1".into());
+    }
     let max_compile_rounds = match a.max_compile_rounds {
         Some(r) if !(1..=3).contains(&r) => {
             return Err(format!("max_compile_rounds {r} out of bounds (1..=3)"));
@@ -417,9 +432,12 @@ pub(crate) fn parse_compile_args(v: JsonValue, sid: &str) -> Result<ParsedCompil
 }
 
 pub(crate) fn parse_deref_args(v: JsonValue) -> Result<DerefRequest, String> {
-    let _ = check_tool_fields("mem_deref", &v)?;
+    let fields = check_tool_fields("mem_deref", &v)?;
     let mut req =
         DerefRequest::from_json(&v).map_err(|e| format!("invalid mem_deref args: {e}"))?;
+    if fields.contains_key("byte_limit") && req.byte_limit == 0 {
+        return Err("invalid 'byte_limit': must be >= 1".into());
+    }
     req.section_id = opt_non_empty(req.section_id);
     if req.neighbor_turn_radius > norma_core::MAX_NEIGHBOR_TURN_RADIUS {
         return Err(bad("neighbor_turn_radius", "expected integer within 0..=5"));
