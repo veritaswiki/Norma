@@ -402,7 +402,7 @@ fn mcp_dispatcher_full_lifecycle_all_seven_tools_and_errors() {
                 "a",
                 "s",
             )
-            .unwrap();
+            .expect("invalid tool arguments must return a JSON-RPC response");
         assert_eq!(reply["result"]["isError"].as_bool(), Some(true), "{reply}");
         assert!(
             reply
