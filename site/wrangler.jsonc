@@ -1,0 +1,10 @@
+{
+  "name": "norma-wiki-site",
+  "compatibility_date": "2026-12-21",
+  "assets": { "directory": "./public" },
+  "routes": [
+    { "pattern": "norma.wiki", "custom_domain": true },
+    { "pattern": "www.norma.wiki", "custom_domain": true }
+  ],
+  "workers_dev": true
+}

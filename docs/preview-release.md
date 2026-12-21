@@ -1,6 +1,6 @@
 # Linux preview release gates · 发布前检查
 
-**Not live.** This is a maintainer checklist, not a download page. See [local instructions](linux-preview.md). 仅供维护者验收，以下下载命令尚未上线。
+Maintainer checklist. [0.4.1](https://github.com/veritaswiki/Norma/releases/tag/v0.4.1) is live. See [installation instructions](linux-preview.md). 0.4.1 已发布。以下为维护者验收清单。
 
 1. Confirm the public source revision and version. Rebuild in two clean directories, compare digests and inspect notices. Check the executable's glibc symbols, architecture and dynamic dependencies. Run the preview tests with Codex in PATH. Test offline as a non-root user without Cargo or a C compiler and with `/proc` mounted. Confirm a broken upgrade preserves the old executable and uninstall preserves real test data.
 2. With separate approval, attach the exact `.pyz`, its `.sha256` and the recording to the fixed GitHub Release. Publish the digest separately. Verify anonymously from a fresh machine **before** offering this command to users. If any bytes change, regenerate the digest and repeat verification. Never reuse a released tag for changed bytes.

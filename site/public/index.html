@@ -1,0 +1,1020 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Norma — Local memory for AI agents</title>
+    <meta
+      name="description"
+      content="Replace stale facts and surface conflicting evidence with Norma, an open-source local memory engine for AI agents. Linux CLI and stdio MCP for Codex."
+    />
+    <link rel="canonical" href="https://norma.wiki/" />
+    <meta name="theme-color" content="#f8f7f0" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://norma.wiki/" />
+    <meta property="og:title" content="Norma · Local memory for AI agents" />
+    <meta
+      property="og:description"
+      content="An API moves to 9090. Another tool says 7070. Which port should your agent trust?"
+    />
+    <meta
+      property="og:image"
+      content="https://cdn.jsdelivr.net/gh/veritaswiki/Norma@v0.4.1/docs/norma-cover.png"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2322332b'/%3E%3Cpath d='M7 25V7L25 25V7' stroke='%23ff7540' stroke-width='4' fill='none'/%3E%3C/svg%3E"
+    />
+    <style>
+      :root {
+        --paper: #f8f7f0;
+        --ink: #192d26;
+        --accent: #c3431b;
+        --line: #cdd1c5;
+        --muted: #53625a;
+        --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--paper);
+        color: var(--ink);
+        font:
+          16px/1.55 Arial,
+          sans-serif;
+      }
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+      button {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+        background: none;
+        border: 0;
+        padding: 0;
+      }
+      a:hover,
+      button:hover {
+        color: var(--accent);
+      }
+      :focus-visible {
+        outline: 3px solid #e96533;
+        outline-offset: 4px;
+      }
+      .wrap {
+        max-width: 1350px;
+        width: 88%;
+        margin: auto;
+      }
+      header,
+      nav,
+      .row,
+      .brand,
+      .actions,
+      .steps,
+      .result,
+      footer {
+        display: flex;
+        align-items: center;
+      }
+      header,
+      footer,
+      .row,
+      .steps {
+        justify-content: space-between;
+      }
+      header {
+        height: 88px;
+        border-bottom: 1px solid var(--line);
+      }
+      .brand {
+        font: bold 30px/1 Arial;
+        letter-spacing: -1.7px;
+        gap: 10px;
+      }
+      .brand svg {
+        width: 35px;
+        height: 35px;
+      }
+      nav {
+        gap: 34px;
+        font-size: 14px;
+        font-weight: 500;
+      }
+      nav button {
+        border-left: 1px solid var(--line);
+        padding-left: 25px;
+      }
+      nav a:last-child {
+        font-weight: bold;
+      }
+      .hero {
+        display: grid;
+        grid-template-columns: 46% 50%;
+        justify-content: space-between;
+        align-items: center;
+        padding: clamp(60px, 7vw, 112px) 0;
+      }
+      .label,
+      .eyebrow,
+      small,
+      .steps button,
+      code,
+      pre,
+      .result,
+      .copy {
+        font-family: var(--mono);
+      }
+      .label,
+      .eyebrow,
+      small {
+        font-size: 12px;
+        letter-spacing: 1.1px;
+        text-transform: uppercase;
+      }
+      .eyebrow,
+      .label {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: bold;
+      }
+      .eyebrow:before {
+        content: "";
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #46835f;
+        box-shadow: 0 0 0 4px #e0e9db;
+        margin-left: 4px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1,
+      h2 {
+        font:
+          normal clamp(60px, 6.45vw, 100px)/0.98 Georgia,
+          "Times New Roman",
+          serif;
+        letter-spacing: -0.055em;
+        margin: 28px 0;
+      }
+      em {
+        color: var(--accent);
+      }
+      .intro p {
+        font-size: clamp(17px, 1.4vw, 21px);
+        max-width: 460px;
+        color: var(--muted);
+        line-height: 1.55;
+      }
+      .actions {
+        gap: 25px;
+        margin-top: 34px;
+        flex-wrap: wrap;
+      }
+      .primary,
+      .advance {
+        background: var(--ink);
+        color: white;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        border-radius: 7px;
+        padding: 15px 22px;
+        font-weight: 600;
+        font-size: 15px;
+      }
+      .primary:hover,
+      .advance:hover {
+        background: #345a48;
+        color: white;
+      }
+      .watch {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .watch:before {
+        content: "▶";
+        display: grid;
+        place-items: center;
+        width: 27px;
+        height: 27px;
+        border: 1px solid;
+        border-radius: 50%;
+        font-size: 11px;
+      }
+      .platform {
+        margin-top: 21px;
+        color: var(--muted);
+        font: 12px/1.6 var(--mono);
+      }
+      .lab {
+        border: 1px solid #bfc7ba;
+        border-radius: 13px;
+        overflow: hidden;
+        background: #fdfdf8;
+        box-shadow: 0 14px 34px #243c2e09;
+      }
+      .lab .row {
+        padding: 18px 22px;
+        border-bottom: 1px solid var(--line);
+      }
+      .label:before {
+        content: "✳";
+        color: var(--accent);
+        font-size: 21px;
+        line-height: 1;
+      }
+      .reset {
+        font: 13px var(--mono);
+        display: flex;
+        gap: 7px;
+      }
+      .map {
+        background:
+          radial-gradient(#9eae9c60 0.85px, transparent 1px) 0 0/16px 16px,
+          #eff2e8;
+        position: relative;
+        isolation: isolate;
+      }
+      .map svg {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+      .map text {
+        font-family: var(--mono);
+        text-anchor: middle;
+        fill: var(--ink);
+        font-weight: bold;
+        font-size: 22px;
+      }
+      .map .sub {
+        font-size: 12px;
+        letter-spacing: 1px;
+      }
+      .map .node {
+        fill: #fafbf3;
+        stroke: #9fae9f;
+        stroke-width: 1.3;
+      }
+      .map .active .node {
+        fill: var(--ink);
+        stroke: var(--ink);
+      }
+      .map .active .num {
+        fill: #fff;
+      }
+      .map .old .num {
+        text-decoration: line-through;
+        fill: #738075;
+      }
+      .map .alarm .node {
+        fill: #ffeadb;
+        stroke: var(--accent);
+        stroke-width: 2;
+      }
+      .map .alarm text {
+        fill: #ad3916;
+      }
+      .steps {
+        border-block: 1px solid var(--line);
+      }
+      .steps button {
+        flex: 1;
+        padding: 14px 0;
+        color: #617269;
+        font-size: 13px;
+        border-bottom: 3px solid transparent;
+      }
+      .steps button[aria-pressed="true"] {
+        border-color: var(--accent);
+        color: var(--accent);
+        background: #fff5e9;
+        font-weight: bold;
+      }
+      .steps button:hover {
+        background: #f4f1e3;
+      }
+      .result {
+        padding: 18px 22px 9px;
+        font-size: 14px;
+        font-weight: bold;
+        overflow-wrap: anywhere;
+      }
+      .result.warn {
+        color: var(--accent);
+      }
+      .bottom {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 22px 20px;
+      }
+      .bottom p {
+        font-size: 14px;
+        color: var(--muted);
+        max-width: 65%;
+        min-height: 44px;
+      }
+      .advance {
+        font-size: 13px;
+        white-space: nowrap;
+        padding: 11px 15px;
+        gap: 8px;
+      }
+      .band {
+        border-top: 1px solid var(--line);
+        padding: 68px 0;
+        display: grid;
+        grid-template-columns: 36% 59%;
+        justify-content: space-between;
+        scroll-margin-top: 14px;
+      }
+      h2 {
+        font-size: clamp(40px, 4vw, 62px);
+        margin: 14px 0 20px;
+        line-height: 1.06;
+      }
+      .band p {
+        color: var(--muted);
+        max-width: 48ch;
+      }
+      .band p a,
+      footer a {
+        text-decoration: underline;
+        text-underline-offset: 4px;
+      }
+      .band small {
+        color: var(--accent);
+        font-weight: bold;
+      }
+      pre {
+        font-size: 14px;
+        line-height: 1.65;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        margin: 0;
+      }
+      article {
+        background: var(--ink);
+        color: #e2f1df;
+        padding: 20px 24px;
+        border-radius: 10px;
+        margin-bottom: 18px;
+      }
+      article .row {
+        color: #b8cbbd;
+        border-bottom: 1px solid #ffffff30;
+        margin-bottom: 14px;
+        padding-bottom: 13px;
+      }
+      .copy {
+        color: #fff;
+        font-size: 13px;
+        display: flex;
+        gap: 8px;
+      }
+      .copy:hover {
+        color: #ffae86;
+      }
+      .band article + p {
+        font-size: 14px;
+        max-width: 100%;
+      }
+      video {
+        width: 100%;
+        border-radius: 10px;
+        display: block;
+        aspect-ratio: 16/9;
+        background: #101722;
+      }
+      h3 {
+        font-size: 18px;
+        margin-bottom: 9px;
+      }
+      details {
+        border-top: 1px solid var(--line);
+        padding: 17px 0;
+      }
+      summary {
+        cursor: pointer;
+        font-weight: bold;
+      }
+      details p {
+        font-size: 15px;
+        margin: 12px 0;
+      }
+      details article {
+        margin: 13px 0 0;
+      }
+      .stats {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 22px;
+      }
+      .stats b {
+        display: block;
+        font: normal 46px Georgia;
+        color: var(--accent);
+        margin: 12px 0;
+      }
+      .stats p {
+        grid-column: 1/-1;
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 32px 0;
+        font-size: 14px;
+      }
+      html:lang(zh) h1 {
+        font-size: clamp(48px, 5vw, 76px);
+        line-height: 1.2;
+        letter-spacing: -0.04em;
+      }
+      html:lang(zh) em {
+        font-style: normal;
+      }
+      html:lang(zh) h2 {
+        letter-spacing: -0.03em;
+        line-height: 1.2;
+      }
+      @media (max-width: 950px) {
+        .hero,
+        .band {
+          grid-template-columns: 1fr;
+          gap: 36px;
+        }
+        .wrap {
+          max-width: 680px;
+        }
+        .hero {
+          padding: 48px 0;
+        }
+        .band {
+          padding: 44px 0;
+          gap: 24px;
+        }
+        .intro p {
+          max-width: 550px;
+        }
+        nav {
+          gap: 18px;
+        }
+        .intro h1 {
+          font-size: 76px;
+        }
+        .intro h1:lang(zh) {
+          font-size: 60px;
+        }
+      }
+      @media (max-width: 640px) {
+        .wrap {
+          width: 90%;
+        }
+        header {
+          height: 66px;
+        }
+        .brand {
+          font-size: 24px;
+        }
+        .brand svg {
+          width: 29px;
+        }
+        nav a:first-child,
+        nav a:nth-child(2) {
+          display: none;
+        }
+        nav button {
+          border: none;
+          padding: 0;
+        }
+        .hero {
+          padding: 40px 0;
+          gap: 30px;
+        }
+        .intro h1 {
+          font-size: clamp(47px, 12.8vw, 70px);
+          margin: 21px 0;
+        }
+        .intro h1:lang(zh) {
+          font-size: clamp(38px, 10vw, 55px);
+        }
+        .intro p {
+          font-size: 16px;
+        }
+        .actions {
+          margin-top: 22px;
+          gap: 16px;
+        }
+        .primary,
+        .watch {
+          font-size: 14px;
+        }
+        .primary {
+          padding: 13px 16px;
+          gap: 10px;
+        }
+        .platform {
+          font-size: 11px;
+          margin-top: 14px;
+        }
+        .lab .row {
+          padding: 14px;
+        }
+        .label,
+        .eyebrow {
+          font-size: 11px;
+        }
+        .steps button {
+          font-size: 12px;
+          padding: 12px 0;
+        }
+        .bottom {
+          padding: 0 14px 16px;
+          align-items: start;
+        }
+        .result {
+          padding: 14px 14px 9px;
+          font-size: 12px;
+        }
+        .bottom p {
+          font-size: 13px;
+        }
+        .advance {
+          font-size: 12px;
+          padding: 10px;
+        }
+        .stats {
+          gap: 14px;
+        }
+        .stats b {
+          font-size: 34px;
+        }
+        article {
+          padding: 16px;
+        }
+        pre {
+          font-size: 12px;
+        }
+        .map .sub {
+          font-size: 16px;
+        }
+        .map .num {
+          font-size: 24px;
+        }
+        footer {
+          font-size: 12px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <header>
+        <a class="brand" href="/" aria-label="Norma"
+          ><svg
+            viewBox="0 0 36 36"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="4"
+          >
+            <path d="M4 32V5L31 31V4M13 32V23M22 13V4" />
+            <circle cx="31" cy="5" r="4" fill="#cc4d22" stroke="none" /></svg
+          >Norma</a
+        >
+        <nav>
+          <a href="#install" data-zh="安装">Install</a
+          ><a href="#codex">Codex MCP</a><button id="lang">中文</button
+          ><a href="https://github.com/veritaswiki/Norma">GitHub ↗</a>
+        </nav>
+      </header>
+      <section class="hero">
+        <div class="intro">
+          <a
+            class="eyebrow"
+            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.1"
+            data-zh="Linux 预览版 · v0.4.1"
+            >Linux preview · v0.4.1</a
+          >
+          <h1>
+            <span data-zh="让智能体记住">Agent memory</span><br /><span
+              data-zh="事实的"
+              >that </span
+            ><em data-zh="变化。">changes.</em>
+          </h1>
+          <p
+            data-zh="Norma 在本地记录事实和依据。明确替换过时记录，让互相矛盾的报告留在眼前，等你核实。"
+          >
+            Norma keeps facts and evidence on your machine. Replace stale facts
+            by ID and flag conflicting reports before your agent acts.
+          </p>
+          <div class="actions">
+            <a class="primary" href="#install"
+              ><span data-zh="试用 Norma">Try Norma</span> ↓</a
+            ><a class="watch" href="#film" data-zh="45 秒实拍"
+              >Watch 45s demo</a
+            >
+          </div>
+          <div
+            class="platform"
+            data-zh="Linux x86-64 · 无需编译 · 无需 API 密钥"
+          >
+            Linux x86-64 · No build · No API key
+          </div>
+        </div>
+        <div class="lab">
+          <div class="row">
+            <span class="label" data-zh="交互模拟 · API 端口"
+              >Simulation / API port</span
+            ><button class="reset" id="reset">
+              ↺ <span data-zh="重置">Reset</span>
+            </button>
+          </div>
+          <div class="map">
+            <svg viewBox="0 0 580 260" aria-hidden="true">
+              <g id="terrain" fill="none" stroke-width="1.05"></g>
+              <path
+                id="route"
+                fill="none"
+                stroke-width="2.5"
+                stroke="#597363"
+                d="M105 135 C202 135 215 80 315 80"
+              />
+              <path
+                id="fork"
+                fill="none"
+                stroke-width="2.5"
+                stroke-dasharray="6 5"
+                stroke="#c3431b"
+                d="M211 110 C255 114 289 189 456 189"
+              />
+              <g id="p0" transform="translate(104 135)">
+                <rect
+                  class="node"
+                  x="-51"
+                  y="-23"
+                  width="102"
+                  height="46"
+                  rx="23"
+                />
+                <text class="num" y="8">8080</text>
+                <text class="sub" y="45">01</text>
+              </g>
+              <g id="p1" transform="translate(315 80)">
+                <rect
+                  class="node"
+                  x="-51"
+                  y="-23"
+                  width="102"
+                  height="46"
+                  rx="23"
+                />
+                <text class="num" y="8">9090</text>
+                <text class="sub" y="-36">02</text>
+              </g>
+              <g id="p2" transform="translate(456 189)">
+                <rect
+                  class="node"
+                  x="-51"
+                  y="-23"
+                  width="102"
+                  height="46"
+                  rx="23"
+                />
+                <text class="num" y="8">7070</text>
+                <text class="sub" y="46">03</text>
+              </g>
+            </svg>
+          </div>
+          <div class="steps">
+            <button data-zh="01 写入">01 Record</button
+            ><button data-zh="02 替换">02 Replace</button
+            ><button data-zh="03 冲突">03 Conflict</button>
+          </div>
+          <div aria-live="polite">
+            <div class="result"></div>
+            <div class="bottom">
+              <p id="explain"></p>
+              <button class="advance"></button>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section class="band" id="install">
+        <div>
+          <small data-zh="01 / 快速试用">01 / Quick start</small>
+          <h2 data-zh="试跑临时库">Try it locally.</h2>
+          <p
+            data-zh="在 Bash 中运行。下载并校验固定版本，临时库退出即清理。不需要 root，不修改客户端。"
+          >
+            Run in Bash to download and verify the pinned build. The demo cleans
+            up its temporary store on exit. No root or client changes.
+          </p>
+        </div>
+        <div>
+          <article>
+            <div class="row">
+              <small>Bash · v0.4.1</small
+              ><button class="copy" data-zh="复制命令">Copy command</button>
+            </div>
+            <pre>
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.1-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.1/$f" -o "$f"; echo "387371cb7b4235c1288cfc20986b7dab5c96f8573ad01d57cd618a480ebaa80d  $f" | sha256sum -c -; python3 "$f")</pre>
+          </article>
+          <p>
+            <span
+              data-zh="仅 Linux x86-64，实测 Debian 13。需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录。请仅用模拟数据。"
+              >Linux x86-64 only, tested on Debian 13. Requires Python 3.9+,
+              glibc 2.39+, libgcc_s, curl, sha256sum, /proc and an executable
+              temp directory. Use synthetic data.</span
+            >
+            <a
+              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.1"
+              data-zh="下载与校验 ↗"
+              >Downloads &amp; checksums ↗</a
+            >
+          </p>
+        </div>
+      </section>
+      <section class="band" id="film">
+        <div>
+          <small data-zh="02 / 终端实拍">02 / Terminal recording</small>
+          <h2 data-zh="该信哪个端口？">Which port wins?</h2>
+          <p
+            data-zh="真实终端，模拟数据。MCP 隐藏冲突值，CLI 展示两个候选。Norma 不会探测端口，也不会替你判断真假。"
+          >
+            Real terminal, synthetic data. MCP hides disputed values; the CLI
+            shows both. Norma does not probe your network or decide which report
+            is true.
+          </p>
+          <p>
+            <a
+              href="https://github.com/veritaswiki/Norma/releases/download/v0.4.1/norma-45s.mp4"
+              data-zh="下载视频 ↓"
+              >Download MP4 ↓</a
+            >
+          </p>
+        </div>
+        <video
+          controls
+          playsinline
+          preload="none"
+          poster="https://cdn.jsdelivr.net/gh/veritaswiki/Norma@v0.4.1/docs/norma-cover.png"
+          src="https://cdn.jsdelivr.net/gh/veritaswiki/Norma@v0.4.1/docs/norma-45s.mp4"
+        ></video>
+      </section>
+      <section class="band" id="codex">
+        <div>
+          <small>03 / stdio MCP</small>
+          <h2 data-zh="接入 Codex">Connect Codex.</h2>
+          <p
+            data-zh="安装与注册分开执行。仅在可信单用户环境中使用，每个配置使用独立数据目录。"
+          >
+            Install and register separately. Use a trusted single-user machine
+            and a dedicated store per profile.
+          </p>
+        </div>
+        <div>
+          <details open>
+            <summary data-zh="1. 校验并安装到用户目录">
+              1. Verify and install for your user
+            </summary>
+            <p>
+              <a
+                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.1"
+                data-zh="下载 .pyz 与 .sha256"
+                >Download the .pyz and .sha256</a
+              >
+              <span data-zh="到同一目录。先核对上方摘要，校验失败请停止。"
+                >into one directory. Compare the digest above. Stop on
+                mismatch.</span
+              >
+            </p>
+            <article>
+              <div class="row">
+                <small>Bash</small
+                ><button class="copy" data-zh="复制">Copy</button>
+              </div>
+              <pre>
+sha256sum -c norma-0.4.1-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.1-linux-x86_64.pyz --install</pre>
+            </article>
+          </details>
+          <details>
+            <summary data-zh="2. 明确授权注册本地 MCP">
+              2. Register the local MCP server
+            </summary>
+            <p
+              data-zh="这一步会修改当前 Codex 配置，新建独立读写库并打印路径，遇同名注册停止。重启 Codex，查看 /mcp。"
+            >
+              This edits the current Codex profile and prints the new private
+              store path. An existing entry blocks registration. Restart Codex
+              and check /mcp.
+            </p>
+            <article>
+              <div class="row">
+                <small>Codex CLI</small
+                ><button class="copy" data-zh="复制">Copy</button>
+              </div>
+              <pre>
+python3 norma-0.4.1-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
+            </article>
+          </details>
+          <details>
+            <summary data-zh="3. 移除注册与卸载，保留数据">
+              3. Disconnect and uninstall, keeping data
+            </summary>
+            <p
+              data-zh="先停止客户端。仅移除你自己创建的注册；没注册则跳过第一行。升级失败保留旧链接。"
+            >
+              Stop clients. Skip the first line unless you created this
+              registration. A failed upgrade leaves the previous link in place.
+            </p>
+            <article>
+              <div class="row">
+                <small>Bash</small
+                ><button class="copy" data-zh="复制">Copy</button>
+              </div>
+              <pre>
+codex mcp remove norma-preview
+python3 norma-0.4.1-linux-x86_64.pyz --uninstall</pre>
+            </article>
+          </details>
+        </div>
+      </section>
+      <section class="band" id="evidence">
+        <div>
+          <small data-zh="04 / 合成评测">04 / Synthetic benchmark</small>
+          <h2 data-zh="看原始证据">Check the data.</h2>
+          <p>
+            <a
+              href="https://github.com/veritaswiki/Norma#reproduce-the-results"
+              data-zh="复现实验 ↗"
+              >Reproduce the results ↗</a
+            >
+          </p>
+        </div>
+        <div class="stats">
+          <div>
+            <b>0 / 499</b
+            ><span data-zh="500 次写入、499 次明确替换后，最终召回的旧值。"
+              >Stale values recalled after 500 writes with 499 explicit
+              replacements.</span
+            >
+          </div>
+          <div>
+            <b>20 / 20</b
+            ><span data-zh="人为构造的冲突在编译上下文中被标记。"
+              >Constructed conflicts flagged in compiled context.</span
+            >
+          </div>
+          <p
+            data-zh="固定合成输入只验证状态变化，不衡量智能体回答准确率或生产性能。"
+          >
+            Fixed synthetic inputs measure state changes, not agent accuracy or
+            production performance.
+          </p>
+        </div>
+      </section>
+      <footer>
+        <span>Norma · Apache-2.0</span
+        ><a
+          href="https://github.com/veritaswiki/Norma/issues"
+          data-zh="反馈问题 ↗"
+          >Report an issue ↗</a
+        >
+      </footer>
+    </main>
+    <script>
+      const $ = (s) => document.querySelector(s),
+        all = (s) => document.querySelectorAll(s);
+      let zh = location.search === "?lang=zh",
+        step = 0;
+      const lines = [
+        'svc:api.port = "8080"',
+        'svc:api.port = "9090"',
+        "!CONFLICT → PROBE_REQUIRED",
+      ];
+      const notes = [
+        [
+          "First observation saved. Keep its record ID.",
+          "9090 replaces the original ID. 8080 leaves context.",
+          "7070 has no replacement ID. Verify before connecting.",
+        ],
+        [
+          "记录 8080，保留这条记录的 ID。",
+          "9090 明确替换旧记录，上下文不再包含 8080。",
+          "7070 未指定替换对象。请先核实服务。",
+        ],
+      ];
+      const buttons = [
+        ["Set 9090 →", "Add 7070 →", "↺ Replay"],
+        ["改为 9090 →", "写入 7070 →", "↺ 重演"],
+      ];
+      function render() {
+        all(".steps button").forEach((b, i) =>
+          b.setAttribute("aria-pressed", i === step),
+        );
+        $(".result").textContent = lines[step];
+        $(".result").classList.toggle("warn", step === 2);
+        $("#explain").textContent = notes[+zh][step];
+        $(".advance").textContent = buttons[+zh][step];
+        $("#p0").setAttribute("class", step ? "old" : "active");
+        $("#p1").setAttribute("class", ["", "active", "alarm"][step]);
+        $("#p2").setAttribute("class", step === 2 ? "alarm" : "");
+        $("#fork").style.opacity = step === 2 ? 1 : 0.22;
+        $("#route").style.opacity = step ? 1 : 0.35;
+      }
+      function language() {
+        document.documentElement.lang = zh ? "zh-CN" : "en";
+        $("#lang").textContent = zh ? "EN" : "中文";
+        all("[data-zh]").forEach((el) => {
+          el.dataset.en ??= el.textContent;
+          el.textContent = zh ? el.dataset.zh : el.dataset.en;
+        });
+        render();
+      }
+      $("#lang").onclick = () => {
+        zh = !zh;
+        history.replaceState(
+          null,
+          "",
+          (zh ? "/?lang=zh" : "/") + location.hash,
+        );
+        language();
+      };
+      all(".steps button").forEach(
+        (b, i) =>
+          (b.onclick = () => {
+            step = i;
+            render();
+          }),
+      );
+      $(".advance").onclick = () => {
+        step = (step + 1) % 3;
+        render();
+      };
+      $("#reset").onclick = () => {
+        step = 0;
+        render();
+      };
+      all(".copy").forEach(
+        (b) =>
+          (b.onclick = async () => {
+            let pre = b.closest("article").querySelector("pre");
+            try {
+              await navigator.clipboard.writeText(pre.textContent);
+              b.textContent = zh ? "已复制" : "Copied!";
+            } catch {
+              let r = document.createRange();
+              r.selectNodeContents(pre);
+              getSelection().removeAllRanges();
+              getSelection().addRange(r);
+              b.textContent = zh ? "请手动复制" : "Copy selection";
+            }
+            clearTimeout(b.timer);
+            b.timer = setTimeout(
+              () => (b.textContent = zh ? b.dataset.zh : b.dataset.en),
+              2000,
+            );
+          }),
+      );
+      for (let i = -24; i <= 24; i++) {
+        const path = document.createElementNS(
+          "http://www.w3.org/2000/svg",
+          "path",
+        );
+        let d = "";
+        for (let x = -4; x <= 584; x += 4) {
+          let y =
+            130 +
+            i * 6.2 +
+            Math.sin(x / 76 + i * 0.095) * 32 +
+            Math.cos(x / 57 - i * 0.085) * 14 -
+            52 * Math.exp(-(((x - 307) / 96) ** 2)) +
+            38 * Math.exp(-(((x - 448) / 84) ** 2));
+          d += (x === -4 ? "M" : "L") + x + " " + y.toFixed(2);
+        }
+        path.setAttribute("d", d);
+        path.setAttribute("stroke", i % 5 === 0 ? "#95ae98" : "#bfceba");
+        path.setAttribute("opacity", 0.78);
+        $("#terrain").append(path);
+      }
+      language();
+    </script>
+  </body>
+</html>

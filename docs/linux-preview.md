@@ -1,8 +1,8 @@
 # Linux x86-64 trial · 免编译试用
 
-**Local candidate only.** No public binary download yet. Use a trusted copy of both files in the same directory. The `.pyz` is a ZIP containing the native executable and a standard-library Python launcher. Requires Python 3.9+, glibc 2.39+, libgcc_s, `sha256sum` and an executable temporary directory. Tested on Debian 13 only. No Rust, root, model or account needed for the demo.
+Download the `.pyz` and `.sha256` from [Linux Preview 0.4.1](https://github.com/veritaswiki/Norma/releases/tag/v0.4.1) into one directory. The `.pyz` is a ZIP containing the native executable and a standard-library Python launcher. Requires Python 3.9+, glibc 2.39+, libgcc_s, `sha256sum`, `/proc` and an executable temporary directory. Tested on Debian 13 only. No Rust, root, model or account needed for the demo.
 
-**仅限本地候选包，尚未公开下载。** 将可信来源的两个文件放在同一目录。`.pyz` 是包含原生程序与 Python 标准库启动器的 ZIP。需要 Python 3.9+、glibc 2.39+、libgcc_s、`sha256sum` 和允许执行程序的临时目录。仅实测 Debian 13；演示无需 Rust、root、模型或账号。
+从 [Linux 预览版 0.4.1](https://github.com/veritaswiki/Norma/releases/tag/v0.4.1) 下载 `.pyz` 和 `.sha256` 到同一目录。`.pyz` 是包含原生程序与 Python 标准库启动器的 ZIP。需要 Python 3.9+、glibc 2.39+、libgcc_s、`sha256sum`、`/proc` 和允许执行程序的临时目录。仅实测 Debian 13；演示无需 Rust、root、模型或账号。
 
 ```bash
 sha256sum -c norma-0.4.1-linux-x86_64.pyz.sha256 && python3 norma-0.4.1-linux-x86_64.pyz
