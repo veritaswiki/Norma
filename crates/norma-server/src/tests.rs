@@ -319,6 +319,22 @@ fn mcp_dispatcher_full_lifecycle_all_seven_tools_and_errors() {
     );
     assert_eq!(derefed["atoms"].as_array().map_or(0, Vec::len), 1);
     assert_eq!(derefed["blobs"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(
+        derefed["blobs"][0]["text_utf8"].as_str(),
+        Some("cargo test ok")
+    );
+    let slice = call_tool(
+        &disp,
+        71,
+        "mem_deref",
+        json_obj!({
+            "space_id": space,
+            "blob_ids": [(blob["blob_id"].clone())],
+            "byte_offset": 1,
+            "byte_limit": 1
+        }),
+    );
+    assert_eq!(slice["blobs"][0]["text_utf8"].as_str(), Some("a"));
 
     let promoted = call_tool(
         &disp,
