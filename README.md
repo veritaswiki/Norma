@@ -13,12 +13,12 @@ Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. W
 
 **[Source preview](docs/source-preview.md).** Use synthetic data in a disposable store on a trusted, single-user Linux machine. The storage format and interfaces may change. Read [Security and privacy](SECURITY.md) before importing anything.
 
-**[Linux x86-64 Preview 0.4.1](https://github.com/veritaswiki/Norma/releases/tag/v0.4.1)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md)
+**[Linux x86-64 Preview 0.4.2](https://github.com/veritaswiki/Norma/releases/tag/v0.4.2)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)
 
 Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl and sha256sum. This verifies a fixed download, runs the port example in a temporary store and removes it. No root, compiler or client configuration changes. Tested on Debian 13.
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.1-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.1/$f" -o "$f"; echo "387371cb7b4235c1288cfc20986b7dab5c96f8573ad01d57cd618a480ebaa80d  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.2-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.2/$f" -o "$f"; echo "94abbc00ccd81f418d01781a56b980bcc0e49561cbe22973bc3a5ed2934b9961  $f" | sha256sum -c -; python3 "$f")
 ```
 
 ## Try the CLI

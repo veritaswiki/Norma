@@ -1,8 +1,8 @@
 # Local MCP clients · 本地 MCP 客户端
 
-Norma 0.4.1 is a local stdio server, not an editor plugin. [Verify and install the Linux preview](linux-preview.md) first. The one-shot demo deletes its temporary server. For [Codex](https://developers.openai.com/codex/mcp/), use the separate `--codex-add` step in that guide, then `codex mcp get norma-preview`. Remove with `codex mcp remove norma-preview`.
+Norma 0.4.2 is a local stdio server, not an editor plugin. [Verify and install the Linux preview](linux-preview.md) first. The one-shot demo deletes its temporary server. For [Codex](https://developers.openai.com/codex/mcp/), use the separate `--codex-add` step in that guide, then `codex mcp get norma-preview`. Remove with `codex mcp remove norma-preview`.
 
-Norma 0.4.1 提供本地 stdio 服务，不需要 Norma 编辑器插件。先按[试用说明](linux-preview.md)校验并执行 `--install`，一次性演示不保留程序。Codex 另行执行 `--codex-add`，用上面的命令检查和移除。
+Norma 0.4.2 提供本地 stdio 服务，不需要 Norma 编辑器插件。先按[试用说明](linux-preview.md)校验并执行 `--install`，一次性演示不保留程序。Codex 另行执行 `--codex-add`，用上面的命令检查和移除。
 
 ## Choose one client · 每次只选一个客户端
 
@@ -87,14 +87,14 @@ Replace both paths with the printed absolute paths. Merge only the named entry. 
 
 ## Verify before use · 如何验收
 
-Codex app-server and Pi's built-in MCP integration also ran all seven tools and retained conflicts across restarts. Programmatic calls do not prove autonomous model selection. Claude Code reconnected twice; agy only retained its configuration. No third-party bridge was required for Pi 1.10.0.
+With 0.4.2, Codex 0.179.0 app-server, Pi 1.10.0 (built-in MCP) and VS Code 1.151.1 each ran all seven tools. No third-party Pi bridge was required. In a separate test, Codex wrote 8080, Pi replaced it with 9090 using the returned ID, and VS Code independently reported 7070. Each client exited before the next opened the same temporary directory. All three saw the conflict after restart. This checks sequential handoff, not concurrent editing, network sync or autonomous model selection. Claude Code reconnected twice; agy only retained its configuration.
 
-Codex app-server 和 Pi 内置 MCP 也跑通七项和重启检查。程序调用不能证明模型自主选工具。Claude Code 两次健康检查通过，agy 只验证了配置保留。Pi 1.10.0 无需第三方桥接。
+0.4.2 上，Codex 0.179.0 app-server、Pi 1.10.0 内置 MCP 和 VS Code 1.151.1 各跑通七项工具，Pi 无需第三方桥接。另一次测试用同一临时目录，前一个客户端退出后才启动下一个：Codex 写入 8080，Pi 按返回的 ID 替换为 9090，VS Code 独立写入 7070。三者重启后都读到冲突。这验证了顺序交接，不代表并发编辑、网络同步或模型自主选工具。Claude Code 两次健康检查通过，agy 只验证了配置保留。
 
 1. Call `mem_status` with `{"space_id":"default"}`. A tool list is insufficient. 调用工具，不能只看列表。
 2. Follow the [port example](mcp.md). Use the first returned ID as `supersedes_id` for 9090. Check that 8080 disappears. 按示例用首次返回的 ID 显式替换，确认旧值消失。
 3. Write 7070 independently without `supersedes_id`, `frame_id` or `read_cut_seq`. Restart on the same store. `mem_compile` should show `!CONFLICT` and `ARBITRATION_REQUIRED`. 独立写入 7070，重启后在同一库和空间确认冲突。不要把冲突当作端口探测结果。
 
-On 0.4.1 use a positive `byte_limit` (1–16384). Zero can return the default slice. For `action` and `verdict`, use `tools/list` rather than error examples. Stop clients and remove registrations before [uninstalling](linux-preview.md). Data stays on disk.
+Use a positive `byte_limit` (1–16384) or omit it. Unlike 0.4.1, 0.4.2 rejects explicit zero for both `byte_limit` and `deref_byte_limit`, and corrects `action` and `verdict` hints. Stop clients and remove registrations before [uninstalling](linux-preview.md). Data stays on disk.
 
-公开 0.4.1 请传正数 `byte_limit`（1–16384），零可能返回默认长度。`action` 和 `verdict` 以 `tools/list` 为准，错误示例可能过时。先停客户端、移除注册，再[卸载](linux-preview.md)，数据保留。
+请传正数 `byte_limit`（1–16384）或省略。0.4.1 传零可能返回默认长度；0.4.2 拒绝显式为零的 `byte_limit` 和 `deref_byte_limit`，并修正了 `action` 和 `verdict` 提示。先停客户端、移除注册，再[卸载](linux-preview.md)，数据保留。

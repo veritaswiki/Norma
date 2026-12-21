@@ -1,11 +1,11 @@
 # Linux x86-64 trial · 免编译试用
 
-Download the `.pyz` and `.sha256` from [Linux Preview 0.4.1](https://github.com/veritaswiki/Norma/releases/tag/v0.4.1) into one directory. The `.pyz` is a ZIP containing the native executable and a standard-library Python launcher. Requires Python 3.9+, glibc 2.39+, libgcc_s, `sha256sum`, `/proc` and an executable temporary directory. Tested on Debian 13 only. No Rust, root, model or account needed for the demo.
+Download the `.pyz` and `.sha256` from [Linux Preview 0.4.2](https://github.com/veritaswiki/Norma/releases/tag/v0.4.2) into one directory. The `.pyz` is a ZIP containing the native executable and a standard-library Python launcher. Requires Python 3.9+, glibc 2.39+, libgcc_s, `sha256sum`, `/proc` and an executable temporary directory. Tested on Debian 13 only. No Rust, root, model or account needed for the demo.
 
-从 [Linux 预览版 0.4.1](https://github.com/veritaswiki/Norma/releases/tag/v0.4.1) 下载 `.pyz` 和 `.sha256` 到同一目录。`.pyz` 是包含原生程序与 Python 标准库启动器的 ZIP。需要 Python 3.9+、glibc 2.39+、libgcc_s、`sha256sum`、`/proc` 和允许执行程序的临时目录。仅实测 Debian 13；演示无需 Rust、root、模型或账号。
+从 [Linux 预览版 0.4.2](https://github.com/veritaswiki/Norma/releases/tag/v0.4.2) 下载 `.pyz` 和 `.sha256` 到同一目录。`.pyz` 是包含原生程序与 Python 标准库启动器的 ZIP。需要 Python 3.9+、glibc 2.39+、libgcc_s、`sha256sum`、`/proc` 和允许执行程序的临时目录。仅实测 Debian 13；演示无需 Rust、root、模型或账号。
 
 ```bash
-sha256sum -c norma-0.4.1-linux-x86_64.pyz.sha256 && python3 norma-0.4.1-linux-x86_64.pyz
+sha256sum -c norma-0.4.2-linux-x86_64.pyz.sha256 && python3 norma-0.4.2-linux-x86_64.pyz
 ```
 
 Add `--step` to pause between writes. Check the record ID, then `9090` without `8080`. The independent `7070` triggers `!CONFLICT`. MCP hides the values (`ARBITRATION_REQUIRED`); after the writer closes, the CLI shows `PROBE_REQUIRED`. The demo restarts MCP on the same temporary store, checks the conflict and removes the store on normal exit. It never probes a real port.
@@ -14,12 +14,16 @@ Add `--step` to pause between writes. Check the record ID, then `9090` without `
 
 ## Install, then opt into Codex · 安装与授权注册分开
 
+Upgrading from 0.4.1? Stop all clients, back up your store offline, verify the new files and run `--install` again. Restart clients after the switch. Do not repeat `--codex-add` for an existing entry. See [tested clients](clients.md).
+
+从 0.4.1 升级时，先退出所有客户端，离线备份数据目录，校验新包后再次执行 `--install`，再重启客户端。已有注册无需重跑 `--codex-add`。见[客户端实测](clients.md)。
+
 After verification, run only the actions you want. Installation tests a fresh store before switching the link at `~/.local/opt/norma-preview/norma`. It changes neither PATH nor client settings. Keep the archive for notices and removal.
 
 校验后按需执行。安装先在新临时库自测，再切换 `~/.local/opt/norma-preview/norma` 链接，不改 PATH 或客户端设置。保留原包以便查阅许可和卸载。
 
 ```bash
-python3 norma-0.4.1-linux-x86_64.pyz --install
+python3 norma-0.4.2-linux-x86_64.pyz --install
 ```
 
 Only `--codex-add` changes your current Codex profile. It refuses a duplicate `norma-preview`, creates a fresh private store under `~/.local/share/norma-preview-*` and prints its path. This enables local read/write tools across sessions in that profile. Use synthetic data and a separate profile per trust boundary. Restart Codex and inspect `/mcp`. For other clients use [stdio JSON](mcp.md#configure-a-client) with the installed absolute path.
@@ -27,7 +31,7 @@ Only `--codex-add` changes your current Codex profile. It refuses a duplicate `n
 只有 `--codex-add` 会修改当前 Codex 配置。若 `norma-preview` 已存在则停止，否则会在 `~/.local/share/norma-preview-*` 新建私有库并打印路径。同一配置的会话可通过工具读写该库，请用模拟数据，不同信任范围分开配置。重启 Codex 后查看 `/mcp`。其他客户端参照 [stdio JSON](mcp.md#configure-a-client)，替换为安装后的绝对路径。
 
 ```bash
-python3 norma-0.4.1-linux-x86_64.pyz --codex-add
+python3 norma-0.4.2-linux-x86_64.pyz --codex-add
 codex mcp get norma-preview
 ```
 
@@ -39,7 +43,7 @@ Stop clients first. Remove only a registration you created. Uninstall leaves cli
 
 ```bash
 codex mcp remove norma-preview
-python3 norma-0.4.1-linux-x86_64.pyz --uninstall
+python3 norma-0.4.2-linux-x86_64.pyz --uninstall
 ```
 
 Stop on checksum failure. Compare with a separately trusted digest: a sidecar alone cannot authenticate the publisher. For `Permission denied` use a private executable `TMPDIR`; for missing runtime libraries use the source build on a compatible host. On a failed upgrade the previous link stays active. To revert after a successful switch, reinstall the previous verified package. Never open a newer store with older software: use a fresh profile or an offline backup. A failed Codex add may leave an empty store; check `codex mcp get` before retrying.
@@ -54,6 +58,6 @@ From a clean checkout of the same revision, use rustup Rust 1.95.0 (minimal), GC
 
 ```bash
 bash scripts/package-linux.sh
-bash scripts/test-preview.sh target/norma-0.4.1-linux-x86_64.pyz
-python3 -m zipfile -l target/norma-0.4.1-linux-x86_64.pyz
+bash scripts/test-preview.sh target/norma-0.4.2-linux-x86_64.pyz
+python3 -m zipfile -l target/norma-0.4.2-linux-x86_64.pyz
 ```

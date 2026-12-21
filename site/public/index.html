@@ -423,6 +423,21 @@
       details article {
         margin: 13px 0 0;
       }
+      #clients dl {
+        margin: 0;
+      }
+      #clients dt {
+        border-top: 1px solid var(--line);
+        padding-top: 14px;
+        font-weight: bold;
+      }
+      #clients dd {
+        margin: 3px 0 15px;
+        color: var(--muted);
+      }
+      #clients dt:first-child {
+        color: #176344;
+      }
       .stats {
         display: grid;
         grid-template-columns: 1fr 1fr;
@@ -608,9 +623,9 @@
         <div class="intro">
           <a
             class="eyebrow"
-            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.1"
-            data-zh="Linux 预览版 · v0.4.1"
-            >Linux preview · v0.4.1</a
+            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.2"
+            data-zh="Linux 预览版 · v0.4.2"
+            >Linux preview · v0.4.2</a
           >
           <h1>
             <span data-zh="让智能体记住">Agent memory</span><br /><span
@@ -730,11 +745,11 @@
         <div>
           <article>
             <div class="row">
-              <small>Bash · v0.4.1</small
+              <small>Bash · v0.4.2</small
               ><button class="copy" data-zh="复制命令">Copy command</button>
             </div>
             <pre>
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.1-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.1/$f" -o "$f"; echo "387371cb7b4235c1288cfc20986b7dab5c96f8573ad01d57cd618a480ebaa80d  $f" | sha256sum -c -; python3 "$f")</pre>
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.2-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.2/$f" -o "$f"; echo "94abbc00ccd81f418d01781a56b980bcc0e49561cbe22973bc3a5ed2934b9961  $f" | sha256sum -c -; python3 "$f")</pre>
           </article>
           <p>
             <span
@@ -744,7 +759,7 @@
               temp directory. Use synthetic data.</span
             >
             <a
-              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.1"
+              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.2"
               data-zh="下载与校验 ↗"
               >Downloads &amp; checksums ↗</a
             >
@@ -753,7 +768,9 @@
       </section>
       <section class="band" id="film">
         <div>
-          <small data-zh="02 / 终端实拍">02 / Terminal recording</small>
+          <small data-zh="02 / 终端实拍 · 0.4.1"
+            >02 / Terminal recording · 0.4.1</small
+          >
           <h2 data-zh="该信哪个端口？">Which port wins?</h2>
           <p
             data-zh="真实终端，模拟数据。MCP 隐藏冲突值，CLI 展示两个候选。Norma 不会探测端口，也不会替你判断真假。"
@@ -796,7 +813,7 @@
             </summary>
             <p>
               <a
-                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.1"
+                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.2"
                 data-zh="下载 .pyz 与 .sha256"
                 >Download the .pyz and .sha256</a
               >
@@ -811,7 +828,7 @@
                 ><button class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
-sha256sum -c norma-0.4.1-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.1-linux-x86_64.pyz --install</pre>
+sha256sum -c norma-0.4.2-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.2-linux-x86_64.pyz --install</pre>
             </article>
           </details>
           <details>
@@ -831,7 +848,7 @@ sha256sum -c norma-0.4.1-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.1-
                 ><button class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
-python3 norma-0.4.1-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
+python3 norma-0.4.2-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
             </article>
           </details>
           <details>
@@ -851,14 +868,56 @@ python3 norma-0.4.1-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-
               </div>
               <pre>
 codex mcp remove norma-preview
-python3 norma-0.4.1-linux-x86_64.pyz --uninstall</pre>
+python3 norma-0.4.2-linux-x86_64.pyz --uninstall</pre>
             </article>
           </details>
         </div>
       </section>
+      <section class="band" id="clients">
+        <div>
+          <small>04 / Linux x86-64 · v0.4.2</small>
+          <h2 data-zh="客户端实测">Client checks.</h2>
+          <p
+            data-zh="程序调用实测，不代表模型能自主选择工具。不同客户端默认使用独立库。"
+          >
+            These checks use client APIs. They do not test autonomous tool
+            selection. Use a separate store per client.
+          </p>
+          <p>
+            <a
+              href="https://github.com/veritaswiki/Norma/blob/main/docs/clients.md"
+              data-zh="配置、版本与移除说明 ↗"
+              >Setup, versions and removal ↗</a
+            >
+          </p>
+        </div>
+        <dl>
+          <dt>Codex · Pi · VS Code</dt>
+          <dd
+            data-zh="各自跑通 7/7 工具。依次交接同一临时库，重启后仍能看到 9090 与 7070 的冲突。"
+          >
+            7/7 tools each. With one client at a time on a temporary store, all
+            three retained the 9090 vs 7070 conflict after restart.
+          </dd>
+          <dt>Amp · Claude Code</dt>
+          <dd
+            data-zh="Amp 发现 7 项工具，Claude Code 连接成功。未验证工具调用。"
+          >
+            Amp discovered 7 tools. Claude Code connected. Tool calls
+            unverified.
+          </dd>
+          <dt>Antigravity CLI · Cursor · T3 Code</dt>
+          <dd
+            data-zh="反重力仅确认配置已启用。Cursor 需要登录。T3 尚未验证提供方会话。"
+          >
+            Antigravity listed the configuration. Cursor required sign-in. T3
+            provider sessions remain unverified.
+          </dd>
+        </dl>
+      </section>
       <section class="band" id="evidence">
         <div>
-          <small data-zh="04 / 合成评测">04 / Synthetic benchmark</small>
+          <small data-zh="05 / 合成评测">05 / Synthetic benchmark</small>
           <h2 data-zh="看原始证据">Check the data.</h2>
           <p>
             <a
