@@ -1,0 +1,15 @@
+[package]
+name = "norma-lexicon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+norma-sys.workspace = true
+aho-corasick.workspace = true
+blake3.workspace = true
+fst.workspace = true

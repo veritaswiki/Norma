@@ -1,0 +1,16 @@
+[package]
+name = "norma-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+blake3.workspace = true
+norma-core.workspace = true
+norma-lexicon.workspace = true
+norma-sys.workspace = true

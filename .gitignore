@@ -1,0 +1,16 @@
+/target/
+**/__pycache__/
+.local_cache/
+.env
+.env.*
+.amp/
+*.nlx
+*.jsonl
+*.wal
+*.seg
+*.blobs
+*.meta
+*.db
+*.sock
+*.pem
+*.key

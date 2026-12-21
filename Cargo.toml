@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/norma-sys",
+    "crates/norma-lexicon",
+    "crates/norma-lexicon-gen",
+    "crates/norma-core",
+    "crates/norma-ingest",
+    "crates/norma-engine",
+    "crates/norma-store",
+    "crates/norma-server",
+    "crates/norma-cli",
+    "crates/norma-eval",
+]
+default-members = [
+    "crates/norma-lexicon",
+    "crates/norma-core",
+    "crates/norma-ingest",
+    "crates/norma-engine",
+    "crates/norma-store",
+    "crates/norma-server",
+    "crates/norma-cli",
+]
+
+[workspace.package]
+version = "0.4.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+
+[workspace.dependencies]
+norma-sys = { path = "crates/norma-sys" }
+norma-lexicon = { path = "crates/norma-lexicon" }
+norma-core = { path = "crates/norma-core" }
+norma-ingest = { path = "crates/norma-ingest" }
+norma-engine = { path = "crates/norma-engine" }
+norma-store = { path = "crates/norma-store" }
+norma-server = { path = "crates/norma-server" }
+
+aho-corasick = { version = "1", default-features = false, features = ["std", "perf-literal"] }
+arc-swap = "1"
+blake3 = "1"
+fst = { version = "0.4", default-features = false }
+regex = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+
+[profile.release-dist]
+inherits = "release"
+opt-level = "z"
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

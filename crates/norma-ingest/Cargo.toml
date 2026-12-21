@@ -1,0 +1,17 @@
+[package]
+name = "norma-ingest"
+version = "0.4.1"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+
+[dependencies]
+norma-core = { path = "../norma-core" }

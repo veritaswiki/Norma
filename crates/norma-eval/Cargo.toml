@@ -1,0 +1,21 @@
+[package]
+name = "norma-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "norma-eval"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+norma-core.workspace = true
+norma-engine.workspace = true
+norma-server.workspace = true
+norma-store.workspace = true
+regex.workspace = true

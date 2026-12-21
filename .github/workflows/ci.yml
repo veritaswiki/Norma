@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_perf_gates:
+        description: "Run the full release --ultra-strict suite, including hardware-sensitive gates"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_BUILD_JOBS: 4
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  ui-gates:
+    name: UI Bloat & z-index Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Syntax check gate script
+        run: node --check scripts/check-ui-bloat-and-zindex.mjs
+
+      - name: Run UI bloat, magic z-index & raw syntax gate
+        run: node scripts/check-ui-bloat-and-zindex.mjs --repo . --strict
+
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Verify architecture and Rust L1 invariants
+        run: |
+          bash scripts/arch-check.sh
+          bash scripts/check-rust-l1.sh crates/norma-core
+
+  test-and-gates:
+    name: Workspace tests, release evaluation and value checks
+    runs-on: ubuntu-latest
+    needs: [lint]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit & integration tests (production crates)
+        run: cargo test --locked --workspace --exclude norma-eval
+
+      - name: Build release binaries (norma + norma-eval)
+        run: cargo build --release --locked -p norma-cli -p norma-eval
+
+      - name: Run release eval tests except the hardware-sensitive full suite
+        env:
+          NORMA_BIN: ${{ github.workspace }}/target/release/norma
+        run: cargo test --locked --release -p norma-eval -- --skip tests::g11_to_g20_ultra_strict_full_suite_isolated
+
+      - name: Verify truth updates, forks and file drift
+        run: ./target/release/norma-eval --truth-decay-bench --json
+
+      - name: Check state updates and compare retrieval with SQLite FTS5
+        env:
+          NORMA_BIN: ${{ github.workspace }}/target/release/norma
+        run: |
+          python3 -B -m unittest -v scripts/test_memory_value.py
+          python3 -B scripts/verify-memory-value.py --bin "$NORMA_BIN" --json
+
+      - name: Run core adversarial gates (G01-G10)
+        env:
+          NORMA_BIN: ${{ github.workspace }}/target/release/norma
+        run: ./target/release/norma-eval --all-gates
+
+      - name: Run ultra-strict effectiveness & hygiene gates (G11-G17)
+        env:
+          NORMA_BIN: ${{ github.workspace }}/target/release/norma
+        run: |
+          ./target/release/norma-eval \
+            --gate G11 \
+            --gate G12 \
+            --gate G13 \
+            --gate G14 \
+            --gate G15 \
+            --gate G16 \
+            --gate G17
+
+      - name: Run full ultra-strict suite on request
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true }}
+        env:
+          NORMA_BIN: ${{ github.workspace }}/target/release/norma
+        run: |
+          echo "Host vCPUs: $(nproc)"
+          ./target/release/norma-eval --ultra-strict
