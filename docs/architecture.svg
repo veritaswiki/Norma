@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="330" viewBox="0 0 660 330" role="img" aria-labelledby="title desc">
+  <title id="title">Norma's local context pipeline</title>
+  <desc id="desc">A CLI or MCP client sends requests to norma-store. The store reads and writes local NMG1 data through norma-engine and sends selected evidence to norma-core. The compiler's NORM/1 context goes back to the client.</desc>
+  <defs>
+    <marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 11 6 0 12Z" fill="#087368"/>
+    </marker>
+    <marker id="io" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 11 6 0 12Z" fill="#55687c"/>
+    </marker>
+  </defs>
+  <rect width="660" height="330" rx="14" fill="#f6f8fa"/>
+  <g fill="white" stroke="#bcc9d5" stroke-width="1.5">
+    <rect x="21" y="20" width="238" height="93" rx="10"/>
+    <rect x="401" y="20" width="238" height="93" rx="10"/>
+    <rect x="401" y="217" width="238" height="93" rx="10"/>
+    <rect x="21" y="217" width="238" height="93" rx="10" fill="#e1f6ef" stroke="#249586"/>
+  </g>
+  <g font-family="system-ui, sans-serif" text-anchor="middle" fill="#182c40">
+    <g font-size="24" font-weight="650">
+      <text x="140" y="60">CLI or MCP</text>
+      <text x="520" y="60">norma-store</text>
+      <text x="520" y="257">norma-engine</text>
+      <text x="140" y="257" fill="#075f54">norma-core</text>
+    </g>
+    <g font-size="20" fill="#44596d">
+      <text x="140" y="89">Agent client</text>
+      <text x="520" y="89">Scoped retrieval</text>
+      <text x="520" y="286">Local NMG1 files</text>
+      <text x="140" y="286" fill="#075f54">Context compiler</text>
+    </g>
+    <g fill="none" stroke-width="3" stroke="#087368" marker-end="url(#arrow)">
+      <path d="M259 72H397"/>
+      <path d="M437 113V190H226V213"/>
+      <path d="M55 217V117"/>
+      <path d="M604 117V213" stroke="#55687c" marker-start="url(#io)" marker-end="url(#io)"/>
+    </g>
+    <g font-size="20" font-weight="550" fill="#07675d">
+      <text x="330" y="58">Requests</text>
+      <text x="330" y="177">Evidence</text>
+      <text x="122" y="165">NORM/1</text>
+      <text x="520" y="165" fill="#44596d">Read / write</text>
+    </g>
+  </g>
+</svg>

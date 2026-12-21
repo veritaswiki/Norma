@@ -1,62 +1,94 @@
 # Norma
 
-Norma builds a bounded context for an AI agent from facts, rules and their evidence. It runs locally. The default read path needs no model, embedding service or API key.
+[![CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/veritaswiki/Norma)](LICENSE) · [简体中文](README.zh-CN.md)
 
-For example, if a service moves to a new port, a client can identify the old fact with `--supersedes-id`. Norma keeps the evidence and retires the earlier value. Without a replacement link or an applicable read cut, competing writes can remain contested. The caller is responsible for supplying reliable evidence.
+**Local memory for AI agents that need to know when a fact has changed.** Norma is a Rust engine that turns facts, rules and their evidence into context that fits a token budget. The default read path needs no model, embedding service or API key.
 
-This is a **source preview**. Start with a disposable store on a trusted, single-user Linux host. Do not use production data. The on-disk format, CLI and integrations may change. See [security and privacy](SECURITY.md).
+Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. Which port should the agent use?
 
-## Try a local round trip
+- Link `9090` to the fact it replaces. The next query returns `svc:api.port = "9090"` and leaves `8080` out of the context.
+- Write `7070` without saying which state you observed. Norma flags `!CONFLICT` and `PROBE_REQUIRED`. Check the service before connecting.
 
-Use stable Rust with Cargo (edition 2024), a C toolchain and a clean environment. Cargo needs access to the locked dependencies or a populated cache. The commands below use Bash. The last three commands read the store; they do not start a server.
+[Try the CLI](#try-the-cli) · [Connect over MCP](#connect-over-mcp) · [Architecture](#architecture) · [Reproduce the results](#reproduce-the-results) · [Roadmap](ROADMAP.md)
+
+**[Source preview](docs/source-preview.md).** Use synthetic data in a disposable store on a trusted, single-user Linux machine. The storage format and interfaces may change. Read [Security and privacy](SECURITY.md) before importing anything.
+
+## Try the CLI
+
+You'll need Git, stable Rust with Cargo (edition 2024), a C toolchain, Bash and `jq`. Cargo needs the locked dependencies from the registry or a local cache. Run these blocks in one shell.
 
 ```bash
-CARGO_BUILD_JOBS=4 cargo build --release --locked -p norma-cli -p norma-eval
+git clone https://github.com/veritaswiki/Norma.git
+cd Norma
+CARGO_BUILD_JOBS=4 cargo build --release --locked -p norma-cli
+```
+
+Record the first observation and capture its ID. `demo:` references stand in for actual tool receipts. Norma does not probe your network.
+
+```bash
 DATA_DIR=$(mktemp -d)
-./target/release/norma --data-dir "$DATA_DIR" assert \
-  --space default --kind state --subject svc:norma --slot bind_addr \
-  --value 127.0.0.1:19420 --witness tool_receipt --evidence-ref preview:local --json
-./target/release/norma --data-dir "$DATA_DIR" compile \
-  --space default --query "bind_addr" --max-tokens 256 --format json
-./target/release/norma --data-dir "$DATA_DIR" recall "bind_addr" \
-  --space default --limit 5 --json
-./target/release/norma --data-dir "$DATA_DIR" doctor --json
+norma() { ./target/release/norma --data-dir "$DATA_DIR" "$@"; }
+port() {
+  norma assert --space default --kind state --subject svc:api \
+    --slot port --value "$1" --witness tool_receipt \
+    --evidence-ref "demo:$1" --json "${@:2}"
+}
+context() {
+  norma compile --space default --query 'svc:api port' \
+    --max-tokens 256 --format json | jq -r .full_text
+}
+old=$(port 8080 | jq -er .atom.atom_id)
+port 9090 --supersedes-id "$old" | jq .superseded_ids
+context
 ```
 
-Look for `127.0.0.1:19420` in both the compiled text and the recall hits, then `"healthy": true` in the doctor report. Keep `DATA_DIR` for more queries or remove that disposable directory when finished.
-
-## Integrate with an agent
-
-Run `./target/release/norma --help` for commands. For a local MCP client, launch the absolute path to `target/release/norma` with `--data-dir`, the absolute path to a dedicated store, and `mcp` as arguments. Start with `mem_assert` and `mem_compile`. Pass the same `space_id` to both.
-
-To update a fact, pass its `supersedes_id`, or use the `frame_id` from a compile in the same scope and live process. A new process may not recognize a cached frame. After restarting, compile again or use the `snapshot_seq` you actually read as `read_cut_seq`. Check `superseded_ids` and `contested_conflict_group` before assuming the update replaced the previous value.
-
-`norma-core` plans retrieval and compiles a `NORM/1` response. Its frozen prefix holds pinned context, lazy handles point to larger material, and the scoped delta contains query-specific evidence. `norma-store` persists the state in local NMG1 files. `norma-eval` is a separate verification binary.
-
-## Verify the preview
-
-Run from the source root after building the release binaries. Use the default system temporary directory with short paths for Unix sockets. Only run the evaluation harness in release mode. Run timed checks separately on an idle host.
+The replacement lists the old ID. Look for `svc:api.port = "9090"` in the compiled text. Now simulate an independent writer that never read the update:
 
 ```bash
-export CARGO_BUILD_JOBS=4
-export NORMA_BIN="$PWD/target/release/norma"
-cargo test --locked --workspace --exclude norma-eval
-cargo test --locked --release -p norma-eval
-./target/release/norma-eval --truth-decay-bench --json
-./target/release/norma-eval --all-gates --json
-./target/release/norma-eval --ultra-strict --json
-python3 -B -m unittest scripts/test_memory_value.py
-python3 -B scripts/verify-memory-value.py --bin "$NORMA_BIN" --json
+port 7070 | jq .contested_conflict_group
+context
 ```
 
-The Python comparison requires SQLite FTS5. Timing gates depend on the host. These checks use synthetic workloads by default. They do not measure real-world model answer accuracy. Tests that require an optional full lexicon can return early if no pack is installed.
+The conflict group is now non-null. The CLI prints a line like this, with IDs and sequence numbers omitted here:
 
-## Lookup compatibility
+```text
+[!CONFLICT slot=svc:api.port] … => PROBE_REQUIRED
+```
 
-This preview uses [versioned public data and project search rules](THIRD_PARTY.md#sources-of-the-built-in-tables). Place answers, abbreviations and query expansions can differ from earlier builds. For example, `Georgia` now names the country; use `Georgia state` for the US state. `Suzhou` resolves to China without choosing a province, while `苏州` and `宿州` resolve to different provinces. The fallback does not resolve every ambiguity.
+Use `norma recall 'svc:api port' --space default --limit 5 --json` to inspect hits and `norma doctor --json` to check store health. Remove only the disposable directory you created when finished.
 
-The optional lexicon recognizes `cmd` as `command` and `猫` as `cat`, but no longer expands `repo` to `repository`. Topic links such as allergy and asthma indicate related terms, not subtypes. Pin the same NLX1 file for indexing and retrieval. Evaluate a rebuilt pack on a separate store before switching.
+## Connect over MCP
 
-## License
+For a local Model Context Protocol client, configure a stdio server with the absolute path to `target/release/norma` as the command. Pass `--data-dir`, the absolute path to a dedicated store, then `mcp` as three separate arguments. No HTTP listener is needed.
 
-Norma source is licensed under [Apache-2.0](LICENSE). The workspace disables publication to the Cargo registry. See [third-party notices](THIRD_PARTY.md) for dependency licenses, built-in data terms and optional data sources. This distribution includes no benchmark datasets, NLX1 pack, prebuilt binaries or deployment automation.
+The [runnable Python example](docs/mcp.md) starts a fresh server, calls `mem_assert` and `mem_compile`, and checks that the replacement took effect. Use the same `space_id` for both calls. An evidence reference records what your tool reports; the caller must verify it.
+
+## Architecture
+
+![A CLI or MCP client sends writes and queries to norma-store. It uses norma-engine for local storage and passes selected evidence to norma-core, which compiles NORM/1 context for the client.](docs/architecture.svg)
+
+[The store](crates/norma-store/src/recall/compile.rs) selects evidence in scope. [The engine](crates/norma-engine/src) keeps local NMG1 files and a write-ahead log. [The compiler](crates/norma-core/src/compiler) packs pinned context, references to larger items and query-specific facts into a `NORM/1` response. The evaluation harness runs separately.
+
+## Reproduce the results
+
+Run the [synthetic benchmark](crates/norma-eval/src/truth_decay_bench.rs) from the repository root. Use release mode for `norma-eval`.
+
+```bash
+CARGO_BUILD_JOBS=4 cargo run --release --locked -p norma-eval -- \
+  --truth-decay-bench --json
+```
+
+| Synthetic case | Observed in the [source preview](https://github.com/veritaswiki/Norma/commit/e8264d9c5681d9637ed8cd410b0c7cf56a633bb5) |
+| --- | --- |
+| 500 writes to one slot | 499 superseded; only the latest value returned on final recall |
+| Two competing writes per slot, 20 slots | 20 conflicts captured and 20 marked in compiled context |
+| 25 attempts to confirm a claim with its own evidence | All 25 rejected |
+| 20 files, 10 changed | 10 changes detected, no false alarms or misses |
+
+These checks measure state transitions and retrieval on fixed inputs. They do not measure an agent's answer accuracy, production latency or adoption. See [CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) and [local verification](CONTRIBUTING.md#run-the-checks) for the wider suite.
+
+## Contributing and license
+
+Start with a small, reproducible case in the [contribution guide](CONTRIBUTING.md). See the [roadmap](ROADMAP.md) for open questions and the [preview notes](docs/source-preview.md) for compatibility limits.
+
+Norma source is licensed under [Apache-2.0](LICENSE). [Third-party notices](THIRD_PARTY.md) cover dependencies, built-in data and optional sources.
