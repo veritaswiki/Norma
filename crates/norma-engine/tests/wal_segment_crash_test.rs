@@ -602,3 +602,47 @@ fn g26_3_300_spaces_storage_and_wal_ceiling() -> norma_engine::epistemic::Episte
     assert!(db.doctor_check()?.healthy);
     Ok(())
 }
+
+#[test]
+fn segment_format_incompatibility_and_truncation_report_rebuild_required() -> EngineResult<()> {
+    let dir = norma_engine::TempDirGuard::new("norma-seg-compat-errors")?;
+    let seg_path = dir.path().join("compat.seg");
+    let mut writer = Nmg1SegmentWriter::new(7);
+    writer.put_space("compat-v042", b"synthetic-space-payload")?;
+    writer.write_to_path(&seg_path)?;
+
+    let original = fs::read(&seg_path)?;
+
+    let bad_magic = dir.path().join("bad-magic.seg");
+    let mut bytes = original.clone();
+    bytes[0..4].copy_from_slice(b"NOPE");
+    fs::write(&bad_magic, &bytes)?;
+    let err = match Nmg1SegmentReader::open(&bad_magic) {
+        Ok(_) => panic!("tampered magic must be rejected"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, EngineError::InvalidMagic(m) if m == *b"NOPE"));
+    assert!(err.to_string().contains("rebuild required"));
+
+    let bad_ver = dir.path().join("bad-ver.seg");
+    let mut bytes = original.clone();
+    bytes[4..6].copy_from_slice(&42u16.to_le_bytes());
+    fs::write(&bad_ver, &bytes)?;
+    let err = match Nmg1SegmentReader::open(&bad_ver) {
+        Ok(_) => panic!("unsupported version must be rejected"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, EngineError::UnsupportedVersion(42)));
+    assert!(err.to_string().contains("rebuild required"));
+
+    let truncated = dir.path().join("truncated.seg");
+    fs::write(&truncated, &original[..original.len() - 4096])?;
+    let err = match Nmg1SegmentReader::open(&truncated) {
+        Ok(_) => panic!("page-truncated segment must be rejected"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, EngineError::TruncatedInput { .. }));
+    assert!(err.to_string().contains("rebuild required"));
+
+    Ok(())
+}

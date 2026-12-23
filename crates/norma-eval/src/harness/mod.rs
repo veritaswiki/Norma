@@ -1,5 +1,6 @@
 mod metrics;
 mod proc;
+mod report_meta;
 mod rng;
 
 #[cfg(test)]
@@ -114,6 +115,10 @@ pub use self::metrics::{
     LatencySummary, compute_latency_summary, contains_subslice, verify_norm1_framing,
 };
 pub use self::proc::{ChildGuard, TempWorkDir, locate_norma_binary, read_vm_rss_kib};
+pub use self::report_meta::{
+    CheckDependencySpec, EvalEnvironment, GateMetadata, OptionalLexiconImpact,
+    ScorecardCorrectness, ScorecardTiming, gate_metadata,
+};
 pub use self::rng::DeterministicRng;
 
 pub const FIXED_SEED: u64 = 0x4E4F_524D_4100_0001;
@@ -239,12 +244,22 @@ pub struct GateResult {
 
 impl ToJson for GateResult {
     fn to_json(&self) -> JsonValue {
+        let meta = gate_metadata(&self.id);
         let mut m = BTreeMap::new();
         m.insert("track".into(), self.track.to_json());
         m.insert("id".into(), self.id.to_json());
         m.insert("name".into(), self.name.to_json());
         m.insert("passed".into(), self.passed.to_json());
         m.insert("duration_ms".into(), self.duration_ms.to_json());
+        m.insert("timing_sensitive".into(), meta.timing_sensitive.to_json());
+        m.insert(
+            "requires_optional_lexicon_pack".into(),
+            meta.requires_optional_lexicon_pack.to_json(),
+        );
+        m.insert(
+            "optional_lexicon_pack_impact".into(),
+            meta.optional_lexicon_pack_impact.to_json(),
+        );
         m.insert("metrics".into(), self.metrics.clone());
         m.insert("detail".into(), self.detail.to_json());
         JsonValue::Object(m)
@@ -274,7 +289,38 @@ pub struct EvalScorecard {
     pub passed_count: usize,
     pub total_count: usize,
     pub total_duration_ms: u64,
+    pub correctness: ScorecardCorrectness,
+    pub timing: ScorecardTiming,
+    pub environment: EvalEnvironment,
     pub gates: Vec<GateResult>,
+}
+
+impl EvalScorecard {
+    #[must_use]
+    pub fn from_gates(
+        seed: impl Into<String>,
+        norma_binary: impl Into<String>,
+        total_duration_ms: u64,
+        gates: Vec<GateResult>,
+    ) -> Self {
+        let passed_count = gates.iter().filter(|g| g.passed).count();
+        let total_count = gates.len();
+        let all_passed = passed_count == total_count && total_count > 0;
+        let correctness = ScorecardCorrectness::from_gates(&gates);
+        let timing = ScorecardTiming::from_gates(&gates, total_duration_ms);
+        Self {
+            seed: seed.into(),
+            norma_binary: norma_binary.into(),
+            all_passed,
+            passed_count,
+            total_count,
+            total_duration_ms,
+            correctness,
+            timing,
+            environment: EvalEnvironment::current(),
+            gates,
+        }
+    }
 }
 
 impl ToJson for EvalScorecard {
@@ -286,6 +332,9 @@ impl ToJson for EvalScorecard {
         m.insert("passed_count".into(), self.passed_count.to_json());
         m.insert("total_count".into(), self.total_count.to_json());
         m.insert("total_duration_ms".into(), self.total_duration_ms.to_json());
+        m.insert("correctness".into(), self.correctness.to_json());
+        m.insert("timing".into(), self.timing.to_json());
+        m.insert("environment".into(), self.environment.to_json());
         m.insert("gates".into(), self.gates.to_json());
         JsonValue::Object(m)
     }
@@ -294,14 +343,25 @@ impl ToJson for EvalScorecard {
 impl FromJson for EvalScorecard {
     fn from_json(v: &JsonValue) -> Result<Self, JsonError> {
         let m = json_obj(v, "EvalScorecard")?;
+        let total_duration_ms: u64 = json_req(m, "total_duration_ms", "EvalScorecard")?;
+        let gates: Vec<GateResult> = json_req(m, "gates", "EvalScorecard")?;
+        let correctness = json_opt(m, "correctness", "EvalScorecard")?
+            .unwrap_or_else(|| ScorecardCorrectness::from_gates(&gates));
+        let timing = json_opt(m, "timing", "EvalScorecard")?
+            .unwrap_or_else(|| ScorecardTiming::from_gates(&gates, total_duration_ms));
+        let environment =
+            json_opt(m, "environment", "EvalScorecard")?.unwrap_or_else(EvalEnvironment::current);
         Ok(Self {
             seed: json_req(m, "seed", "EvalScorecard")?,
             norma_binary: json_req(m, "norma_binary", "EvalScorecard")?,
             all_passed: json_req(m, "all_passed", "EvalScorecard")?,
             passed_count: json_req(m, "passed_count", "EvalScorecard")?,
             total_count: json_req(m, "total_count", "EvalScorecard")?,
-            total_duration_ms: json_req(m, "total_duration_ms", "EvalScorecard")?,
-            gates: json_req(m, "gates", "EvalScorecard")?,
+            total_duration_ms,
+            correctness,
+            timing,
+            environment,
+            gates,
         })
     }
 }

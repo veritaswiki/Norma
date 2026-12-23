@@ -168,8 +168,26 @@ fn parse_cli() -> Result<Option<EvalCli>, String> {
 
 fn print_human_scorecard(card: &EvalScorecard) {
     println!(
-        "norma-eval scorecard: {}/{} passed (seed={}, total={} ms, bin={})",
-        card.passed_count, card.total_count, card.seed, card.total_duration_ms, card.norma_binary
+        "norma-eval scorecard: {}/{} passed (correctness={}/{}, timing={}/{}, seed={}, total={} ms, bin={})",
+        card.passed_count,
+        card.total_count,
+        card.correctness.passed_count,
+        card.correctness.total_count,
+        card.timing.passed_count,
+        card.timing.total_count,
+        card.seed,
+        card.total_duration_ms,
+        card.norma_binary
+    );
+    println!(
+        "  env: {} | target={} ({}) | {}/{} | cpus={} | optional_lexicon_pack_loaded={}",
+        card.environment.rustc,
+        card.environment.target,
+        card.environment.profile,
+        card.environment.os,
+        card.environment.arch,
+        card.environment.logical_cpus,
+        card.environment.optional_lexicon_pack_loaded
     );
     for g in &card.gates {
         let badge = if g.passed { "PASS" } else { "FAIL" };

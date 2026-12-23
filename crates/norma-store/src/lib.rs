@@ -81,6 +81,11 @@ pub use workspace_lint::{
     FrontmatterCollisionIssue, SecretPatternIssue, WorkspaceLintReport,
 };
 
+#[must_use]
+pub fn optional_lexicon_pack_loaded() -> bool {
+    norma_lexicon::default_lexicon().is_some()
+}
+
 struct SharedHandles {
     config: StoreConfig,
     db_path: PathBuf,

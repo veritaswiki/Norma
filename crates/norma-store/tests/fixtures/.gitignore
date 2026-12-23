@@ -1,0 +1,4 @@
+# Allow frozen synthetic compatibility snapshot fixtures under tests/fixtures/.
+!*.seg
+!*.meta
+!*.nmgs

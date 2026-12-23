@@ -24,19 +24,31 @@ impl From<std::io::Error> for EngineError {
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidMagic(m) => write!(f, "invalid NMG1 magic: {m:?}"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported NMG1 version: {v}"),
+            Self::InvalidMagic(m) => write!(
+                f,
+                "invalid NMG1 magic: {m:?} (incompatible storage format; rebuild required)"
+            ),
+            Self::UnsupportedVersion(v) => write!(
+                f,
+                "unsupported NMG1 version: {v} (incompatible storage format; rebuild required)"
+            ),
             Self::CorruptChecksum { page_id } => {
-                write!(f, "corrupt page checksum on page {page_id}")
+                write!(
+                    f,
+                    "corrupt page checksum on page {page_id} (storage snapshot damaged; rebuild required)"
+                )
             }
             Self::TruncatedInput { expected, actual } => {
                 write!(
                     f,
-                    "truncated input: expected {expected} bytes, got {actual}"
+                    "truncated input: expected {expected} bytes, got {actual} (incomplete storage snapshot; rebuild required)"
                 )
             }
             Self::UnalignedOffset { offset, align } => {
-                write!(f, "unaligned offset {offset} for alignment {align}")
+                write!(
+                    f,
+                    "unaligned offset {offset} for alignment {align} (corrupt or truncated storage snapshot; rebuild required)"
+                )
             }
             Self::InvalidUtf8 => f.write_str("invalid UTF-8"),
             Self::InvalidSectionTag(tag) => write!(f, "invalid section tag: {tag}"),

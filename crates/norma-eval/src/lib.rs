@@ -38,9 +38,11 @@ pub use gates_math_beauty::run_g25;
 pub use gates_perf_1000x::{EffectivenessPrerequisite, run_g18, run_g19, run_g20, run_g21};
 pub use gates_security::run_g06;
 pub use harness::{
-    ChildGuard, DeterministicRng, EvalScorecard, EvalTraceRecord, EvalTrack, FIXED_SEED,
-    GateOutcome, GateResult, LatencySummary, TempWorkDir, compute_latency_summary,
-    export_traces_jsonl, gate_eval_track, locate_norma_binary, read_vm_rss_kib,
+    CheckDependencySpec, ChildGuard, DeterministicRng, EvalEnvironment, EvalScorecard,
+    EvalTraceRecord, EvalTrack, FIXED_SEED, GateMetadata, GateOutcome, GateResult, LatencySummary,
+    OptionalLexiconImpact, ScorecardCorrectness, ScorecardTiming, TempWorkDir,
+    compute_latency_summary, export_traces_jsonl, gate_eval_track, gate_metadata,
+    locate_norma_binary, read_vm_rss_kib,
 };
 pub use public_bench::{
     CategoryBenchMetrics, Decision2CalibrationStats, PublicBenchArmReport,
@@ -112,17 +114,13 @@ pub fn run_gates_with_config(
         if let Some(out_os) = std::env::var_os(gates_bench::ENV_G08_OUT) {
             let t0 = Instant::now();
             let res = gates_bench::run_g08_to_isolated_out(std::path::Path::new(&out_os))?;
-            let passed = res.passed;
             let total_duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-            return Ok(EvalScorecard {
-                seed: format!("0x{:016X}", config.seed),
-                norma_binary: String::new(),
-                all_passed: passed,
-                passed_count: usize::from(passed),
-                total_count: 1,
+            return Ok(EvalScorecard::from_gates(
+                format!("0x{:016X}", config.seed),
+                String::new(),
                 total_duration_ms,
-                gates: vec![res],
-            });
+                vec![res],
+            ));
         }
         if let Some(spec_os) = std::env::var_os(gates_perf_1000x::ENV_G18_SPEC) {
             let out_os = std::env::var_os(gates_perf_1000x::ENV_G18_OUT);
@@ -131,17 +129,13 @@ pub fn run_gates_with_config(
                 std::path::Path::new(&spec_os),
                 out_os.as_deref().map(std::path::Path::new),
             )?;
-            let passed = res.passed;
             let total_duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-            return Ok(EvalScorecard {
-                seed: format!("0x{:016X}", config.seed),
-                norma_binary: String::new(),
-                all_passed: passed,
-                passed_count: usize::from(passed),
-                total_count: 1,
+            return Ok(EvalScorecard::from_gates(
+                format!("0x{:016X}", config.seed),
+                String::new(),
                 total_duration_ms,
-                gates: vec![res],
-            });
+                vec![res],
+            ));
         }
         if let Some(spec_os) = std::env::var_os(gates_perf_1000x::ENV_G20_SPEC) {
             let out_os = std::env::var_os(gates_perf_1000x::ENV_G20_OUT);
@@ -150,17 +144,13 @@ pub fn run_gates_with_config(
                 std::path::Path::new(&spec_os),
                 out_os.as_deref().map(std::path::Path::new),
             )?;
-            let passed = res.passed;
             let total_duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-            return Ok(EvalScorecard {
-                seed: format!("0x{:016X}", config.seed),
-                norma_binary: String::new(),
-                all_passed: passed,
-                passed_count: usize::from(passed),
-                total_count: 1,
+            return Ok(EvalScorecard::from_gates(
+                format!("0x{:016X}", config.seed),
+                String::new(),
                 total_duration_ms,
-                gates: vec![res],
-            });
+                vec![res],
+            ));
         }
         if let Some(spec_os) = std::env::var_os(gates_perf_1000x::ENV_G21_SPEC) {
             let out_os = std::env::var_os(gates_perf_1000x::ENV_G21_OUT);
@@ -169,17 +159,13 @@ pub fn run_gates_with_config(
                 std::path::Path::new(&spec_os),
                 out_os.as_deref().map(std::path::Path::new),
             )?;
-            let passed = res.passed;
             let total_duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-            return Ok(EvalScorecard {
-                seed: format!("0x{:016X}", config.seed),
-                norma_binary: String::new(),
-                all_passed: passed,
-                passed_count: usize::from(passed),
-                total_count: 1,
+            return Ok(EvalScorecard::from_gates(
+                format!("0x{:016X}", config.seed),
+                String::new(),
                 total_duration_ms,
-                gates: vec![res],
-            });
+                vec![res],
+            ));
         }
     }
 
@@ -341,19 +327,13 @@ pub fn run_gates_with_config(
     }
 
     let total_duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let passed_count = gates.iter().filter(|g| g.passed).count();
-    let total_count = gates.len();
-    let all_passed = passed_count == total_count && total_count > 0;
 
-    Ok(EvalScorecard {
-        seed: format!("0x{:016X}", config.seed),
+    Ok(EvalScorecard::from_gates(
+        format!("0x{:016X}", config.seed),
         norma_binary,
-        all_passed,
-        passed_count,
-        total_count,
         total_duration_ms,
         gates,
-    })
+    ))
 }
 
 fn run_effectiveness_gate(id: &str, corpus: &EvalCorpus) -> Result<GateResult, String> {
@@ -711,14 +691,11 @@ mod tests {
         assert_eq!(gate_eval_track("G11"), EvalTrack::Capability);
         assert_eq!(gate_eval_track("G18"), EvalTrack::Regression);
 
-        let card = EvalScorecard {
-            seed: "0x1".to_string(),
-            norma_binary: "norma".to_string(),
-            all_passed: false,
-            passed_count: 1,
-            total_count: 2,
-            total_duration_ms: 15,
-            gates: vec![
+        let card = EvalScorecard::from_gates(
+            "0x1",
+            "norma",
+            15,
+            vec![
                 GateResult {
                     track: gate_eval_track("G01"),
                     id: "G01".to_string(),
@@ -739,7 +716,7 @@ mod tests {
                         .to_string(),
                 },
             ],
-        };
+        );
 
         let tmp = norma_store::TempDirGuard::new("eval-trace-test").expect("tempdir");
         let trace_path = tmp.path().join("traces.jsonl");

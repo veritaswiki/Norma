@@ -132,6 +132,13 @@ impl NativeDbInner {
             let bytes: &[u8] = &view;
             self.space_files_bytes_read
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            if bytes.len() < entry.file_len as usize {
+                return Err(EngineError::TruncatedInput {
+                    expected: entry.file_len as usize,
+                    actual: bytes.len(),
+                }
+                .into());
+            }
             if bytes.len() != entry.file_len as usize {
                 return Err(EngineError::Codec("space segment file length mismatch".into()).into());
             }

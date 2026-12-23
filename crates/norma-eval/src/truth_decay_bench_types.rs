@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use norma_core::json::{JsonValue, ToJson};
 
 use crate::corpus_loader::LatencyUsSummary;
+use crate::harness::{CheckDependencySpec, EvalEnvironment};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlotSupersessionMetric {
@@ -150,11 +151,106 @@ impl ToJson for ReproducibilityLatencyMetric {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReproducibilityCorrectnessMetric {
+    pub llm_tokens_used: u64,
+    pub run1_canonical_blake3: String,
+    pub run2_canonical_blake3: String,
+    pub byte_exact_reproducible: bool,
+    pub passed: bool,
+}
+
+impl ToJson for ReproducibilityCorrectnessMetric {
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("llm_tokens_used".into(), self.llm_tokens_used.to_json());
+        m.insert(
+            "run1_canonical_blake3".into(),
+            self.run1_canonical_blake3.to_json(),
+        );
+        m.insert(
+            "run2_canonical_blake3".into(),
+            self.run2_canonical_blake3.to_json(),
+        );
+        m.insert(
+            "byte_exact_reproducible".into(),
+            self.byte_exact_reproducible.to_json(),
+        );
+        m.insert("passed".into(), self.passed.to_json());
+        JsonValue::Object(m)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TruthDecayCorrectness {
+    pub all_passed: bool,
+    pub slot_supersession: SlotSupersessionMetric,
+    pub contested_fork: ContestedForkMetric,
+    pub echo_chamber: EchoChamberMetric,
+    pub file_digest_drift: FileDigestDriftMetric,
+    pub reproducibility: ReproducibilityCorrectnessMetric,
+    pub checks: Vec<CheckDependencySpec>,
+    pub optional_lexicon_pack_required_checks: Vec<String>,
+    pub optional_lexicon_pack_affected_checks: Vec<String>,
+}
+
+impl ToJson for TruthDecayCorrectness {
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("all_passed".into(), self.all_passed.to_json());
+        m.insert("slot_supersession".into(), self.slot_supersession.to_json());
+        m.insert("contested_fork".into(), self.contested_fork.to_json());
+        m.insert("echo_chamber".into(), self.echo_chamber.to_json());
+        m.insert("file_digest_drift".into(), self.file_digest_drift.to_json());
+        m.insert("reproducibility".into(), self.reproducibility.to_json());
+        m.insert("checks".into(), self.checks.to_json());
+        m.insert(
+            "optional_lexicon_pack_required_checks".into(),
+            self.optional_lexicon_pack_required_checks.to_json(),
+        );
+        m.insert(
+            "optional_lexicon_pack_affected_checks".into(),
+            self.optional_lexicon_pack_affected_checks.to_json(),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TruthDecayTiming {
+    pub hardware_dependent: bool,
+    pub probe_iterations: usize,
+    pub total_duration_ms: u64,
+    pub recall_latency_us: LatencyUsSummary,
+    pub compile_latency_us: LatencyUsSummary,
+}
+
+impl ToJson for TruthDecayTiming {
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "hardware_dependent".into(),
+            self.hardware_dependent.to_json(),
+        );
+        m.insert("probe_iterations".into(), self.probe_iterations.to_json());
+        m.insert("total_duration_ms".into(), self.total_duration_ms.to_json());
+        m.insert("recall_latency_us".into(), self.recall_latency_us.to_json());
+        m.insert(
+            "compile_latency_us".into(),
+            self.compile_latency_us.to_json(),
+        );
+        JsonValue::Object(m)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TruthDecayReport {
     pub benchmark: String,
     pub seed: String,
     pub all_passed: bool,
+    pub correctness: TruthDecayCorrectness,
+    pub timing: TruthDecayTiming,
+    pub environment: EvalEnvironment,
     pub slot_supersession: SlotSupersessionMetric,
     pub contested_fork: ContestedForkMetric,
     pub echo_chamber: EchoChamberMetric,
@@ -168,6 +264,9 @@ impl ToJson for TruthDecayReport {
         m.insert("benchmark".into(), self.benchmark.to_json());
         m.insert("seed".into(), self.seed.to_json());
         m.insert("all_passed".into(), self.all_passed.to_json());
+        m.insert("correctness".into(), self.correctness.to_json());
+        m.insert("timing".into(), self.timing.to_json());
+        m.insert("environment".into(), self.environment.to_json());
         m.insert("slot_supersession".into(), self.slot_supersession.to_json());
         m.insert("contested_fork".into(), self.contested_fork.to_json());
         m.insert("echo_chamber".into(), self.echo_chamber.to_json());

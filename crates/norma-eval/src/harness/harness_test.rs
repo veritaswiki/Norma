@@ -1,14 +1,15 @@
 use std::fs;
 use std::process::Command;
 
-use norma_core::json::from_json_str;
+use norma_core::json::{FromJson, ToJson, from_json_str, to_json_string};
 
 use crate::eval_json;
 
 use super::{
-    ChildGuard, DeterministicRng, EvalScorecard, EvalTraceRecord, EvalTrack, FIXED_SEED,
-    GateOutcome, TempWorkDir, compute_latency_summary, contains_subslice, execute_gate,
-    export_traces_jsonl, gate_eval_track, verify_norm1_framing,
+    ChildGuard, DeterministicRng, EvalEnvironment, EvalScorecard, EvalTraceRecord, EvalTrack,
+    FIXED_SEED, GateOutcome, OptionalLexiconImpact, TempWorkDir, compute_latency_summary,
+    contains_subslice, execute_gate, export_traces_jsonl, gate_eval_track, gate_metadata,
+    verify_norm1_framing,
 };
 
 #[test]
@@ -43,15 +44,7 @@ fn export_traces_jsonl_redacts_dynamic_secret_canary() {
     let g_fail = execute_gate("G06", "sec", || {
         Err(format!("leaked credential {canary} in trace"))
     });
-    let card = EvalScorecard {
-        seed: format!("0x{FIXED_SEED:016X}"),
-        norma_binary: "norma".to_string(),
-        all_passed: false,
-        passed_count: 0,
-        total_count: 1,
-        total_duration_ms: 1,
-        gates: vec![g_fail],
-    };
+    let card = EvalScorecard::from_gates(format!("0x{FIXED_SEED:016X}"), "norma", 1, vec![g_fail]);
 
     let written = export_traces_jsonl(&card, &out_path).expect("export traces");
     assert_eq!(written, 1);
@@ -119,4 +112,117 @@ fn temp_work_dir_and_child_guard_double_consume() {
     assert!(guard.child_mut().is_some());
     assert!(guard.sigkill_and_wait().is_ok());
     assert!(guard.sigkill_and_wait().is_err());
+}
+
+#[test]
+fn scorecard_decouples_correctness_timing_environment_and_lexicon_annotations() {
+    assert!(!gate_metadata("G01").timing_sensitive);
+    assert!(gate_metadata("G08").timing_sensitive);
+    assert!(gate_metadata("G18").timing_sensitive);
+    assert_eq!(
+        gate_metadata("G12").optional_lexicon_pack_impact,
+        OptionalLexiconImpact::OptionalExpansion
+    );
+    assert!(!gate_metadata("G12").requires_optional_lexicon_pack);
+    assert_eq!(
+        gate_metadata("G01").optional_lexicon_pack_impact,
+        OptionalLexiconImpact::None
+    );
+
+    let g01 = execute_gate("G01", "budget", || {
+        Ok(GateOutcome::pass(eval_json!({}), "ok"))
+    });
+    let g12 = execute_gate("G12", "bilingual", || {
+        Ok(GateOutcome::pass(eval_json!({}), "ok"))
+    });
+    let g08 = execute_gate("G08", "latency", || {
+        Ok(GateOutcome::fail(eval_json!({"p99_ms": 15.0}), "slow host"))
+    });
+
+    let card = EvalScorecard::from_gates(
+        format!("0x{FIXED_SEED:016X}"),
+        "norma",
+        42,
+        vec![g01, g12, g08],
+    );
+
+    assert!(!card.all_passed);
+    assert_eq!(card.passed_count, 2);
+    assert_eq!(card.total_count, 3);
+    assert!(card.correctness.all_passed);
+    assert_eq!(card.correctness.passed_count, 2);
+    assert_eq!(card.correctness.total_count, 2);
+    assert_eq!(card.correctness.gate_ids, vec!["G01", "G12"]);
+    assert!(card.correctness.failed_gate_ids.is_empty());
+    assert!(
+        card.correctness
+            .optional_lexicon_pack_required_gates
+            .is_empty()
+    );
+    assert_eq!(
+        card.correctness.optional_lexicon_pack_affected_gates,
+        vec!["G12"]
+    );
+
+    assert!(card.timing.has_timing_sensitive_gates);
+    assert!(!card.timing.all_passed);
+    assert_eq!(card.timing.passed_count, 0);
+    assert_eq!(card.timing.total_count, 1);
+    assert_eq!(card.timing.timing_sensitive_gate_ids, vec!["G08"]);
+    assert_eq!(card.timing.failed_gate_ids, vec!["G08"]);
+    assert_eq!(card.timing.total_duration_ms, 42);
+    assert_eq!(card.timing.per_gate_duration_ms.len(), 3);
+
+    assert!(!card.environment.rustc.is_empty());
+    assert!(!card.environment.target.is_empty());
+    assert_eq!(card.environment.os, std::env::consts::OS);
+    assert_eq!(card.environment.arch, std::env::consts::ARCH);
+    assert!(card.environment.logical_cpus >= 1);
+
+    let json_val = card.to_json();
+    let json_obj = json_val.as_object().expect("scorecard json object");
+    for key in [
+        "seed",
+        "norma_binary",
+        "all_passed",
+        "passed_count",
+        "total_count",
+        "total_duration_ms",
+        "correctness",
+        "timing",
+        "environment",
+        "gates",
+    ] {
+        assert!(json_obj.contains_key(key), "missing top-level key '{key}'");
+    }
+
+    let roundtrip = EvalScorecard::from_json(&json_val).expect("roundtrip EvalScorecard");
+    assert_eq!(roundtrip.correctness, card.correctness);
+    assert_eq!(roundtrip.timing, card.timing);
+    assert_eq!(roundtrip.environment, card.environment);
+
+    let legacy_gate = eval_json!({
+        "track": "regression",
+        "id": "G01",
+        "name": "budget",
+        "passed": true,
+        "duration_ms": 7u64,
+        "metrics": {},
+        "detail": "ok"
+    });
+    let legacy_json = eval_json!({
+        "seed": "0x1",
+        "norma_binary": "norma",
+        "all_passed": true,
+        "passed_count": 1usize,
+        "total_count": 1usize,
+        "total_duration_ms": 7u64,
+        "gates": [legacy_gate]
+    });
+    let parsed_legacy: EvalScorecard =
+        from_json_str(&to_json_string(&legacy_json)).expect("parse legacy scorecard JSON");
+    assert!(parsed_legacy.correctness.all_passed);
+    assert_eq!(parsed_legacy.correctness.gate_ids, vec!["G01"]);
+    assert!(!parsed_legacy.timing.has_timing_sensitive_gates);
+    assert_eq!(parsed_legacy.environment, EvalEnvironment::current());
 }

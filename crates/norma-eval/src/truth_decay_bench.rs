@@ -16,12 +16,13 @@ use norma_store::{
 };
 
 use crate::corpus_loader::compute_latency_us_from_ns;
-use crate::harness::TempWorkDir;
+use crate::harness::{CheckDependencySpec, EvalEnvironment, OptionalLexiconImpact, TempWorkDir};
 
 use truth_decay_bench_types::{CanonicalProofSnapshot, SingleRunOutcome};
 pub use truth_decay_bench_types::{
-    ContestedForkMetric, EchoChamberMetric, FileDigestDriftMetric, ReproducibilityLatencyMetric,
-    SlotSupersessionMetric, TruthDecayReport,
+    ContestedForkMetric, EchoChamberMetric, FileDigestDriftMetric,
+    ReproducibilityCorrectnessMetric, ReproducibilityLatencyMetric, SlotSupersessionMetric,
+    TruthDecayCorrectness, TruthDecayReport, TruthDecayTiming,
 };
 
 const SUPERSESSION_UPDATES: usize = 500;
@@ -526,6 +527,7 @@ fn execute_single_run(label: &str, seed: u64) -> Result<SingleRunOutcome, String
 }
 
 pub fn run_truth_decay_benchmark(seed: u64) -> Result<TruthDecayReport, String> {
+    let bench_start = Instant::now();
     let r1 = execute_single_run("truth-decay-r1", seed)?;
     let r2 = execute_single_run("truth-decay-r2", seed)?;
 
@@ -542,16 +544,25 @@ pub fn run_truth_decay_benchmark(seed: u64) -> Result<TruthDecayReport, String> 
 
     let recall_latency_us = compute_latency_us_from_ns(&mut all_recall);
     let compile_latency_us = compute_latency_us_from_ns(&mut all_compile);
+    let total_duration_ms = u64::try_from(bench_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let repro_passed = byte_exact_reproducible
         && r1.proof.within_run_compile_byte_exact
         && r2.proof.within_run_compile_byte_exact
         && recall_latency_us.count == LATENCY_PROBES * 2;
 
+    let reproducibility_correctness = ReproducibilityCorrectnessMetric {
+        llm_tokens_used: 0,
+        run1_canonical_blake3: h1.clone(),
+        run2_canonical_blake3: h2.clone(),
+        byte_exact_reproducible,
+        passed: repro_passed,
+    };
+
     let reproducibility_latency = ReproducibilityLatencyMetric {
         llm_tokens_used: 0,
         probe_iterations: LATENCY_PROBES * 2,
-        recall_latency_us,
-        compile_latency_us,
+        recall_latency_us: recall_latency_us.clone(),
+        compile_latency_us: compile_latency_us.clone(),
         run1_canonical_blake3: h1,
         run2_canonical_blake3: h2,
         byte_exact_reproducible,
@@ -564,10 +575,71 @@ pub fn run_truth_decay_benchmark(seed: u64) -> Result<TruthDecayReport, String> 
         && r1.proof.file_digest_drift.passed
         && reproducibility_latency.passed;
 
+    let checks = vec![
+        CheckDependencySpec {
+            id: "slot_supersession".to_string(),
+            passed: r1.proof.slot_supersession.passed,
+            timing_sensitive: false,
+            requires_optional_lexicon_pack: false,
+            optional_lexicon_pack_impact: OptionalLexiconImpact::None,
+        },
+        CheckDependencySpec {
+            id: "contested_fork".to_string(),
+            passed: r1.proof.contested_fork.passed,
+            timing_sensitive: false,
+            requires_optional_lexicon_pack: false,
+            optional_lexicon_pack_impact: OptionalLexiconImpact::None,
+        },
+        CheckDependencySpec {
+            id: "echo_chamber".to_string(),
+            passed: r1.proof.echo_chamber.passed,
+            timing_sensitive: false,
+            requires_optional_lexicon_pack: false,
+            optional_lexicon_pack_impact: OptionalLexiconImpact::None,
+        },
+        CheckDependencySpec {
+            id: "file_digest_drift".to_string(),
+            passed: r1.proof.file_digest_drift.passed,
+            timing_sensitive: false,
+            requires_optional_lexicon_pack: false,
+            optional_lexicon_pack_impact: OptionalLexiconImpact::None,
+        },
+        CheckDependencySpec {
+            id: "byte_exact_reproducibility".to_string(),
+            passed: reproducibility_correctness.passed,
+            timing_sensitive: false,
+            requires_optional_lexicon_pack: false,
+            optional_lexicon_pack_impact: OptionalLexiconImpact::None,
+        },
+    ];
+
+    let correctness = TruthDecayCorrectness {
+        all_passed,
+        slot_supersession: r1.proof.slot_supersession.clone(),
+        contested_fork: r1.proof.contested_fork.clone(),
+        echo_chamber: r1.proof.echo_chamber.clone(),
+        file_digest_drift: r1.proof.file_digest_drift.clone(),
+        reproducibility: reproducibility_correctness,
+        checks,
+        optional_lexicon_pack_required_checks: Vec::new(),
+        optional_lexicon_pack_affected_checks: Vec::new(),
+    };
+
+    let timing = TruthDecayTiming {
+        hardware_dependent: true,
+        probe_iterations: LATENCY_PROBES * 2,
+        total_duration_ms,
+        recall_latency_us,
+        compile_latency_us,
+    };
+
     Ok(TruthDecayReport {
         benchmark: "norma_v6_truth_decay_bench".to_string(),
         seed: format!("0x{seed:016X}"),
         all_passed,
+        correctness,
+        timing,
+        environment: EvalEnvironment::current(),
         slot_supersession: r1.proof.slot_supersession,
         contested_fork: r1.proof.contested_fork,
         echo_chamber: r1.proof.echo_chamber,
@@ -586,13 +658,23 @@ pub fn render_truth_decay_markdown(r: &TruthDecayReport) -> String {
         &r.file_digest_drift,
         &r.reproducibility_latency,
     );
+    let env = &r.environment;
     let mut out = format!(
         "# Norma Truth Decay Benchmark Report\n\n\
-         - **Seed**: `{}`\n- **Overall**: **{}**\n- **Canonical Proof BLAKE3**: `{}`\n\n\
+         - **Seed**: `{}`\n- **Overall**: **{}** (correctness={})\n- **Canonical Proof BLAKE3**: `{}`\n\
+         - **Environment**: `{}` | target `{}` ({}) | `{}/{}` | `{} CPUs` | optional_lexicon_pack_loaded=`{}`\n\n\
          | Metric | Result | Score / Latency | Status |\n| --- | --- | --- | --- |\n",
         r.seed,
         badge(r.all_passed),
+        badge(r.correctness.all_passed),
         l.run1_canonical_blake3,
+        env.rustc,
+        env.target,
+        env.profile,
+        env.os,
+        env.arch,
+        env.logical_cpus,
+        env.optional_lexicon_pack_loaded,
     );
     out.push_str(&format!(
         "| (a) 500-Update Slot Supersession | {}/{} superseded, {} stale resurrected | {:.2}% | {} |\n\

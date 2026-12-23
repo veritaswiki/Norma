@@ -5,8 +5,8 @@ The [source preview](docs/source-preview.md) already lets agents replace facts, 
 | Priority | What would count as progress |
 | --- | --- |
 | Make client updates easier to verify | Publish matching CLI and MCP examples for a stale read, a process restart and a confirmed replacement. Check the conflict group and final active value in each case. |
-| Document storage compatibility | Test a disposable snapshot against each proposed format change. Record which versions can reopen it and when a rebuild is required. |
-| Make evaluation easier to compare | Report correctness separately from timing, record the toolchain and machine for timed runs, and identify tests that need optional data. |
+| Document storage compatibility | Test a disposable snapshot against each proposed format change. Record which versions can reopen it and when a rebuild is required. *(In progress: a frozen synthetic `v0.4.2` snapshot and compatibility suite in `crates/norma-store/tests/storage_compat_v042.rs` now verify lossless read-only/read-write reopen plus explicit rebuild-required errors on tampered magic/version or truncated tails; future format revisions remain to be appended.)* |
+| Make evaluation easier to compare | Report correctness separately from timing, record the toolchain and machine for timed runs, and identify tests that need optional data. *(In progress: `norma-eval` JSON scorecards and truth-decay reports now emit separate `correctness`, `timing`, and `environment` groups alongside top-level compatibility fields, and annotate optional lexicon pack dependencies per check.)* |
 | Improve multilingual lookup | Add paired queries for ambiguous place names and abbreviations. Compare built-in and optional lexicon results without redistributing restricted inputs. |
 
 If you can reproduce a case that falls outside the [current benchmark](README.md#reproduce-the-results), share a minimal synthetic example using the [contribution guide](CONTRIBUTING.md#report-a-problem).
