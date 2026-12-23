@@ -4,8 +4,8 @@
 #
 # Zero external dependencies (POSIX bash + awk + grep + find + sort).
 # Uses SIGPIPE-safe here-strings (<<<) across all production Rust files
-# (excluding #[cfg(test)] items, target/, tests/, benches/, examples/,
-# *_test.rs, tests.rs, tests_*.rs, and build.rs):
+# (excluding #[cfg(test)] items, #[test] functions, target/, tests/, benches/,
+# examples/, *_test.rs, *_proptest.rs, tests.rs, tests_*.rs, and build.rs):
 #   [1] Unsafe boundary: unsafe block / unsafe impl Send|Sync without // SAFETY: (FAIL)
 #   [2] FFI boundary: extern "C"/"system" fn without catch_unwind or // SAFETY-FFI: (WARN)
 #   [3] Panic hygiene: production .unwrap() (FAIL) & .expect() (WARN); escape // INVARIANT:
@@ -65,7 +65,34 @@ EOF
     exit 1
   fi
 
-  echo "[SELF-TEST OK] check-rust-l1.sh rejected production .unwrap() and undocumented unsafe"
+  mkdir -p "$TMP_DIR/bad-derive-secret/crates/norma-cli/src"
+  cat >"$TMP_DIR/bad-derive-secret/crates/norma-cli/src/lib.rs" <<'EOF'
+#[derive(Debug)]
+pub struct ServeConfig {
+    pub auth_token: Option<String>,
+}
+EOF
+  DERIVE_OUT="$(bash "$0" "$TMP_DIR/bad-derive-secret/crates" 2>&1)"
+  if ! grep -qE '^\[WARN\].*Copy/Debug/Serialize derive' <<<"$DERIVE_OUT"; then
+    echo "[SELF-TEST FAIL] single-trait #[derive(Debug)] on auth_token struct did not trigger warning" >&2
+    exit 1
+  fi
+
+  mkdir -p "$TMP_DIR/bad-cfg-test-header/crates/norma-store/src"
+  cat >"$TMP_DIR/bad-cfg-test-header/crates/norma-store/src/lib.rs" <<'EOF'
+#[cfg(test)]
+use std::fmt;
+
+pub fn bad_after_cfg_test(v: Option<u32>) -> u32 {
+    v.unwrap()
+}
+EOF
+  if bash "$0" "$TMP_DIR/bad-cfg-test-header/crates" >/dev/null 2>&1; then
+    echo "[SELF-TEST FAIL] production .unwrap() after top-level #[cfg(test)] use was not rejected" >&2
+    exit 1
+  fi
+
+  echo "[SELF-TEST OK] check-rust-l1.sh rejected production .unwrap(), undocumented unsafe, single-trait #[derive(Debug)] on auth_token, and post-#[cfg(test)] .unwrap()"
   exit 0
 fi
 
@@ -87,7 +114,7 @@ while IFS= read -r f; do
 done < <(find "$TARGET_DIR" -type f -name '*.rs' \
   -not -path '*/target/*' -not -path '*/.git/*' \
   -not -path '*/tests/*' -not -path '*/benches/*' -not -path '*/examples/*' \
-  -not -name '*_test.rs' -not -name 'tests.rs' -not -name 'tests_*.rs' \
+  -not -name '*_test.rs' -not -name '*_proptest.rs' -not -name 'tests.rs' -not -name 'tests_*.rs' \
   -not -name 'build.rs' | sort)
 
 if [[ "${#RS_FILES[@]}" -eq 0 ]]; then
@@ -97,7 +124,114 @@ if [[ "${#RS_FILES[@]}" -eq 0 ]]; then
 fi
 
 prod_lines() {
-  awk '/^[[:space:]]*#\[cfg\(test\)\]/ { exit } { printf "%d:%s\n", NR, $0 }' "$1"
+  awk '
+    BEGIN {
+      sq = sprintf("%c", 39)
+      state = 0; brace_depth = 0; paren_depth = 0; bracket_depth = 0
+      in_str = 0; in_raw = 0; raw_hashes = 0; in_blk_comment = 0
+    }
+    {
+      s = $0
+      if (state == 0 && in_blk_comment == 0 && !in_str && !in_raw && s !~ /["#]|\/\*/) {
+        printf "%d:%s\n", NR, s
+        next
+      }
+      if (state == 2 && in_blk_comment == 0 && !in_str && !in_raw && s !~ /[{}"\/]/ && index(s, sq) == 0) {
+        next
+      }
+      n = length(s)
+      skip_line = (state != 0)
+      i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        c2 = (i < n) ? substr(s, i, 2) : ""
+
+        if (in_blk_comment > 0) {
+          if (c2 == "/*") { in_blk_comment++; i += 2 }
+          else if (c2 == "*/") { in_blk_comment--; i += 2 }
+          else { i++ }
+          continue
+        }
+        if (in_str) {
+          if (c == "\\") { i += 2 }
+          else if (c == "\"") { in_str = 0; i++ }
+          else { i++ }
+          continue
+        }
+        if (in_raw) {
+          if (c == "\"") {
+            matched = (i + raw_hashes <= n) ? 1 : 0
+            for (k = 1; matched && k <= raw_hashes; k++) {
+              if (substr(s, i + k, 1) != "#") matched = 0
+            }
+            if (matched) { in_raw = 0; i += 1 + raw_hashes }
+            else { i++ }
+          } else { i++ }
+          continue
+        }
+
+        if (c2 == "//") break
+        if (c2 == "/*") { in_blk_comment = 1; i += 2; continue }
+
+        if (c == "r" || c == "b" || c == "c") {
+          prev = (i > 1) ? substr(s, i - 1, 1) : ""
+          if (prev !~ /^[[:alnum:]_]$/) {
+            j = i
+            if ((c == "b" || c == "c") && i < n && substr(s, i + 1, 1) == "r") j = i + 1
+            if (substr(s, j, 1) == "r") {
+              k = j + 1
+              while (k <= n && substr(s, k, 1) == "#") k++
+              if (k <= n && substr(s, k, 1) == "\"") {
+                in_raw = 1; raw_hashes = k - (j + 1); i = k + 1; continue
+              }
+            }
+          }
+        }
+
+        if (c == "\"") { in_str = 1; i++; continue }
+
+        if (c == sq) {
+          if (i + 1 <= n && substr(s, i + 1, 1) == "\\") {
+            k = i + 2
+            if (k <= n) k++
+            while (k <= n && substr(s, k, 1) != sq) k++
+            if (k <= n) { i = k + 1; continue }
+          } else if (i + 2 <= n && substr(s, i + 2, 1) == sq) {
+            i += 3; continue
+          }
+          i++; continue
+        }
+
+        if (state == 0 && c == "#") {
+          rest = substr(s, i)
+          if (match(rest, /^#\[[[:space:]]*(cfg[[:space:]]*\([[:space:]]*test[[:space:]]*\)|test)[[:space:]]*\]/)) {
+            state = 1; skip_line = 1
+            paren_depth = 0; bracket_depth = 0; brace_depth = 0
+            i += RLENGTH; continue
+          }
+        }
+
+        if (state == 1) {
+          if (c == "(") paren_depth++
+          else if (c == ")" && paren_depth > 0) paren_depth--
+          else if (c == "[") bracket_depth++
+          else if (c == "]" && bracket_depth > 0) bracket_depth--
+          else if (paren_depth == 0 && bracket_depth == 0) {
+            if (c == ";") state = 0
+            else if (c == "{") { state = 2; brace_depth = 1 }
+          }
+        } else if (state == 2) {
+          if (c == "{") brace_depth++
+          else if (c == "}") {
+            brace_depth--
+            if (brace_depth == 0) state = 0
+          }
+        }
+        i++
+      }
+      if (!skip_line) printf "%d:%s\n", NR, s
+    }
+  ' "$1"
 }
 
 for file in "${RS_FILES[@]}"; do
@@ -108,18 +242,20 @@ for file in "${RS_FILES[@]}"; do
   while IFS= read -r hit; do
     [[ -n "$hit" ]] && fail "$file:$hit — unsafe without preceding '// SAFETY:' comment"
   done < <(awk '
-    /^[[:space:]]*#\[cfg\(test\)\]/ { exit }
     {
-      lines[NR] = $0
-      if ($0 ~ /(^|[^[:alnum:]_])unsafe[[:space:]]*(\{|impl[[:space:]]+(Send|Sync))/) {
-        if ($0 !~ /\/\/[[:space:]]*SAFETY:/ &&
-            lines[NR-1] !~ /\/\/[[:space:]]*SAFETY:/ &&
-            lines[NR-2] !~ /\/\/[[:space:]]*SAFETY:/) {
-          print NR ":" $0
+      idx = index($0, ":")
+      ln = substr($0, 1, idx - 1) + 0
+      text = substr($0, idx + 1)
+      lines[ln] = text
+      if (text ~ /(^|[^[:alnum:]_])unsafe[[:space:]]*(\{|impl[[:space:]]+(Send|Sync))/) {
+        if (text !~ /\/\/[[:space:]]*SAFETY:/ &&
+            lines[ln-1] !~ /\/\/[[:space:]]*SAFETY:/ &&
+            lines[ln-2] !~ /\/\/[[:space:]]*SAFETY:/) {
+          print ln ":" text
         }
       }
     }
-  ' "$file")
+  ' <<<"$PROD")
 
   # 2. FFI boundary: extern "C"/"system" fn without catch_unwind (or // SAFETY-FFI:)
   if grep -qE 'extern[[:space:]]+"(C|system)"[[:space:]]+fn[[:space:]]' <<<"$PROD"; then
@@ -154,7 +290,7 @@ for file in "${RS_FILES[@]}"; do
 
     while IFS= read -r hit; do
       [[ -n "$hit" ]] && warn "$file:$hit — Copy/Debug/Serialize derive in secret-bearing file (verify no secret type leaks or skips Drop)"
-    done < <(grep -E '#\[derive\([^)]*(^|[^[:alnum:]_])(Copy|Debug|Serialize)([^[:alnum:]_]|$)' <<<"$PROD" || true)
+    done < <(grep -E '#\[derive[[:space:]]*\(([^)]*[^)[:alnum:]_])?(Copy|Debug|Serialize)([^[:alnum:]_]|$)' <<<"$PROD" || true)
   fi
 
   # 6. Async hazard: std::sync::{Mutex,RwLock} or blocking std I/O in async file

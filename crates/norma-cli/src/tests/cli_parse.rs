@@ -21,9 +21,9 @@ use crate::bench::{
 use crate::cli::{
     BenchArgs, Cli, CliAtomKind, CliCardinality, CliDurability, CliValueType, Command,
     CompileFormat, DoctorArgs, ExportArgs, ExportFormat, ImportArgs, ImportFormat, InspectArgs,
-    RecallArgs, build_atom_kind, build_recall_scope, parse_atom_value, parse_compact_step,
-    parse_loopback_http_url, parse_prefix_ratio_milli, parse_witness_kind, resolve_data_dir_with,
-    resolve_data_dir_with_db,
+    RecallArgs, ServeArgs, build_atom_kind, build_recall_scope, parse_atom_value,
+    parse_compact_step, parse_loopback_http_url, parse_prefix_ratio_milli, parse_witness_kind,
+    resolve_data_dir_with, resolve_data_dir_with_db,
 };
 #[allow(unused_imports)]
 use crate::commands::{
@@ -371,4 +371,47 @@ fn serve_parses_http_bridge_and_sidecar_flags() {
         }
         other => panic!("expected Serve, got {other:?}"),
     }
+}
+
+#[test]
+fn serve_args_debug_redacts_auth_token() {
+    let synthetic_token = "canary-serve-auth-token-9f8e7d6c5b4a".to_string();
+    let args = ServeArgs {
+        uds: Some(PathBuf::from("/tmp/norma-nmg2.sock")),
+        uds_upstream: None,
+        bind: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19420)),
+        allowed_hosts: vec!["127.0.0.1:19420".to_string()],
+        auth_token: Some(synthetic_token.clone()),
+        allow_non_loopback: false,
+        max_in_flight: 32,
+    };
+
+    let dbg = format!("{args:?}");
+    assert!(!dbg.contains(&synthetic_token));
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(dbg.contains("auth_token: Some(\"[REDACTED]\")"));
+    assert!(dbg.contains("max_in_flight: 32"));
+
+    let cmd_dbg = format!("{:?}", Command::Serve(args));
+    assert!(!cmd_dbg.contains(&synthetic_token));
+    assert!(cmd_dbg.contains("[REDACTED]"));
+
+    let cli = Cli::try_parse_from(["norma", "serve", "--auth-token", &synthetic_token])
+        .expect("parse serve with --auth-token");
+    let cli_dbg = format!("{cli:?}");
+    assert!(!cli_dbg.contains(&synthetic_token));
+    assert!(cli_dbg.contains("[REDACTED]"));
+
+    let args_none = ServeArgs {
+        uds: None,
+        uds_upstream: None,
+        bind: None,
+        allowed_hosts: Vec::new(),
+        auth_token: None,
+        allow_non_loopback: false,
+        max_in_flight: 64,
+    };
+    let dbg_none = format!("{args_none:?}");
+    assert!(dbg_none.contains("auth_token: None"));
+    assert!(!dbg_none.contains("REDACTED"));
 }

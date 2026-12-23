@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -155,7 +156,6 @@ impl ScopeArgs {
     }
 }
 
-#[derive(Debug)]
 pub struct ServeArgs {
     pub uds: Option<PathBuf>,
     pub uds_upstream: Option<PathBuf>,
@@ -164,6 +164,23 @@ pub struct ServeArgs {
     pub auth_token: Option<String>,
     pub allow_non_loopback: bool,
     pub max_in_flight: usize,
+}
+
+impl fmt::Debug for ServeArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServeArgs")
+            .field("uds", &self.uds)
+            .field("uds_upstream", &self.uds_upstream)
+            .field("bind", &self.bind)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_non_loopback", &self.allow_non_loopback)
+            .field("max_in_flight", &self.max_in_flight)
+            .finish()
+    }
 }
 
 #[derive(Debug)]

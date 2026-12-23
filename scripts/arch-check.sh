@@ -6,6 +6,117 @@ ERRORS=0
 fail() { echo "[ARCH-FAIL] $1"; ERRORS=$((ERRORS + 1)); }
 pass() { echo "[ARCH-OK] $1"; }
 
+prod_lines() {
+  awk '
+    BEGIN {
+      sq = sprintf("%c", 39)
+      state = 0; brace_depth = 0; paren_depth = 0; bracket_depth = 0
+      in_str = 0; in_raw = 0; raw_hashes = 0; in_blk_comment = 0
+    }
+    {
+      s = $0
+      if (state == 0 && in_blk_comment == 0 && !in_str && !in_raw && s !~ /["#]|\/\*/) {
+        printf "%d:%s\n", NR, s
+        next
+      }
+      if (state == 2 && in_blk_comment == 0 && !in_str && !in_raw && s !~ /[{}"\/]/ && index(s, sq) == 0) {
+        next
+      }
+      n = length(s)
+      skip_line = (state != 0)
+      i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        c2 = (i < n) ? substr(s, i, 2) : ""
+
+        if (in_blk_comment > 0) {
+          if (c2 == "/*") { in_blk_comment++; i += 2 }
+          else if (c2 == "*/") { in_blk_comment--; i += 2 }
+          else { i++ }
+          continue
+        }
+        if (in_str) {
+          if (c == "\\") { i += 2 }
+          else if (c == "\"") { in_str = 0; i++ }
+          else { i++ }
+          continue
+        }
+        if (in_raw) {
+          if (c == "\"") {
+            matched = (i + raw_hashes <= n) ? 1 : 0
+            for (k = 1; matched && k <= raw_hashes; k++) {
+              if (substr(s, i + k, 1) != "#") matched = 0
+            }
+            if (matched) { in_raw = 0; i += 1 + raw_hashes }
+            else { i++ }
+          } else { i++ }
+          continue
+        }
+
+        if (c2 == "//") break
+        if (c2 == "/*") { in_blk_comment = 1; i += 2; continue }
+
+        if (c == "r" || c == "b" || c == "c") {
+          prev = (i > 1) ? substr(s, i - 1, 1) : ""
+          if (prev !~ /^[[:alnum:]_]$/) {
+            j = i
+            if ((c == "b" || c == "c") && i < n && substr(s, i + 1, 1) == "r") j = i + 1
+            if (substr(s, j, 1) == "r") {
+              k = j + 1
+              while (k <= n && substr(s, k, 1) == "#") k++
+              if (k <= n && substr(s, k, 1) == "\"") {
+                in_raw = 1; raw_hashes = k - (j + 1); i = k + 1; continue
+              }
+            }
+          }
+        }
+
+        if (c == "\"") { in_str = 1; i++; continue }
+
+        if (c == sq) {
+          if (i + 1 <= n && substr(s, i + 1, 1) == "\\") {
+            k = i + 2
+            if (k <= n) k++
+            while (k <= n && substr(s, k, 1) != sq) k++
+            if (k <= n) { i = k + 1; continue }
+          } else if (i + 2 <= n && substr(s, i + 2, 1) == sq) {
+            i += 3; continue
+          }
+          i++; continue
+        }
+
+        if (state == 0 && c == "#") {
+          rest = substr(s, i)
+          if (match(rest, /^#\[[[:space:]]*(cfg[[:space:]]*\([[:space:]]*test[[:space:]]*\)|test)[[:space:]]*\]/)) {
+            state = 1; skip_line = 1
+            paren_depth = 0; bracket_depth = 0; brace_depth = 0
+            i += RLENGTH; continue
+          }
+        }
+
+        if (state == 1) {
+          if (c == "(") paren_depth++
+          else if (c == ")" && paren_depth > 0) paren_depth--
+          else if (c == "[") bracket_depth++
+          else if (c == "]" && bracket_depth > 0) bracket_depth--
+          else if (paren_depth == 0 && bracket_depth == 0) {
+            if (c == ";") state = 0
+            else if (c == "{") { state = 2; brace_depth = 1 }
+          }
+        } else if (state == 2) {
+          if (c == "{") brace_depth++
+          else if (c == "}") {
+            brace_depth--
+            if (brace_depth == 0) state = 0
+          }
+        }
+        i++
+      }
+      if (!skip_line) printf "%d:%s\n", NR, s
+    }
+  ' "$1"
+}
+
 check_crate_boundaries() {
   if grep -rnE 'rusqlite|tokio|axum|std::fs|std::net' crates/norma-core/src/ \
       --exclude='*_test.rs' --exclude='*proptest*.rs' >/dev/null 2>&1; then
@@ -66,7 +177,12 @@ check_zero_prod_dead_code() {
   hits="$(find crates -path '*/src/*' -name '*.rs' \
     -not -name '*_test.rs' -not -name 'tests.rs' -not -name 'tests_*.rs' \
     -not -path '*/tests/*' | sort | while IFS= read -r f; do
-      awk '/^[[:space:]]*#\[cfg\(test\)\]/ { exit } /allow\([^)]*dead_code/ { print FILENAME ":" NR ":" $0 }' "$f"
+      prod_lines "$f" | awk -v f="$f" '{
+        idx = index($0, ":")
+        ln = substr($0, 1, idx - 1)
+        line = substr($0, idx + 1)
+        if (line ~ /allow\([^)]*dead_code/) print f ":" ln ":" line
+      }'
     done)"
   if [[ -n "$hits" ]]; then
     fail "production allow(dead_code) found: $hits"
@@ -96,10 +212,12 @@ check_unsafe_forbid() {
       fi
       local sys_sloc
       sys_sloc="$(find "$crate_dir/src" -type f -name '*.rs' -not -name '*_test.rs' -not -name 'tests*.rs' | sort | while IFS= read -r f; do
-        awk '/^[[:space:]]*#\[cfg\(test\)\]/ { exit }
-          /^[[:space:]]*$/ { next }
-          /^[[:space:]]*\/\// { next }
-          { print }' "$f"
+        prod_lines "$f" | awk '{
+          idx = index($0, ":")
+          line = substr($0, idx + 1)
+          if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*\/\//) next
+          print line
+        }'
       done | wc -l)"
       if [[ "$sys_sloc" -gt 900 ]]; then
         fail "crates/norma-sys prod SLOC ($sys_sloc) exceeds 900 SLOC ceiling"
@@ -136,8 +254,12 @@ check_unsafe_forbid() {
     -not -path 'crates/norma-sys/*' \
     -not -name '*_test.rs' -not -name 'tests.rs' -not -name 'tests_*.rs' \
     -not -path '*/tests/*' | sort | while IFS= read -r f; do
-      awk '/^[[:space:]]*#\[cfg\(test\)\]/ { exit }
-        /(^|[^[:alnum:]_])unsafe[[:space:]]*(\{|fn[[:space:]]|impl[[:space:]])/ { print FILENAME ":" NR ":" $0 }' "$f"
+      prod_lines "$f" | awk -v f="$f" '{
+        idx = index($0, ":")
+        ln = substr($0, 1, idx - 1)
+        line = substr($0, idx + 1)
+        if (line ~ /(^|[^[:alnum:]_])unsafe[[:space:]]*(\{|fn[[:space:]]|impl[[:space:]])/) print f ":" ln ":" line
+      }'
     done)"
   if [[ -n "$stray_unsafe" ]]; then
     fail "unsafe code found outside norma-sys: $stray_unsafe"
@@ -243,10 +365,14 @@ check_zero_bloat_manifests() {
   bad_src="$(find crates -path '*/src/*' -name '*.rs' \
     -not -name '*_test.rs' -not -name 'tests.rs' -not -name 'tests_*.rs' \
     -not -path '*/tests/*' | sort | while IFS= read -r f; do
-      awk '/^[[:space:]]*#\[cfg\(test\)\]/ { exit }
-      /(^|[^[:alnum:]_])use[[:space:]]+(tokio|axum|tower_http|serde|serde_json|clap|tracing|tracing_subscriber|ulid|tempfile|rustc_hash|thiserror|reqwest|hyper|rusqlite|libsqlite3)([^[:alnum:]_]|$)|(^|[^[:alnum:]_:])(tokio|axum|tower_http|serde|serde_json|clap|tracing|tracing_subscriber|ulid|tempfile|rustc_hash|thiserror|reqwest|hyper|rusqlite|libsqlite3)::/ {
-        print FILENAME ":" NR ":" $0
-      }' "$f"
+      prod_lines "$f" | awk -v f="$f" '{
+        idx = index($0, ":")
+        ln = substr($0, 1, idx - 1)
+        line = substr($0, idx + 1)
+        if (line ~ /(^|[^[:alnum:]_])use[[:space:]]+(tokio|axum|tower_http|serde|serde_json|clap|tracing|tracing_subscriber|ulid|tempfile|rustc_hash|thiserror|reqwest|hyper|rusqlite|libsqlite3)([^[:alnum:]_]|$)|(^|[^[:alnum:]_:])(tokio|axum|tower_http|serde|serde_json|clap|tracing|tracing_subscriber|ulid|tempfile|rustc_hash|thiserror|reqwest|hyper|rusqlite|libsqlite3)::/) {
+          print f ":" ln ":" line
+        }
+      }'
     done)"
   if [[ -n "$bad_src" ]]; then
     fail "stripped dependency symbol found in crates/*/src/: $bad_src"
