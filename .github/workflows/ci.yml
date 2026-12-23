@@ -26,23 +26,18 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  ui-gates:
-    name: UI Bloat & z-index Gate
+  release-parity:
+    name: Release Parity & Site Integrity Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
+      - name: Run release parity unit tests
+        run: python3 -B -m unittest -v scripts/test_release_parity.py
 
-      - name: Syntax check gate script
-        run: node --check scripts/check-ui-bloat-and-zindex.mjs
-
-      - name: Run UI bloat, magic z-index & raw syntax gate
-        run: node scripts/check-ui-bloat-and-zindex.mjs --repo . --strict
+      - name: Verify release parity and static site integrity
+        run: python3 -B scripts/check-release-parity.py --repo . --json
 
   lint:
     name: Format & Clippy
@@ -68,7 +63,8 @@ jobs:
       - name: Verify architecture and Rust L1 invariants
         run: |
           bash scripts/arch-check.sh
-          bash scripts/check-rust-l1.sh crates/norma-core
+          bash scripts/check-rust-l1.sh crates
+          bash scripts/check-rust-l1.sh --self-test
 
   test-and-gates:
     name: Workspace tests, release evaluation and value checks

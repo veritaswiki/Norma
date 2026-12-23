@@ -18,14 +18,17 @@ Keep deterministic compilation in `norma-core`, local persistence in `norma-engi
 
 ## Run the checks
 
-From the repository root, use stable Rust with rustfmt and Clippy, a C toolchain and Bash. Use the default system temporary directory with short paths for Unix sockets. The [CI workflow](.github/workflows/ci.yml) also checks the embedded UI with Node.js 22.
+From the repository root, use stable Rust with rustfmt and Clippy, a C toolchain, Python 3 and Bash. Use the default system temporary directory with short paths for Unix sockets. You can run layered checks through `python3 scripts/verify-norma.py --tier l0|l1|l2|l3 --json`, or run each command directly:
 
 ```bash
 export CARGO_BUILD_JOBS=4
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 bash scripts/arch-check.sh
-bash scripts/check-rust-l1.sh crates/norma-core
+bash scripts/check-rust-l1.sh crates
+bash scripts/check-rust-l1.sh --self-test
+python3 -B -m unittest scripts/test_release_parity.py
+python3 -B scripts/check-release-parity.py --repo .
 cargo test --locked --workspace --exclude norma-eval
 ```
 

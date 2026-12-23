@@ -22,8 +22,50 @@ set -euo pipefail
 umask 0077
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  echo "Usage: $0 [target_dir]"
+  echo "Usage: $0 [target_dir | --self-test]"
   echo "Runs self-contained Rust L1 static security checks. Exits non-zero on any FAIL."
+  exit 0
+fi
+
+if [[ "${1:-}" == "--self-test" ]]; then
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf -- "$TMP_DIR"' EXIT
+
+  mkdir -p "$TMP_DIR/clean/crates/norma-sys/src"
+  cat >"$TMP_DIR/clean/crates/norma-sys/src/lib.rs" <<'EOF'
+pub fn ok() -> usize {
+    // SAFETY: Trivial non-dereferencing block for self-test.
+    unsafe { 1 + 1 }
+}
+EOF
+  if ! bash "$0" "$TMP_DIR/clean/crates" >/dev/null 2>&1; then
+    echo "[SELF-TEST FAIL] clean fixture should pass" >&2
+    exit 1
+  fi
+
+  mkdir -p "$TMP_DIR/bad-unwrap/crates/norma-store/src"
+  cat >"$TMP_DIR/bad-unwrap/crates/norma-store/src/lib.rs" <<'EOF'
+pub fn bad_unwrap(v: Option<u32>) -> u32 {
+    v.unwrap()
+}
+EOF
+  if bash "$0" "$TMP_DIR/bad-unwrap/crates" >/dev/null 2>&1; then
+    echo "[SELF-TEST FAIL] production .unwrap() in non-core crate was not rejected" >&2
+    exit 1
+  fi
+
+  mkdir -p "$TMP_DIR/bad-unsafe/crates/norma-sys/src"
+  cat >"$TMP_DIR/bad-unsafe/crates/norma-sys/src/lib.rs" <<'EOF'
+pub fn bad_unsafe() -> usize {
+    unsafe { 1 + 1 }
+}
+EOF
+  if bash "$0" "$TMP_DIR/bad-unsafe/crates" >/dev/null 2>&1; then
+    echo "[SELF-TEST FAIL] unsafe block without // SAFETY: was not rejected" >&2
+    exit 1
+  fi
+
+  echo "[SELF-TEST OK] check-rust-l1.sh rejected production .unwrap() and undocumented unsafe"
   exit 0
 fi
 
