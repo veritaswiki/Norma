@@ -1,0 +1,48 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.veritaswiki/norma",
+  "title": "Norma",
+  "description": "Deterministic local stdio MCP memory server with explicit supersession and conflict surfacing.",
+  "version": "0.4.2",
+  "websiteUrl": "https://github.com/veritaswiki/Norma",
+  "repository": {
+    "url": "https://github.com/veritaswiki/Norma",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "registryBaseUrl": "https://github.com",
+      "identifier": "https://github.com/veritaswiki/Norma/releases/download/v0.4.2/norma-0.4.2-linux-x86_64.pyz",
+      "version": "0.4.2",
+      "fileSha256": "94abbc00ccd81f418d01781a56b980bcc0e49561cbe22973bc3a5ed2934b9961",
+      "runtimeHint": "python3",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--data-dir",
+          "description": "Path to a private local Norma store directory.",
+          "format": "filepath",
+          "isRequired": false
+        },
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start the synchronous local stdio MCP server."
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "NORMA_DATA_DIR",
+          "description": "Default local Norma store directory when --data-dir is omitted.",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

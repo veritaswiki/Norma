@@ -18,6 +18,8 @@ python3 - "$package" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as src, zipfile.ZipFile('broken.pyz', 'w') as dst:
     dst.writestr('__main__.py', src.read('__main__.py'))
+    if 'target.json' in src.namelist():
+        dst.writestr('target.json', src.read('target.json'))
     dst.writestr('norma', b'not an executable')
 PY
 if python3 broken.pyz --install; then exit 1; fi

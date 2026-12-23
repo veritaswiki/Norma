@@ -1,0 +1,104 @@
+name: Preview Release Artifacts (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: "Rust toolchain version used to build preview binaries"
+        required: false
+        type: string
+        default: "1.95.0"
+      run_smoke_test:
+        description: "Run scripts/test-preview.sh against each built .pyz artifact"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  verify-registry-manifest:
+    name: Verify MCP Registry Manifest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run MCP Registry manifest unit tests
+        run: python3 -B -m unittest -v scripts/test_mcp_registry.py
+
+      - name: Validate packaging/mcp-registry/server.json
+        run: python3 -B scripts/check-mcp-registry.py --repo . --json
+
+  build-preview:
+    name: Build Preview (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            package_script: scripts/package-linux.sh
+            sha_check_cmd: sha256sum -c
+          - os: macos-15
+            target_name: darwin-arm64
+            rust_target: aarch64-apple-darwin
+            package_script: scripts/package-macos.sh
+            sha_check_cmd: shasum -a 256 -c
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.toolchain || '1.95.0' }}
+          targets: ${{ matrix.rust_target }}
+          components: rust-docs
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: preview-${{ matrix.target_name }}-${{ inputs.toolchain || '1.95.0' }}
+
+      - name: Build preview zipapp and SHA-256
+        env:
+          RUSTUP_TOOLCHAIN: ${{ inputs.toolchain || '1.95.0' }}
+        run: bash ${{ matrix.package_script }}
+
+      - name: Verify SHA-256 and inspect archive contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text())['workspace']['package']['version'])")"
+          PYZ="norma-${VERSION}-${{ matrix.target_name }}.pyz"
+          (cd target && ${{ matrix.sha_check_cmd }} "${PYZ}.sha256")
+          python3 -m zipfile -l "target/${PYZ}"
+          echo "PYZ_PATH=target/${PYZ}" >> "$GITHUB_ENV"
+          echo "SHA_PATH=target/${PYZ}.sha256" >> "$GITHUB_ENV"
+
+      - name: Run preview smoke test
+        if: ${{ inputs.run_smoke_test }}
+        shell: bash
+        run: bash scripts/test-preview.sh "$PYZ_PATH"
+
+      - name: Upload preview artifact for manual verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: norma-preview-${{ matrix.target_name }}
+          path: |
+            ${{ env.PYZ_PATH }}
+            ${{ env.SHA_PATH }}
+          if-no-files-found: error
+          retention-days: 14

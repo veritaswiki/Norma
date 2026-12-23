@@ -1,4 +1,4 @@
-"""Entry point of the Linux preview zipapp. Uses only the standard library."""
+"""Entry point of the Norma preview zipapp. Uses only the standard library."""
 import argparse
 import hashlib
 import json
@@ -94,8 +94,15 @@ def main():
     mode.add_argument('--uninstall', action='store_true', help='remove preview binaries only')
     mode.add_argument('--codex-add', action='store_true', help='register installed Norma in Codex')
     args = parser.parse_args()
-    if (platform.system(), platform.machine()) != ('Linux', 'x86_64'):
-        raise SystemExit('Requires Linux x86-64')
+    expected_system, expected_machine, expected_label = 'Linux', 'x86_64', 'Linux x86-64'
+    with zipfile.ZipFile(sys.argv[0]) as archive:
+        if 'target.json' in archive.namelist():
+            meta = json.loads(archive.read('target.json').decode('utf-8'))
+            expected_system = meta['system']
+            expected_machine = meta['machine']
+            expected_label = meta.get('label', f'{expected_system} {expected_machine}')
+    if (platform.system(), platform.machine()) != (expected_system, expected_machine):
+        raise SystemExit(f'Requires {expected_label}')
     os.umask(0o077)
     root = Path.home()/'.local/opt/norma-preview'
     current = root/'norma'
