@@ -82,7 +82,7 @@ Replace both paths with the printed absolute paths. Merge only the named entry. 
 | --- | --- | --- |
 | [VS Code](https://code.visualstudio.com/docs/copilot/customization/mcp-servers) 1.151.1 | `.vscode/mcp.json`: change `mcpServers` to `servers`, add `"type":"stdio"` next to `command` | Start server and approve calls. 7/7 via `vscode.lm.invokeTool`, restart passed · 启动并确认调用，七项和重启通过 |
 | [Cursor](https://cursor.com/docs/context/mcp) 3.35.11 | `.cursor/mcp.json` or `~/.cursor/mcp.json` | User config detected; sign-in required here · 识别用户配置，未登录阻塞 |
-| [Amp](https://ampcode.com/manual) 0.0.1797814751-g738ab7 | `.amp/settings.json`: change `mcpServers` to `amp.mcpServers` | `amp mcp doctor norma-preview` checks discovery only · 仅发现七项，需确认信任 |
+| [Amp](https://ampcode.com/manual) 0.0.1797997037-g3d9c0b | `.amp/settings.json` (`amp.mcpServers`), or `amp mcp add norma-preview -- "${N:?}" --data-dir "${D:?}" mcp` (`amp mcp remove norma-preview` after testing) | `amp mcp add`/`list`/`doctor`/`remove` verified: stdio handshake connects and discovers 7 tools; CLI has no standalone tool-call subcommand (interactive session calls unverified here) · `amp mcp add`/`list`/`doctor`/`remove` 实测通过，stdio 握手连接并发现七项工具；CLI 无独立工具调用子命令，会话内调用未在此环境实测 |
 | [T3 Code](https://github.com/pingdotgg/t3code/blob/main/docs/user/tools.md) 0.1.17 | Settings → Tools or `~/.t3/userdata/settings.json` | Provider forwards the server on a new session; `t3 mcp` serves T3 itself · 由提供方接入，未验会话调用 |
 
 ## Verify before use · 如何验收
@@ -98,3 +98,7 @@ With 0.4.2, Codex 0.179.0 app-server, Pi 1.10.0 (built-in MCP) and VS Code 1.151
 Use a positive `byte_limit` (1–16384) or omit it. Unlike 0.4.1, 0.4.2 rejects explicit zero for both `byte_limit` and `deref_byte_limit`, and corrects `action` and `verdict` hints. Stop clients and remove registrations before [uninstalling](linux-preview.md). Data stays on disk.
 
 请传正数 `byte_limit`（1–16384）或省略。0.4.1 传零可能返回默认长度；0.4.2 拒绝显式为零的 `byte_limit` 和 `deref_byte_limit`，并修正了 `action` 和 `verdict` 提示。先停客户端、移除注册，再[卸载](linux-preview.md)，数据保留。
+
+For a reproducible local stdio replay of this lifecycle (`mem_status`, 8080→9090 supersede, stale/invalid rejection, 7070 conflict, and post-restart conflict compile) or an OpenAI-compatible `tool_calls` live run using environment credentials (`NORMA_EVAL_BASE_URL`, `NORMA_EVAL_API_KEY`, `NORMA_EVAL_MODEL`), run `python3 -B scripts/memory_eval/eval_mcp_tool_calling.py --mode replay --json`.
+
+如需本地可复跑的 stdio 确定性回放（覆盖 `mem_status`、8080→9090 显式替换、旧值与非法参数拒绝、7070 冲突及重启后编译冲突），或通过环境变量（`NORMA_EVAL_BASE_URL`、`NORMA_EVAL_API_KEY`、`NORMA_EVAL_MODEL`）运行 OpenAI 兼容 `tool_calls` 在线评测，可执行 `python3 -B scripts/memory_eval/eval_mcp_tool_calling.py --mode replay --json`。
