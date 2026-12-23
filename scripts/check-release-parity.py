@@ -2,8 +2,9 @@
 """Deterministic release-parity and static-site integrity gate for Norma.
 
 Checks version, Linux .pyz download URLs, SHA-256 digests, and key commands
-across Cargo.toml, README.md, README.zh-CN.md, docs/linux-preview.md, and
-site/public/index.html, plus HTML/link integrity in site/public/index.html.
+across Cargo.toml, README.md, README.zh-CN.md, docs/linux-preview.md,
+docs/preview-release.md, and site/public/index.html, plus HTML/link integrity
+in site/public/index.html.
 """
 
 from __future__ import annotations
@@ -140,6 +141,7 @@ def check_repo(repo_root: Path) -> dict[str, object]:
         "README.md": repo_root / "README.md",
         "README.zh-CN.md": repo_root / "README.zh-CN.md",
         "docs/linux-preview.md": repo_root / "docs/linux-preview.md",
+        "docs/preview-release.md": repo_root / "docs/preview-release.md",
         "site/public/index.html": repo_root / "site/public/index.html",
     }
     contents: dict[str, str] = {}
@@ -152,7 +154,7 @@ def check_repo(repo_root: Path) -> dict[str, object]:
     if len(contents) != len(files):
         return {"ok": False, "version": version, "sha256": None, "checks": checks, "errors": errors}
 
-    # 1. Check .pyz version parity and release tag links across all four docs/site files.
+    # 1. Check .pyz version parity and release tag links across all five docs/site files.
     for rel, text in contents.items():
         found_versions = sorted(set(PYZ_RE.findall(text)))
         if found_versions != [version]:
@@ -169,9 +171,16 @@ def check_repo(repo_root: Path) -> dict[str, object]:
         else:
             record(f"release-tag:{rel}", True, f"contains {tag_url}")
 
-    # 2. Check one-liner download URL and SHA-256 parity across README.md, README.zh-CN.md, site/public/index.html.
+    # 2. Check one-liner download URL and SHA-256 parity across README.md, README.zh-CN.md,
+    #    docs/preview-release.md, and site/public/index.html.
+    sha_surfaces = (
+        "README.md",
+        "README.zh-CN.md",
+        "docs/preview-release.md",
+        "site/public/index.html",
+    )
     digests: dict[str, str] = {}
-    for rel in ("README.md", "README.zh-CN.md", "site/public/index.html"):
+    for rel in sha_surfaces:
         text = contents[rel]
         if f"f={pyz_name}" not in text or dl_url_var not in text:
             record(
@@ -194,7 +203,7 @@ def check_repo(repo_root: Path) -> dict[str, object]:
             digests[rel] = unique_matches[0]
             record(f"sha256-extract:{rel}", True, f"sha256={unique_matches[0][:12]}...")
 
-    if len(digests) == 3:
+    if len(digests) == len(sha_surfaces):
         unique_digests = sorted(set(digests.values()))
         if len(unique_digests) != 1:
             detail = ", ".join(f"{k}={v[:12]}..." for k, v in sorted(digests.items()))
@@ -202,7 +211,7 @@ def check_repo(repo_root: Path) -> dict[str, object]:
             canonical_sha = None
         else:
             canonical_sha = unique_digests[0]
-            record("sha256-parity", True, f"all 3 surfaces share {canonical_sha}")
+            record("sha256-parity", True, f"all {len(sha_surfaces)} surfaces share {canonical_sha}")
     else:
         canonical_sha = None
 
@@ -306,7 +315,7 @@ def check_repo(repo_root: Path) -> dict[str, object]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify Norma release parity across Cargo.toml, READMEs, docs/linux-preview.md, and site/public/index.html."
+        description="Verify Norma release parity across Cargo.toml, READMEs, docs/linux-preview.md, docs/preview-release.md, and site/public/index.html."
     )
     parser.add_argument(
         "--repo",

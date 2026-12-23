@@ -18,31 +18,28 @@ Keep deterministic compilation in `norma-core`, local persistence in `norma-engi
 
 ## Run the checks
 
-From the repository root, use stable Rust with rustfmt and Clippy, a C toolchain, Python 3 and Bash. Use the default system temporary directory with short paths for Unix sockets. You can run layered checks through `python3 scripts/verify-norma.py --tier l0|l1|l2|l3 --json`, or run each command directly:
+From the repository root, use stable Rust with rustfmt and Clippy, a C toolchain, Python 3 (with SQLite FTS5 for memory-value checks) and Bash. Use the default system temporary directory with short paths for Unix sockets.
+
+Use `scripts/verify-norma.py` as the single verification entrypoint and choose the lowest tier that covers your change:
 
 ```bash
-export CARGO_BUILD_JOBS=4
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-bash scripts/arch-check.sh
-bash scripts/check-rust-l1.sh crates
-bash scripts/check-rust-l1.sh --self-test
-python3 -B -m unittest scripts/test_release_parity.py
-python3 -B scripts/check-release-parity.py --repo .
-cargo test --locked --workspace --exclude norma-eval
+# l0: formatting, architecture & Rust L1 invariants, release parity
+python3 -B scripts/verify-norma.py --tier l0 --json
+
+# l1: l0 + Clippy (-D warnings) + production crate tests
+python3 -B scripts/verify-norma.py --tier l1 --json
+
+# l2: l1 + release build (norma + norma-eval), truth-decay, G01-G10, memory-value & offline MCP tests
+python3 -B scripts/verify-norma.py --tier l2 --json
+
+# l3: l2 + norma-eval release tests (skipping hardware-sensitive full suite) + G11-G17
+python3 -B scripts/verify-norma.py --tier l3 --json
 ```
 
-For changes to retrieval, storage or evaluation, continue in the same shell. Run `norma-eval` **only in release mode**. The Python comparison requires Python 3 and SQLite with FTS5.
+`verify-norma.py` runs `norma-eval` in **release mode only** and sets `CARGO_BUILD_JOBS` (override with `--jobs <N>`). To include the hardware-sensitive full `--ultra-strict` suite and full `norma-eval` release tests on an idle host, pass `--include-perf`:
 
 ```bash
-cargo build --release --locked -p norma-cli -p norma-eval
-export NORMA_BIN="$PWD/target/release/norma"
-cargo test --locked --release -p norma-eval -- \
-  --skip tests::g11_to_g20_ultra_strict_full_suite_isolated
-./target/release/norma-eval --truth-decay-bench --json
-./target/release/norma-eval --all-gates --json
-python3 -B -m unittest scripts/test_memory_value.py
-python3 -B scripts/verify-memory-value.py --bin "$NORMA_BIN" --json
+python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
 ```
 
-The test command above skips the hardware-sensitive full suite. To include it, run `cargo test --locked --release -p norma-eval` on an idle host. Run `./target/release/norma-eval --ultra-strict --json` separately for the full gate report. Timing depends on the host. Some lexicon tests return early without an optional pack. State which data and tools you used when reporting results.
+Timing depends on the host. Some lexicon tests return early without an optional pack. State which data and tools you used when reporting results.

@@ -110,6 +110,19 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
                     ],
                     needs_norma_bin=True,
                 ),
+                CheckSpec(
+                    "mcp-tool-calling-unit",
+                    "l2",
+                    [
+                        sys.executable,
+                        "-B",
+                        "-m",
+                        "unittest",
+                        "-v",
+                        "scripts/memory_eval/test_eval_mcp_tool_calling.py",
+                    ],
+                    needs_norma_bin=True,
+                ),
             ]
         )
 

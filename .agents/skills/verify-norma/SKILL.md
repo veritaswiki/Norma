@@ -13,7 +13,7 @@ Use `scripts/verify-norma.py` as the single verification entrypoint. Pick the lo
 | --- | --- | --- | --- |
 | `l0` | `python3 scripts/verify-norma.py --tier l0 --json` | `cargo fmt --check`, `arch-check.sh`, `check-rust-l1.sh crates`, `check-rust-l1.sh --self-test`, `check-release-parity.py`, `test_release_parity.py` | Docs, site, scripts, CI, or quick static check |
 | `l1` | `python3 scripts/verify-norma.py --tier l1 --json` | `l0` + `cargo clippy --locked --workspace --all-targets -- -D warnings` + `cargo test --locked --workspace --exclude norma-eval` | Any Rust code change in production crates |
-| `l2` | `python3 scripts/verify-norma.py --tier l2 --json` | `l1` + release build (`norma-cli`, `norma-eval`) + `--truth-decay-bench --json` + `--all-gates --json` + `test_memory_value.py` + `verify-memory-value.py` | Changes to retrieval, compiler, storage, CLI, or MCP |
+| `l2` | `python3 scripts/verify-norma.py --tier l2 --json` | `l1` + release build (`norma-cli`, `norma-eval`) + `--truth-decay-bench --json` + `--all-gates --json` + `test_memory_value.py` + `verify-memory-value.py` + `test_eval_mcp_tool_calling.py` | Changes to retrieval, compiler, storage, CLI, or MCP |
 | `l3` | `python3 scripts/verify-norma.py --tier l3 --json` | `l2` + `norma-eval` release tests (skipping hardware-sensitive full suite) + `G11–G17` | Pre-release, scoring/lexicon/hygiene changes, or full gate audit |
 
 Pass `--include-perf` with `--tier l3` only on an idle host when you specifically need the hardware-sensitive full `--ultra-strict` suite.

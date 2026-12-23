@@ -33,6 +33,7 @@ class ReleaseParityTests(unittest.TestCase):
             "README.md",
             "README.zh-CN.md",
             "docs/linux-preview.md",
+            "docs/preview-release.md",
             "docs/clients.md",
             "site/public/index.html",
         ):
@@ -70,6 +71,21 @@ class ReleaseParityTests(unittest.TestCase):
         digest = MOD.SHA256_CMD_RE.search(original).group(1)
         bad_digest = ("f" if digest[0] != "f" else "e") + digest[1:]
         readme.write_text(original.replace(digest, bad_digest, 1), encoding="utf-8")
+
+        result = MOD.check_repo(tmp)
+        self.assertFalse(result["ok"])
+        self.assertTrue(
+            any("sha256-parity" in err for err in result["errors"]),
+            f"expected sha256-parity error, got: {result['errors']}",
+        )
+
+    def test_corrupted_preview_release_sha256_fails(self) -> None:
+        tmp = self._copy_fixture()
+        doc = tmp / "docs/preview-release.md"
+        original = doc.read_text(encoding="utf-8")
+        digest = MOD.SHA256_CMD_RE.search(original).group(1)
+        bad_digest = ("a" if digest[0] != "a" else "b") + digest[1:]
+        doc.write_text(original.replace(digest, bad_digest, 1), encoding="utf-8")
 
         result = MOD.check_repo(tmp)
         self.assertFalse(result["ok"])

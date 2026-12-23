@@ -13,9 +13,11 @@ Map each user journey to the code that owns it and the deterministic check that 
 ## 2. MCP Stdio Server
 
 - **Owning crates:** `crates/norma-server`, `crates/norma-cli` (`norma --data-dir <dir> mcp`)
-- **Tools (9):** `mem_compile`, `mem_deref`, `mem_assert`, `mem_assert_batch`, `mem_blob_put`, `mem_transition`, `mem_feedback`, `mem_status`, `mem_wiki_export`
+- **Public MCP tools (`TOOL_SPECS`, 7):** `mem_compile`, `mem_deref`, `mem_assert`, `mem_blob_put`, `mem_transition`, `mem_feedback`, `mem_status`
+- **Extra dispatched tools (`EXTRA_TOOL_SPECS`, 2):** `mem_assert_batch`, `mem_wiki_export`
 - **Verification:**
   - `cargo test --locked -p norma-server` (included in `l1`)
+  - `python3 -B -m unittest -v scripts/memory_eval/test_eval_mcp_tool_calling.py` (included in `l2`, uses `NORMA_BIN`)
   - Runnable stdio walkthrough in `docs/mcp.md` against `./target/release/norma` and a fresh `mktemp -d` store.
 
 ## 3. Linux x86-64 `.pyz` Preview & Codex Opt-In
@@ -29,7 +31,7 @@ Map each user journey to the code that owns it and the deterministic check that 
 
 ## 4. Release Parity & Static Site
 
-- **Owning files:** `Cargo.toml`, `README.md`, `README.zh-CN.md`, `docs/linux-preview.md`, `site/public/index.html`
+- **Owning files:** `Cargo.toml`, `README.md`, `README.zh-CN.md`, `docs/linux-preview.md`, `docs/preview-release.md`, `site/public/index.html`
 - **Invariants:** workspace version, `.pyz` filenames, GitHub Release URLs, SHA-256 digests, key CLI commands, and HTML/anchor integrity stay in lockstep.
 - **Verification:**
   - `python3 -B scripts/check-release-parity.py --repo . --json`

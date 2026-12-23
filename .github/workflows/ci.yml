@@ -76,53 +76,18 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit & integration tests (production crates)
-        run: cargo test --locked --workspace --exclude norma-eval
+      - name: Run unified verification (l3)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true) }}
+        run: python3 -B scripts/verify-norma.py --tier l3 --json
 
-      - name: Build release binaries (norma + norma-eval)
-        run: cargo build --release --locked -p norma-cli -p norma-eval
-
-      - name: Run release eval tests except the hardware-sensitive full suite
-        env:
-          NORMA_BIN: ${{ github.workspace }}/target/release/norma
-        run: cargo test --locked --release -p norma-eval -- --skip tests::g11_to_g20_ultra_strict_full_suite_isolated
-
-      - name: Verify truth updates, forks and file drift
-        run: ./target/release/norma-eval --truth-decay-bench --json
-
-      - name: Check state updates and compare retrieval with SQLite FTS5
-        env:
-          NORMA_BIN: ${{ github.workspace }}/target/release/norma
-        run: |
-          python3 -B -m unittest -v scripts/test_memory_value.py
-          python3 -B scripts/verify-memory-value.py --bin "$NORMA_BIN" --json
-
-      - name: Run core adversarial gates (G01-G10)
-        env:
-          NORMA_BIN: ${{ github.workspace }}/target/release/norma
-        run: ./target/release/norma-eval --all-gates
-
-      - name: Run ultra-strict effectiveness & hygiene gates (G11-G17)
-        env:
-          NORMA_BIN: ${{ github.workspace }}/target/release/norma
-        run: |
-          ./target/release/norma-eval \
-            --gate G11 \
-            --gate G12 \
-            --gate G13 \
-            --gate G14 \
-            --gate G15 \
-            --gate G16 \
-            --gate G17
-
-      - name: Run full ultra-strict suite on request
+      - name: Run unified verification (l3 + perf gates)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true }}
-        env:
-          NORMA_BIN: ${{ github.workspace }}/target/release/norma
         run: |
           echo "Host vCPUs: $(nproc)"
-          ./target/release/norma-eval --ultra-strict
+          python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
