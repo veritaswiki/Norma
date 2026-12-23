@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       toolchain:
-        description: "Rust toolchain version used to build preview binaries"
+        description: "Optional Rust toolchain override (defaults: 1.95.0 on linux-x86_64, stable on darwin-arm64)"
         required: false
         type: string
-        default: "1.95.0"
+        default: ""
       run_smoke_test:
         description: "Run scripts/test-preview.sh against each built .pyz artifact"
         required: false
@@ -49,11 +49,13 @@ jobs:
           - os: ubuntu-latest
             target_name: linux-x86_64
             rust_target: x86_64-unknown-linux-gnu
+            default_toolchain: "1.95.0"
             package_script: scripts/package-linux.sh
             sha_check_cmd: sha256sum -c
           - os: macos-15
             target_name: darwin-arm64
             rust_target: aarch64-apple-darwin
+            default_toolchain: "stable"
             package_script: scripts/package-macos.sh
             sha_check_cmd: shasum -a 256 -c
     steps:
@@ -63,18 +65,18 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ inputs.toolchain || '1.95.0' }}
+          toolchain: ${{ inputs.toolchain || matrix.default_toolchain }}
           targets: ${{ matrix.rust_target }}
           components: rust-docs
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: preview-${{ matrix.target_name }}-${{ inputs.toolchain || '1.95.0' }}
+          key: preview-${{ matrix.target_name }}-${{ inputs.toolchain || matrix.default_toolchain }}
 
       - name: Build preview zipapp and SHA-256
         env:
-          RUSTUP_TOOLCHAIN: ${{ inputs.toolchain || '1.95.0' }}
+          RUSTUP_TOOLCHAIN: ${{ inputs.toolchain || matrix.default_toolchain }}
         run: bash ${{ matrix.package_script }}
 
       - name: Verify SHA-256 and inspect archive contents

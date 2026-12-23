@@ -35,9 +35,7 @@ fn stat_mode_and_uid(_path: &Path) -> Result<(u32, u32), String> {
 
 #[cfg(unix)]
 fn self_uid() -> Result<u32, String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata("/proc/self").map_err(|e| format!("stat /proc/self: {e}"))?;
-    Ok(meta.uid())
+    Ok(norma_sys::current_euid())
 }
 
 #[cfg(not(unix))]

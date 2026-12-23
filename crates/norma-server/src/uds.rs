@@ -115,9 +115,7 @@ fn validate_and_bind_uds(socket_path: &Path) -> Result<UnixListener, ServerError
         return Err(err("socket parent directory must not be empty"));
     }
 
-    let uid = fs::metadata("/proc/self")
-        .map_err(|e| err(&format!("failed to determine process UID: {e}")))?
-        .uid();
+    let uid = norma_sys::current_euid();
 
     let mut ancestor = Some(parent);
     while let Some(dir) = ancestor {

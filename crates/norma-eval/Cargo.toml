@@ -18,4 +18,5 @@ norma-core.workspace = true
 norma-engine.workspace = true
 norma-server.workspace = true
 norma-store.workspace = true
+norma-sys.workspace = true
 regex.workspace = true

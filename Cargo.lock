@@ -134,6 +134,7 @@ dependencies = [
  "norma-engine",
  "norma-server",
  "norma-store",
+ "norma-sys",
  "regex",
 ]
 

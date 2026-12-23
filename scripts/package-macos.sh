@@ -84,7 +84,7 @@ fi
 
 HOST_OS_ARCH="$(uname -sm)"
 RUST_TARGET="aarch64-apple-darwin"
-TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.95.0}"
+TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 
 if [[ -z "$BINARY_PATH" && "$DRY_RUN" -eq 0 && "$HOST_OS_ARCH" != "Darwin arm64" ]]; then

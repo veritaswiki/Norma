@@ -61,14 +61,7 @@ fn perm_err(path: &Path, reason: impl Into<String>) -> StoreError {
 
 #[cfg(unix)]
 pub fn current_process_uid() -> Result<u32, StoreError> {
-    use std::os::unix::fs::MetadataExt;
-    let p = Path::new("/proc/self");
-    fs::metadata(p).map(|m| m.uid()).map_err(|e| {
-        perm_err(
-            p,
-            format!("failed to stat /proc/self for UID verification: {e}"),
-        )
-    })
+    Ok(norma_sys::current_euid())
 }
 
 #[cfg(unix)]
