@@ -15,7 +15,7 @@ Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. W
 
 **[Linux x86-64 Preview 0.4.3](https://github.com/veritaswiki/Norma/releases/tag/v0.4.3)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)
 
-Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl and sha256sum. This verifies a fixed download, runs the port example in a temporary store and removes it. No root, compiler or client configuration changes. Tested on Debian 13. macOS Apple Silicon (`darwin-arm64`) `.pyz` builds are produced via `.github/workflows/release-preview.yml` (SHA-256 pending macOS release build).
+Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl and sha256sum. This verifies a fixed download, runs the port example in a temporary store and removes it. No root, compiler or client configuration changes. Tested on Debian 13. macOS Apple Silicon (`norma-0.4.3-darwin-arm64.pyz`) is also attached to the release (SHA-256 `9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7`).
 
 ```bash
 (set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")

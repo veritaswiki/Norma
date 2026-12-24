@@ -396,6 +396,7 @@
       .band article + p {
         font-size: 14px;
         max-width: 100%;
+        overflow-wrap: anywhere;
       }
       video {
         width: 100%;
@@ -895,11 +896,12 @@
           </article>
           <p>
             <span
-              data-zh="仅 Linux x86-64，实测 Debian 13。需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录。请仅用模拟数据。macOS ARM64 摘要待 macOS 发版构建补齐。"
-              >Linux x86-64 only, tested on Debian 13. Requires Python 3.9+,
-              glibc 2.39+, libgcc_s, curl, sha256sum, /proc and an executable
-              temp directory. Use synthetic data. macOS ARM64 SHA-256 pending
-              macOS release build.</span
+              data-zh="上方一键命令适用于 Linux x86-64（实测 Debian 13，需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录）。请仅用模拟数据。macOS ARM64（norma-0.4.3-darwin-arm64.pyz）SHA-256：9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7。"
+              >Linux x86-64 one-liner above, tested on Debian 13. Requires
+              Python 3.9+, glibc 2.39+, libgcc_s, curl, sha256sum, /proc and an
+              executable temp directory. Use synthetic data. macOS ARM64
+              (norma-0.4.3-darwin-arm64.pyz) SHA-256:
+              9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7.</span
             >
             <a
               href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
