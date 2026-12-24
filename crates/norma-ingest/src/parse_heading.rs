@@ -126,9 +126,7 @@ fn parse_english_keyword_heading(trimmed: &str) -> Option<(u8, DocNodeKind)> {
             let valid_id = !cleaned.is_empty()
                 && cleaned.len() <= 8
                 && (cleaned.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                    || cleaned
-                        .bytes()
-                        .all(|b| matches!(b, b'i' | b'v' | b'x' | b'a'..=b'z')));
+                    || cleaned.bytes().all(|b| b.is_ascii_lowercase()));
             if valid_id {
                 return Some((lvl, kind));
             }
