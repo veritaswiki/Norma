@@ -27,4 +27,5 @@ When changing a user-visible workflow (CLI state/conflict, MCP stdio tools, `.py
 - Always run `norma-eval` in release mode (`--release`); never debug mode.
 - Always use disposable temporary stores (`mktemp -d`) and synthetic data. Never run against real user stores or secrets.
 - Never relax `arch-check.sh`, `check-rust-l1.sh`, or `check-release-parity.py` to make a failing check pass; fix the root cause.
+- For core state, compiler, or storage regression bug fixes, prefer adding zero-dependency `SplitMix64` multi-seed property tests following `crates/norma-core/tests/bug_regression_proptest.rs`; never break the 5-crate external dependency allowlist.
 - Report exact command exit codes, JSON summaries, and any skipped or unverified checks.

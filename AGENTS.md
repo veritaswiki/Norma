@@ -30,3 +30,12 @@ Always run `norma-eval` in `--release` mode. Pass `--include-perf` to `l3` only 
 - **Release parity:** keep `Cargo.toml`, `README.md`, `README.zh-CN.md`, `docs/linux-preview.md`, and `site/public/index.html` aligned on version, `.pyz` links, SHA-256 digest, and key commands.
 - **Data & privacy:** use disposable stores (`mktemp -d`) and synthetic fixtures only. Never commit real stores, credentials, personal data, or private environment details.
 - **No gate weakening:** fix root causes rather than relaxing `arch-check.sh`, `check-rust-l1.sh`, or `check-release-parity.py`.
+
+## On-Demand Docs & Review Tiers
+
+- **Product & security contracts:** read `docs/PRODUCT.md` (scope, frozen boundaries, non-goals) and `SECURITY.md` (trust model, non-threats, security review triggers) when changes touch product boundaries, storage format, or trust surfaces.
+- **Script tiers (`l0`–`l3`) vs Puck independent review tiers (`L0`–`L3`):** lowercase `l0`–`l3` are `scripts/verify-norma.py --tier` automated checks; uppercase `L0`–`L3` are Puck fresh-eyes independent review levels:
+  - `L0` (docs/copy/config only): self-check + `l0`.
+  - `L1` (localized logic/script/test changes): targeted review + `l1`.
+  - `L2` (storage, compiler, recall, `redact`, or MCP boundary): independent fresh-eyes review + `l2`.
+  - `L3` (`norma-sys` `unsafe`, release/supply-chain, or cross-crate contracts): full independent audit + `l3`.
