@@ -24,7 +24,7 @@ impl NativeDb {
             .read()
             .map_err(|_| lock_err("write_gate"))?;
         self.inner.ensure_aux_loaded()?;
-        let (stored, needs_ckpt) = {
+        let (stored, needs_ckpt, overflowed) = {
             let mut aux = self.inner.aux.write().map_err(|_| lock_err("aux"))?;
             let stored = aux.insert_blob(space_id.trim(), meta, is_utf8);
             let (kind, payload) = encode_wal_op(&WalOp::AuxBlobMeta {
@@ -32,14 +32,12 @@ impl NativeDb {
                 meta: Box::new(stored.clone()),
                 is_utf8,
             })?;
-            let ckpt = self.inner.wal_append_or_overflow(kind, 0, &payload)?.1;
-            (stored, ckpt)
+            let (appended, ckpt) = self.inner.wal_append_or_overflow(kind, 0, &payload)?;
+            (stored, ckpt, !appended)
         };
         drop(wg);
         xg.mark_mutated();
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(None, false)?;
-        }
+        let _ = self.maybe_auto_checkpoint(None, needs_ckpt, overflowed)?;
         Ok(stored)
     }
 
@@ -90,9 +88,7 @@ impl NativeDb {
         }
         drop(wg_opt);
         xg.mark_mutated();
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(None, false)?;
-        }
+        let _ = self.maybe_auto_checkpoint(None, needs_ckpt, false)?;
         Ok(res)
     }
 
@@ -167,20 +163,19 @@ impl NativeDb {
             .read()
             .map_err(|_| lock_err("write_gate"))?;
         self.inner.ensure_aux_loaded()?;
-        let needs_ckpt = {
+        let (needs_ckpt, overflowed) = {
             let mut aux = self.inner.aux.write().map_err(|_| lock_err("aux"))?;
             aux.record_idempotency(key, receipt);
             let (kind, payload) = encode_wal_op(&WalOp::AuxIdempotency {
                 key: key.to_owned(),
                 receipt,
             })?;
-            self.inner.wal_append_or_overflow(kind, 0, &payload)?.1
+            let (appended, ckpt) = self.inner.wal_append_or_overflow(kind, 0, &payload)?;
+            (ckpt, !appended)
         };
         drop(wg);
         xg.mark_mutated();
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(None, false)?;
-        }
+        let _ = self.maybe_auto_checkpoint(None, needs_ckpt, overflowed)?;
         Ok(())
     }
 
@@ -206,7 +201,7 @@ impl NativeDb {
             .map_err(|_| lock_err("write_gate"))?;
         self.inner.ensure_aux_loaded()?;
         let sp = space_id.trim().to_owned();
-        let needs_ckpt = {
+        let (needs_ckpt, overflowed) = {
             let mut aux = self.inner.aux.write().map_err(|_| lock_err("aux"))?;
             aux.update_space_prefix_state(&sp, epoch, prefix_hash);
             let (kind, payload) = encode_wal_op(&WalOp::AuxSpacePrefix {
@@ -214,13 +209,12 @@ impl NativeDb {
                 epoch,
                 prefix_hash: prefix_hash.to_owned(),
             })?;
-            self.inner.wal_append_or_overflow(kind, 0, &payload)?.1
+            let (appended, ckpt) = self.inner.wal_append_or_overflow(kind, 0, &payload)?;
+            (ckpt, !appended)
         };
         drop(wg);
         xg.mark_mutated();
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(Some(&sp), false)?;
-        }
+        let _ = self.maybe_auto_checkpoint(Some(&sp), needs_ckpt, overflowed)?;
         Ok(())
     }
 
@@ -245,20 +239,19 @@ impl NativeDb {
             .map_err(|_| lock_err("write_gate"))?;
         self.inner.ensure_aux_loaded()?;
         let sp = space_id.trim().to_owned();
-        let needs_ckpt = {
+        let (needs_ckpt, overflowed) = {
             let mut aux = self.inner.aux.write().map_err(|_| lock_err("aux"))?;
             aux.upsert_space_synopsis(&sp, syn.clone());
             let (kind, payload) = encode_wal_op(&WalOp::AuxSynopsis {
                 space_id: sp.clone(),
                 synopsis: Box::new(syn),
             })?;
-            self.inner.wal_append_or_overflow(kind, 0, &payload)?.1
+            let (appended, ckpt) = self.inner.wal_append_or_overflow(kind, 0, &payload)?;
+            (ckpt, !appended)
         };
         drop(wg);
         xg.mark_mutated();
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(Some(&sp), false)?;
-        }
+        let _ = self.maybe_auto_checkpoint(Some(&sp), needs_ckpt, overflowed)?;
         Ok(())
     }
 
@@ -272,7 +265,7 @@ impl NativeDb {
         self.inner.ensure_aux_loaded()?;
         let engine_seq = inp.engine_seq;
         let engine_event_count = inp.engine_event_count;
-        let (seq, needs_ckpt) = {
+        let (seq, needs_ckpt, overflowed) = {
             let mut aux = self.inner.aux.write().map_err(|_| lock_err("aux"))?;
             let (seq, rec) = aux.append_global_event(inp);
             let (kind, payload) = encode_wal_op(&WalOp::AuxGlobalCursor {
@@ -280,14 +273,12 @@ impl NativeDb {
                 engine_seq,
                 engine_event_count,
             })?;
-            let ckpt = self.inner.wal_append_or_overflow(kind, 0, &payload)?.1;
-            (seq, ckpt)
+            let (appended, ckpt) = self.inner.wal_append_or_overflow(kind, 0, &payload)?;
+            (seq, ckpt, !appended)
         };
         drop(wg);
         xg.mark_mutated();
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(None, false)?;
-        }
+        let _ = self.maybe_auto_checkpoint(None, needs_ckpt, overflowed)?;
         Ok(seq)
     }
 

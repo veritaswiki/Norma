@@ -458,6 +458,8 @@ fn engine_public_dtos_json_roundtrip() -> Result<(), Box<dyn std::error::Error>>
         permissions_ok: true,
         segment_ok: true,
         wal_ok: true,
+        persisted_wal_bytes: 0,
+        pending_wal_bytes: 0,
         event_chain: chain.clone(),
         projection_parity_ok: true,
         redactor_self_test_ok: true,

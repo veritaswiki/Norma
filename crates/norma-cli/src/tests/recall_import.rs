@@ -116,6 +116,8 @@ fn recall_cli_returns_hits_scores_blob_refs_and_elapsed_us() {
         limit: 5,
         include_quarantine: false,
         explain: false,
+        question_date: None,
+        reference_timestamp_ms: None,
         db: None,
         json: true,
     };
@@ -139,6 +141,13 @@ fn recall_cli_returns_hits_scores_blob_refs_and_elapsed_us() {
         ..text_args
     };
     assert!(build_recall_output(&store, &bad_args).is_err());
+
+    let bad_date_args = RecallArgs {
+        limit: 5,
+        question_date: Some("2023-02-30".to_string()),
+        ..bad_args
+    };
+    assert!(build_recall_output(&store, &bad_date_args).is_err());
 }
 
 #[test]
@@ -329,6 +338,8 @@ fn universal_import_cli_synthetic_fixture_dry_run_live_and_recall() {
             limit: 5,
             include_quarantine: false,
             explain: false,
+            question_date: None,
+            reference_timestamp_ms: None,
             db: None,
             json: true,
         },

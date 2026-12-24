@@ -19,6 +19,7 @@ pub(crate) use wal_io::probe_ring_wal_empty_header;
 pub use wal_io::{
     RingWal, RingWalHeader, SPACE_WAL_DEFAULT_BYTES, WAL_RING_DATA_CAP, WAL_RING_FILE_BYTES,
     WAL_RING_FRAME_HEADER_SIZE, WAL_RING_HEADER_SIZE, WAL_RING_MAGIC, WAL_RING_VERSION,
+    encoded_batch_bytes, encoded_frame_bytes,
 };
 pub(crate) use wal_req::{
     can_encode_committed_without_clone, read_assert_req_bin, write_assert_req_bin,

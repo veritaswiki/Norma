@@ -79,6 +79,21 @@ fn detects_open_consultation_without_firing_on_abstention_or_adversarial() {
     let short = decompose_subqueries("rust_kv_cache", None);
     assert_eq!(short.mode, SubqueryMode::Standard);
     assert!(short.legs.is_empty());
+
+    // Wave 4 guardrails: debugging, specific lookup, code/legal, and direct quotes must not trigger open consultation
+    for neg in [
+        "Why is my server returning 502?",
+        "Which one of my allergies is shellfish?",
+        "Alice said, \"Could you recommend a movie for my weekend?\"",
+        "fn foo() { // can you suggest ideas for me? }",
+        "Section 4.2: Pursuant to Article 12, can you suggest ideas for me?",
+    ] {
+        let p = decompose_subqueries(neg, None);
+        assert!(
+            !p.is_open_consultation,
+            "must not trigger open consultation on: {neg}"
+        );
+    }
 }
 
 #[test]

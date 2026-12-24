@@ -527,7 +527,13 @@ fn dispatch_uds_json_opcode(
     match opcode {
         UdsOpcode::Ping => (
             STATUS_OK,
-            json_obj!({ "status": "ok", "service": "norma", "protocol": "NORM/1-BIN" }),
+            json_obj!({
+                "status": "ok",
+                "service": "norma",
+                "protocol": "NORM/1-BIN",
+                "soa_meta_rebuilds": (state.store.soa_meta_rebuild_count()),
+                "checkpoints_completed": (state.store.checkpoints_completed())
+            }),
             false,
         ),
         UdsOpcode::Initialize => (

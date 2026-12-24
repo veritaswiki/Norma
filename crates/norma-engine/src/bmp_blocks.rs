@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use super::{
-    BMP_BLOCK_SIZE, BmpQueryContext, BmpScratch, HeapItem, Q16_ONE, doc_len_for, is_doc_active,
+    BMP_BLOCK_SIZE, BmpQueryContext, BmpScratch, HeapItem, doc_len_for, is_doc_active,
     len_norm_for, posting_raw_with_len_norm, scaled_ub, score_posting_q16,
     score_tb_entry_bm25f_q16,
 };
@@ -31,7 +31,6 @@ pub(super) fn taat_bmp_top_k(
     let stamp = scratch.next_stamp(n_docs);
     let m = scratch.cursors.len();
     let mut thresh = 0u32;
-    let mut best_score = 0u32;
 
     for t_idx in 0..m {
         let Some(c) = scratch.cursors.get(t_idx).copied() else {
@@ -41,17 +40,10 @@ pub(super) fn taat_bmp_top_k(
             continue;
         };
         rem_ub = rem_ub.saturating_sub(u64::from(c.term_max_ub));
-        let best_thresh = if c.q_w >= 256 { 800 } else { 450 };
-        let strong_intersect = alpha_q16 < Q16_ONE
-            && t_idx >= 1
-            && tb.entries.len() > 24
-            && !scratch.touched.is_empty()
-            && best_score >= best_thresh
-            && scratch.touched.len().saturating_mul(2) < tb.entries.len();
-        let skip_new = strong_intersect
-            || (thresh > 0
-                && scaled_ub(u64::from(c.term_max_ub).saturating_add(rem_ub), alpha_q16)
-                    < u64::from(thresh));
+        let top_k_filled = thresh > 0 && scratch.touched.len() >= top_k;
+        let skip_new = top_k_filled
+            && scaled_ub(u64::from(c.term_max_ub).saturating_add(rem_ub), alpha_q16)
+                < u64::from(thresh);
 
         let use_bm25f = !ctx.field_lens.is_empty();
         if skip_new && scratch.touched.len().saturating_mul(12) < tb.entries.len() {
@@ -91,7 +83,6 @@ pub(super) fn taat_bmp_top_k(
                         && let Some(slot) = scratch.slots.get_mut(doc_id as usize)
                     {
                         slot.1 = slot.1.saturating_add(sc);
-                        best_score = best_score.max(slot.1);
                     }
                 }
             }
@@ -120,7 +111,6 @@ pub(super) fn taat_bmp_top_k(
                 };
                 if sc > 0 {
                     slot.1 = slot.1.saturating_add(sc);
-                    best_score = best_score.max(slot.1);
                 }
             }
         } else {
@@ -128,7 +118,7 @@ pub(super) fn taat_bmp_top_k(
             for pb in 0..num_blocks {
                 let blk_max = tb.block_max_score_q16.get(pb).copied().unwrap_or(0);
                 let blk_ub = (u64::from(blk_max) * u64::from(c.q_w)) >> 8;
-                let blk_skip_new = thresh > 0
+                let blk_skip_new = top_k_filled
                     && !tb.block_max_score_q16.is_empty()
                     && scaled_ub(blk_ub.saturating_add(rem_ub), alpha_q16) < u64::from(thresh);
                 let s = pb.saturating_mul(BMP_BLOCK_SIZE);
@@ -158,15 +148,13 @@ pub(super) fn taat_bmp_top_k(
                         if seen {
                             if let Some(slot) = scratch.slots.get_mut(d) {
                                 slot.1 = slot.1.saturating_add(sc);
-                                best_score = best_score.max(slot.1);
                             }
-                        } else if (thresh == 0
+                        } else if (!top_k_filled
                             || scaled_ub(u64::from(sc).saturating_add(rem_ub), alpha_q16)
                                 >= u64::from(thresh))
                             && let Some(slot) = scratch.slots.get_mut(d)
                         {
                             *slot = (stamp, sc);
-                            best_score = best_score.max(sc);
                             scratch.touched.push(entry.doc_id);
                         }
                     }
@@ -190,15 +178,13 @@ pub(super) fn taat_bmp_top_k(
                         if seen {
                             if let Some(slot) = scratch.slots.get_mut(d) {
                                 slot.1 = slot.1.saturating_add(sc);
-                                best_score = best_score.max(slot.1);
                             }
-                        } else if (thresh == 0
+                        } else if (!top_k_filled
                             || scaled_ub(u64::from(sc).saturating_add(rem_ub), alpha_q16)
                                 >= u64::from(thresh))
                             && let Some(slot) = scratch.slots.get_mut(d)
                         {
                             *slot = (stamp, sc);
-                            best_score = best_score.max(sc);
                             scratch.touched.push(entry.doc_id);
                         }
                     }

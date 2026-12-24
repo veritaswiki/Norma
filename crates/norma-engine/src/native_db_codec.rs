@@ -119,24 +119,26 @@ pub(crate) fn encode_space_v4(space: &SpaceState) -> EpistemicResult<Vec<u8>> {
             .cmp(&b.origin_seq)
             .then_with(|| a.atom_id.cmp(&b.atom_id))
     });
-    let mut atom_idx_map: FxHashMap<String, u32> =
+    let mut atom_idx_map: FxHashMap<&str, u32> =
         FxHashMap::with_capacity_and_hasher(ordered_atoms.len(), Default::default());
     for (i, atom) in ordered_atoms.iter().enumerate() {
         let idx = u32::try_from(i).map_err(|_| EngineError::CapacityOverflow("atom_idx"))?;
-        atom_idx_map.insert(atom.atom_id.clone(), idx);
+        atom_idx_map.insert(atom.atom_id.as_str(), idx);
     }
     let mut doc_only_ids: Vec<&str> = Vec::new();
     for aid in &space.doc_to_atom {
-        if !atom_idx_map.contains_key(aid) {
+        if !atom_idx_map.contains_key(aid.as_str()) {
             let idx = u32::try_from(ordered_atoms.len().saturating_add(doc_only_ids.len()))
                 .map_err(|_| EngineError::CapacityOverflow("atom_idx"))?;
             doc_only_ids.push(aid.as_str());
-            atom_idx_map.insert(aid.clone(), idx);
+            atom_idx_map.insert(aid.as_str(), idx);
         }
     }
 
-    let atoms_raw = encode_atoms_v5(space, meta, &ordered_atoms, &atom_idx_map, &doc_only_ids)?;
-    let atoms_comp = compress_frame_high(&atoms_raw);
+    let atoms_comp = {
+        let atoms_raw = encode_atoms_v5(space, meta, &ordered_atoms, &atom_idx_map, &doc_only_ids)?;
+        compress_frame_high(&atoms_raw)
+    };
 
     let ev_count = space.epistemic.ledger().len() as u64;
     let events_comp = if ev_count == 0 {
@@ -167,7 +169,7 @@ pub(super) fn encode_atoms_v5(
     space: &SpaceState,
     meta: &crate::epistemic::SpaceMeta,
     ordered_atoms: &[&Atom],
-    atom_idx_map: &FxHashMap<String, u32>,
+    atom_idx_map: &FxHashMap<&str, u32>,
     doc_only_ids: &[&str],
 ) -> EngineResult<Vec<u8>> {
     let n = ordered_atoms.len();
@@ -214,7 +216,7 @@ pub(super) fn encode_atoms_v5(
         hdr_w.write_len(space.doc_to_atom.len())?;
         for aid in &space.doc_to_atom {
             let idx = *atom_idx_map
-                .get(aid)
+                .get(aid.as_str())
                 .ok_or_else(|| EngineError::Codec("missing doc atom_idx".into()))?;
             hdr_w.write_u32(idx);
         }
@@ -553,7 +555,7 @@ pub(super) fn encode_atoms_v5(
 
 pub(super) fn encode_events_v5(
     space: &SpaceState,
-    atom_idx_map: &FxHashMap<String, u32>,
+    atom_idx_map: &FxHashMap<&str, u32>,
     base_ts: i64,
 ) -> EngineResult<Vec<u8>> {
     let events = space.epistemic.ledger().records();
@@ -606,7 +608,7 @@ pub(super) fn encode_events_v5(
         } else {
             ev_ids.write_str(&ev.event_id)?;
         }
-        match atom_idx_map.get(&ev.atom_id).copied() {
+        match atom_idx_map.get(ev.atom_id.as_str()).copied() {
             Some(aidx) if aidx == expected_aidx => {
                 ef |= EV_F_ATOM_IDX_NEXT;
                 expected_aidx = expected_aidx.saturating_add(1);

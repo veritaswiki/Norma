@@ -213,7 +213,7 @@ impl MultiFieldTfSidecar {
             let mut bits = 0u64;
             let mut fixed_k: u8 = 0;
             let mut mixed_k = false;
-            for (rel, entry) in entries[start..end].iter().enumerate() {
+            for (rel, entry) in entries.get(start..end).unwrap_or(&[]).iter().enumerate() {
                 let mask = entry.field_mask & FIELD_MASK_ALL_12;
                 let ones = mask.count_ones() as u16;
                 if ones > 1

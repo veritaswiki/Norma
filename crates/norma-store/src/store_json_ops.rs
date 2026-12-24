@@ -166,6 +166,8 @@ store_json_struct!(DoctorReport, "DoctorReport" {
     healthy,
     permissions_ok,
     wal_ok,
+    persisted_wal_bytes,
+    pending_wal_bytes,
     projection_parity_ok,
     segment_integrity_ok,
     event_chain,

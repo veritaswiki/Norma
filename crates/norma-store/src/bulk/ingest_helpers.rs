@@ -132,13 +132,46 @@ pub(super) fn preflight_validate_slot_conflicts(
     db: &NativeDb,
     pending: &[(BulkAtomInput, BulkAtomStatus)],
 ) -> Result<(), StoreError> {
-    let mut in_batch_slots: FxHashMap<(String, String), Atom> = FxHashMap::default();
+    let mut prepared_slots: Vec<(usize, String, Option<String>)> =
+        Vec::with_capacity(pending.len());
+    let mut slots_by_space: FxHashMap<&str, Vec<String>> = FxHashMap::default();
     for (idx, (inp, _)) in pending.iter().enumerate() {
         let mut norm_kind = inp.kind.clone();
         normalize_atom_kind_blobs(&mut norm_kind);
-        let Some(slot_key) = compute_slot_key(&inp.space_id, &inp.scope, &norm_kind) else {
+        let slot_key = compute_slot_key(&inp.space_id, &inp.scope, &norm_kind);
+        if let Some(ref sk) = slot_key {
+            slots_by_space
+                .entry(inp.space_id.as_str())
+                .or_default()
+                .push(sk.clone());
+        }
+        prepared_slots.push((idx, inp.space_id.clone(), slot_key));
+    }
+
+    let mut existing_slots: FxHashMap<(String, String), Atom> = FxHashMap::default();
+    for (sp, keys) in slots_by_space {
+        let _ = db.with_space_epistemic(sp, |ep| {
+            for sk in keys {
+                let map_key = (sp.to_owned(), sk.clone());
+                if !existing_slots.contains_key(&map_key)
+                    && let Some(atom) = ep.active_in_slot(sp, &sk)
+                {
+                    existing_slots.insert(map_key, atom.clone());
+                }
+            }
+        });
+    }
+
+    let mut in_batch_slots: FxHashMap<(String, String), Atom> = FxHashMap::default();
+    for (idx, _, slot_opt) in prepared_slots {
+        let Some(slot_key) = slot_opt else {
             continue;
         };
+        let Some((inp, _)) = pending.get(idx) else {
+            continue;
+        };
+        let mut norm_kind = inp.kind.clone();
+        normalize_atom_kind_blobs(&mut norm_kind);
         let (new_tier, new_status, new_credit) = ingest_policy(inp.witness_kind);
         let body_hash = compute_body_hash(&norm_kind);
         let read_cut = inp.read_cut_seq.unwrap_or(u64::MAX);
@@ -151,11 +184,7 @@ pub(super) fn preflight_validate_slot_conflicts(
         let existing = if let Some(prev) = in_batch_slots.get(&key) {
             Some(prev.clone())
         } else {
-            db.with_space_soa(&inp.space_id, |_, ep| {
-                ep.active_in_slot(&inp.space_id, &slot_key).cloned()
-            })
-            .ok()
-            .flatten()
+            existing_slots.get(&key).cloned()
         };
 
         let make_virtual_atom = |origin_seq: u64| Atom {
@@ -510,7 +539,7 @@ impl NormaStore {
         }
         if atom.status == LifecycleState::Contested
             && let Some(ref sk) = atom.slot_key
-            && let Ok(peers) = self.db.with_space_soa(sp, |_, ep| {
+            && let Ok(peers) = self.db.with_space_epistemic(sp, |ep| {
                 ep.contested_in_slot(sp, sk)
                     .into_iter()
                     .filter(|a| a.atom_id != atom.atom_id)

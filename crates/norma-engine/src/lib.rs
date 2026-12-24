@@ -65,9 +65,10 @@ pub use crate::native_db::wal_codec::{
     EngineDurabilityMode, GLOBAL_SEQ_FILE_NAME, GLOBAL_SEQ_MAGIC, GLOBAL_SEQ_STUB_BYTES,
     GlobalSeqLog, GlobalSeqStub, RingWal, RingWalHeader, SPACE_WAL_DEFAULT_BYTES, SpaceWalShard,
     WAL_RING_DATA_CAP, WAL_RING_FILE_BYTES, WAL_RING_FRAME_HEADER_SIZE, WAL_RING_HEADER_SIZE,
-    WAL_RING_MAGIC, WAL_RING_VERSION, WAL_SHARDS_DIR_NAME,
+    WAL_RING_MAGIC, WAL_RING_VERSION, WAL_SHARDS_DIR_NAME, encoded_batch_bytes,
+    encoded_frame_bytes,
 };
-pub use crate::native_db::{NativeDb, SpaceRecallView};
+pub use crate::native_db::{AutoCheckpointDeferGuard, NativeDb, SpaceRecallView};
 pub use crate::postings::{BMP_BLOCK_SIZE, PostingEntry, PostingsIndex, TermBlocks};
 pub use crate::sheaf::{RestrictionMap, SheafConsistencyReport, compute_coboundary_energy};
 pub use crate::sym_table::{SymId, SymTable};

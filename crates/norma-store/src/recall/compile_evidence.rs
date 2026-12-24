@@ -19,6 +19,7 @@ use crate::derived_cache_types::{
 use crate::projection::normalize_blob_id;
 
 use super::compile_delta_rewrite::{extract_resolved_date_tags, month_part_cue};
+use super::decision_eval::has_preference_cue_fast;
 use super::engine_tiles::find_lead_tile_header;
 use super::multihop_blob::{apply_consultation_header, apply_multihop_clause_excerpt};
 use super::score_table::CandScore;
@@ -110,15 +111,18 @@ fn split_leading_meta_header(text: &str) -> (&str, &str) {
 }
 
 #[inline]
-fn compact_policy_for_entry(
+pub(super) fn compact_policy_for_entry(
     intent: QueryIntent,
     is_assistant: bool,
     delta_budget: u32,
+    pref_evolution_gate: bool,
 ) -> Option<(u32, u32, u32)> {
     match intent {
         QueryIntent::SingleFact | QueryIntent::TemporalReasoning | QueryIntent::AbstentionCheck => {
             if is_assistant {
                 Some((115, (delta_budget / 8).clamp(85, 100), 55))
+            } else if intent == QueryIntent::SingleFact && pref_evolution_gate {
+                Some((360, (delta_budget / 4).clamp(240, 320), 180))
             } else {
                 Some((240, (delta_budget / 5).clamp(165, 210), 120))
             }
@@ -333,6 +337,7 @@ pub(super) fn prepare_candidate_clauses(
     is_open_consultation: bool,
 ) -> Vec<Option<PreparedClause>> {
     let q = query.trim();
+    let pref_evolution_gate = intent == QueryIntent::SingleFact && has_preference_cue_fast(q);
     let min_trigger = match intent {
         QueryIntent::SingleFact | QueryIntent::TemporalReasoning | QueryIntent::AbstentionCheck => {
             Some(115u32)
@@ -371,7 +376,7 @@ pub(super) fn prepare_candidate_clauses(
                         }
                         let is_asst = !query_targets_assistant(q)
                             && resolve_atom_role(soa, ep, atom) == TurnRole::Assistant;
-                        compact_policy_for_entry(intent, is_asst, delta_budget)
+                        compact_policy_for_entry(intent, is_asst, delta_budget, pref_evolution_gate)
                             .is_some_and(|(trigger, _, _)| tok > trigger)
                     })
             })
@@ -626,7 +631,7 @@ pub(super) fn prepare_candidate_clauses(
             !q_targets_asst && resolve_atom_role(soa, ep, atom) == TurnRole::Assistant;
         if eligible_compact
             && let Some((trigger_tok, target_clause_tok, min_body_tok)) =
-                compact_policy_for_entry(intent, is_asst_compact, delta_budget)
+                compact_policy_for_entry(intent, is_asst_compact, delta_budget, pref_evolution_gate)
         {
             let cur_tokens = if modified {
                 estimate_tokens(&working).saturating_add(12)

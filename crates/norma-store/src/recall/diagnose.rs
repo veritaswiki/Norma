@@ -417,11 +417,12 @@ pub fn diagnose_query(
         status: "ok".into(),
         elapsed_us: 0,
         detail: format!(
-            "auth_update={} temporal_span={} leg_cov={} abstention_anchor={}",
+            "auth_update={} temporal_span={} leg_cov={} abstention_anchor={} profile_lines_injected={}",
             c_resp.delta_block.contains("[!AUTHORITATIVE_UPDATE]"),
             c_resp.delta_block.contains("[!DECISION2_TEMPORAL_SPAN]"),
             c_resp.delta_block.contains("[!DECISION2_LEG_COVERAGE]"),
-            c_resp.delta_block.contains("[!DECISION2_EVIDENCE_PRESENT]")
+            c_resp.delta_block.contains("[!DECISION2_EVIDENCE_PRESENT]"),
+            c_resp.profile_lines_injected()
         ),
     });
 

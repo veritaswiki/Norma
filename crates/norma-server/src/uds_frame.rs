@@ -105,13 +105,18 @@ impl Nrm2Header {
     #[must_use]
     pub fn encode(&self) -> [u8; NRM2_HEADER_LEN] {
         let mut out = [0u8; NRM2_HEADER_LEN];
-        out[0..4].copy_from_slice(&self.magic);
-        out[4..6].copy_from_slice(&self.version.to_le_bytes());
-        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
-        out[8..10].copy_from_slice(&self.opcode.to_le_bytes());
-        out[10..12].copy_from_slice(&self.status_code.to_le_bytes());
-        out[12..16].copy_from_slice(&self.payload_len.to_le_bytes());
-        out[16..24].copy_from_slice(&self.request_id.to_le_bytes());
+        let mut put = |range: std::ops::Range<usize>, src: &[u8]| {
+            if let Some(dst) = out.get_mut(range) {
+                dst.copy_from_slice(src);
+            }
+        };
+        put(0..4, &self.magic);
+        put(4..6, &self.version.to_le_bytes());
+        put(6..8, &self.flags.to_le_bytes());
+        put(8..10, &self.opcode.to_le_bytes());
+        put(10..12, &self.status_code.to_le_bytes());
+        put(12..16, &self.payload_len.to_le_bytes());
+        put(16..24, &self.request_id.to_le_bytes());
         out
     }
 

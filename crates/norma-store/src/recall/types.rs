@@ -202,6 +202,11 @@ impl CompileResponse {
     }
 
     #[must_use]
+    pub fn profile_lines_injected(&self) -> usize {
+        super::decision_eval::count_injected_profile_lines(&self.delta_block)
+    }
+
+    #[must_use]
     pub fn empty(space_id: String, tokens_budget: u32) -> Self {
         Self {
             space_id,

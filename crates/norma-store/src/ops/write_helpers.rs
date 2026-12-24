@@ -2,15 +2,15 @@ use std::collections::BTreeSet;
 
 use norma_core::json::{ToJson, to_json_string};
 use norma_core::{
-    Atom, AtomKind, AtomValue, BlobMeta, DEFAULT_SYNOPSIS_MAX_TOKENS, EventType, LifecycleState,
-    RedactMode, Redactor, WitnessKind, build_hierarchical_synopsis, collect_atom_blob_refs,
-    estimate_tokens, extract_declarative_triples,
+    Atom, AtomKind, AtomValue, BlobKind, BlobMeta, DEFAULT_SYNOPSIS_MAX_TOKENS, EventType,
+    LifecycleState, RedactMode, Redactor, WitnessKind, build_hierarchical_synopsis,
+    collect_atom_blob_refs, estimate_tokens, extract_declarative_triples,
 };
 use norma_engine::GlobalEventInput;
 use norma_engine::epistemic::AssertRequest as EngineAssertRequest;
 
 use crate::NormaStore;
-use crate::bulk::validate_atom_kind_strict;
+use crate::bulk::{BulkAtomInput, validate_atom_kind_strict};
 use crate::derived_cache_types::extract_atom_anchor_iso;
 use crate::error::StoreError;
 use crate::projection::{
@@ -428,5 +428,123 @@ impl AssertEventMeta {
             expected_rev: req.expected_rev,
             frame_id: req.frame_id.clone(),
         }
+    }
+}
+
+pub(crate) struct PendingAdaptiveBlob {
+    pub space_id: String,
+    pub clean_bytes: Vec<u8>,
+    pub is_utf8: bool,
+    pub meta: BlobMeta,
+    pub harness: String,
+    pub session: String,
+}
+
+pub(crate) fn prepare_adaptive_blob(
+    space_id: &str,
+    subject: &str,
+    slot: &str,
+    raw_text: &str,
+    atom: &BulkAtomInput,
+    mode: RedactMode,
+    default_now: i64,
+) -> Result<PendingAdaptiveBlob, StoreError> {
+    let redactor = Redactor::global();
+    let raw_hint = format!("adaptive:{subject}.{slot}");
+    let hint = redactor
+        .scan_and_redact("blob.hint", raw_hint.trim(), mode)?
+        .sanitized;
+    let harness = redactor
+        .scan_and_redact(
+            "actor_harness",
+            non_empty_or(&atom.actor_harness, "cli"),
+            mode,
+        )?
+        .sanitized;
+    let _ = redactor.scan_and_redact(
+        "actor_agent",
+        non_empty_or(&atom.actor_agent, "agent"),
+        mode,
+    )?;
+    let session = redactor
+        .scan_and_redact(
+            "session_id",
+            non_empty_or(&atom.session_id, "default"),
+            mode,
+        )?
+        .sanitized;
+    let (clean_bytes, is_utf8, est_tokens) =
+        sanitize_blob_payload(raw_text.as_bytes().to_vec(), mode)?;
+    let byte_len = clean_bytes.len() as u64;
+    let raw_hex = norma_core::hex::encode(blake3::hash(&clean_bytes).as_bytes());
+    let blob_id = normalize_blob_id(&raw_hex);
+    let meta = BlobMeta {
+        blob_id,
+        kind: BlobKind::TextUtf8,
+        byte_len,
+        est_tokens,
+        ref_count: 1,
+        created_seq: 0,
+        hint,
+        created_at_ms: atom.now_ms.unwrap_or(default_now),
+    };
+    Ok(PendingAdaptiveBlob {
+        space_id: space_id.to_owned(),
+        clean_bytes,
+        is_utf8,
+        meta,
+        harness,
+        session,
+    })
+}
+
+impl NormaStore {
+    pub(crate) fn commit_adaptive_batch(
+        &self,
+        pending: &[PendingAdaptiveBlob],
+        normal_items: Vec<crate::bulk::BulkIngestItem>,
+        extra_report: crate::bulk::BulkIngestReport,
+    ) -> Result<crate::bulk::BulkIngestReport, StoreError> {
+        let ckpt_guard = (!pending.is_empty()).then(|| self.db.defer_auto_checkpoint());
+        if !pending.is_empty() {
+            for b in pending {
+                if b.is_utf8 {
+                    maybe_record_blob_synopsis(&self.db, &b.space_id, &b.meta.hint, &b.clean_bytes);
+                }
+            }
+            let blob_refs: Vec<(&str, &[u8])> = pending
+                .iter()
+                .map(|b| (b.space_id.as_str(), b.clean_bytes.as_slice()))
+                .collect();
+            let _ = self.db.put_blobs_batch(&blob_refs)?;
+
+            let mut meta_inputs: Vec<(&str, BlobMeta, bool)> = Vec::with_capacity(pending.len());
+            for b in pending {
+                let mut meta = b.meta.clone();
+                let gseq =
+                    self.record_blob_put_global_event(&b.space_id, &meta, &b.harness, &b.session)?;
+                meta.created_seq = gseq;
+                meta_inputs.push((b.space_id.as_str(), meta, b.is_utf8));
+            }
+            let stored_metas = self.db.record_blob_metas_batch(&meta_inputs)?;
+            for stored in stored_metas {
+                self.cache.cache_blob_meta(stored);
+            }
+            let _ = self.db.bump_catalog_epoch();
+        }
+        let out = if normal_items.is_empty() {
+            if ckpt_guard.is_some() {
+                self.db.flush_wal()?;
+            }
+            extra_report
+        } else {
+            let mut rep = self.ingest_batch(normal_items)?;
+            rep.merge(&extra_report);
+            rep
+        };
+        if let Some(guard) = ckpt_guard {
+            let _ = guard.finish(None)?;
+        }
+        Ok(out)
     }
 }

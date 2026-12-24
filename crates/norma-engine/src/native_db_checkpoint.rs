@@ -1,36 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::epistemic::EpistemicResult;
-use crate::error::EngineError;
-use crate::native_db::catalog::{
-    CatalogSpaceEntry, ROOT_CATALOG_SPACE_KEY, RootCatalog, SPACES_DIR_NAME,
-    atomic_write_space_file_opts, cleanup_orphan_space_files, space_file_name_for_hash,
-    sync_spaces_dir,
-};
-use crate::native_db::runtime::PersistedSpaceView;
-use crate::native_db::wal_codec::{
-    EngineDurabilityMode, NativeDbMeta, WAL_SHARDS_DIR_NAME, build_space_bloom,
-};
+use crate::native_db::catalog::{SPACES_DIR_NAME, cleanup_orphan_space_files};
+use crate::native_db::wal_codec::{EngineDurabilityMode, NativeDbMeta, WAL_SHARDS_DIR_NAME};
 use crate::native_db::{
-    BLOBS_FILE_NAME, CheckpointReport, NativeDb, SEGMENT_FILE_NAME, SpaceShardHandle,
-    ensure_dir_0700_fast, lock_err,
+    BLOBS_FILE_NAME, CheckpointReport, NativeDb, SEGMENT_FILE_NAME, SpaceShardHandle, lock_err,
 };
-use crate::segment::{Nmg1SegmentHeader, Nmg1SegmentReader, Nmg1SegmentWriter};
-use std::sync::atomic::Ordering;
+use crate::segment::Nmg1SegmentReader;
+
+#[path = "native_db_checkpoint_io.rs"]
+mod io;
+
+use io::plan_for_shard;
 
 const ATOM_SPACES_COMPACT_THRESHOLD: usize = 2_048;
 const ACTIVE_SPACE_KEEP_EVENTS_MAX: usize = 128;
-
-type PersistedSegmentBatch = (
-    Nmg1SegmentHeader,
-    u64,
-    BTreeSet<String>,
-    BTreeMap<String, CatalogSpaceEntry>,
-    Vec<String>,
-    BTreeMap<String, usize>,
-);
 
 impl NativeDb {
     pub(crate) fn checkpoint_compact_internal(
@@ -60,7 +46,7 @@ impl NativeDb {
         let mut wal_bytes_reclaimed = 0u64;
         let mut max_wal_seq = self.inner.last_checkpoint_seq.load(Ordering::Acquire);
         for ws in &wal_shards {
-            wal_bytes_reclaimed = wal_bytes_reclaimed.saturating_add(ws.current_bytes());
+            wal_bytes_reclaimed = wal_bytes_reclaimed.saturating_add(ws.total_bytes());
             let (old_slot_idx, slot_max) = ws.begin_ping_pong_checkpoint()?;
             max_wal_seq = max_wal_seq.max(slot_max);
             rotated_slots.push((Arc::clone(ws), old_slot_idx));
@@ -79,6 +65,9 @@ impl NativeDb {
             .map_err(|_| lock_err("global_seq"))?
             .current_ticket();
         let checkpoint_seq = max_wal_seq.max(gseq_cur);
+        self.inner
+            .auto_ckpt_deferred_pending
+            .store(false, Ordering::Release);
         drop(wg_opt.take());
 
         let (blobs_bytes, blobs_dirty, blob_count, blob_raw, blob_packed) = {
@@ -108,19 +97,9 @@ impl NativeDb {
 
         let shards = self.inner.snapshot_shards_sorted()?;
         let mut any_space_dirty = false;
-        for (sid, arc) in &shards {
+        for (_, arc) in &shards {
             let g = arc.read().map_err(|_| lock_err("shard"))?;
-            let want_high = explicit_compact || keep_events_space != Some(sid.as_str());
-            if want_high && g.fast_compressed {
-                any_space_dirty = true;
-                break;
-            }
-            if let Some(ref space) = g.state {
-                if space.dirty || !g.in_segment {
-                    any_space_dirty = true;
-                    break;
-                }
-            } else if !g.in_segment {
+            if plan_for_shard(&g, explicit_compact).marks_space_dirty {
                 any_space_dirty = true;
                 break;
             }
@@ -228,11 +207,8 @@ impl NativeDb {
                 }) {
                     false
                 } else {
-                    let want_high = explicit_compact || keep_events_space != Some(sid.as_str());
-                    let needs_encode = shard.state_ref().is_some_and(|s| {
-                        s.dirty || !shard.in_segment || (want_high && shard.fast_compressed)
-                    });
-                    if needs_encode && shard.state_ref().is_some_and(|s| !s.events_loaded) {
+                    let plan = plan_for_shard(&shard, explicit_compact);
+                    if plan.needs_load_events {
                         self.inner.ensure_shard_events_loaded(&mut shard)?;
                     }
                     if let Some(space) = shard.state_mut() {
@@ -259,7 +235,6 @@ impl NativeDb {
                     &seg_path,
                     checkpoint_seq,
                     &live_shards,
-                    keep_events_space,
                     explicit_compact,
                     durable_sync,
                 )?
@@ -269,7 +244,6 @@ impl NativeDb {
                     &seg_path,
                     checkpoint_seq,
                     &live_shards,
-                    keep_events_space,
                     explicit_compact,
                     durable_sync,
                 )?
@@ -406,7 +380,7 @@ impl NativeDb {
                 .map_err(|_| lock_err("wal_shards"))?;
             let idle_hashes: Vec<u64> = map
                 .iter()
-                .filter_map(|(&sh, ws)| (ws.current_bytes() == 0).then_some(sh))
+                .filter_map(|(&sh, ws)| (ws.total_bytes() == 0).then_some(sh))
                 .collect();
             for sh in idle_hashes {
                 map.remove(&sh);
@@ -433,256 +407,5 @@ impl NativeDb {
             }
         }
         Ok(reclaimed)
-    }
-
-    fn write_inline_single_space(
-        &self,
-        seg_path: &Path,
-        checkpoint_seq: u64,
-        live_shards: &[(String, Arc<SpaceShardHandle>)],
-        keep_events_space: Option<&str>,
-        explicit_compact: bool,
-        durable_sync: bool,
-    ) -> EpistemicResult<PersistedSegmentBatch> {
-        let mut writer = Nmg1SegmentWriter::new(checkpoint_seq);
-        let mut written_ids = BTreeSet::new();
-        let mut encoded_ledger_lens = BTreeMap::new();
-
-        for (sid, arc) in live_shards {
-            let mut shard = arc.write_exclusive()?;
-            let want_high = explicit_compact || keep_events_space != Some(sid.as_str());
-            let needs_recompress = want_high && shard.fast_compressed;
-            let can_reuse = shard
-                .state_ref()
-                .is_some_and(|s| !s.dirty && !needs_recompress)
-                && shard.in_segment;
-            if can_reuse && let Some(raw) = self.inner.read_persisted_space(sid)? {
-                if let Some(space) = shard.state_ref()
-                    && space.events_loaded
-                {
-                    encoded_ledger_lens.insert(sid.clone(), space.epistemic.ledger().len());
-                }
-                writer.put_space(sid, &raw)?;
-                written_ids.insert(sid.clone());
-                continue;
-            }
-            if needs_recompress && shard.state.is_none() {
-                let _ = self.inner.ensure_shard_materialized(&mut shard)?;
-                self.inner.ensure_shard_events_loaded(&mut shard)?;
-            }
-            if shard.state_ref().is_some_and(|s| !s.events_loaded) {
-                self.inner.ensure_shard_events_loaded(&mut shard)?;
-            }
-            if let Some(space) = shard.state_mut() {
-                if explicit_compact && space.recall.has_delta() {
-                    space.recall.flush_delta_to_postings()?;
-                }
-                space.refresh_active_count();
-                let payload = space.encode_section_bytes_opts(want_high, explicit_compact)?;
-                let sum = space.summary();
-                let bloom = build_space_bloom(space.epistemic.atoms().keys().map(String::as_str));
-                encoded_ledger_lens.insert(sid.clone(), space.epistemic.ledger().len());
-                space.dirty = false;
-                writer.put_space(sid, &payload)?;
-                written_ids.insert(sid.clone());
-                shard.summary = sum;
-                shard.bloom = Some(bloom);
-                shard.in_segment = true;
-                shard.fast_compressed = !want_high;
-            } else if let Some(raw) = self.inner.read_persisted_space(sid)? {
-                writer.put_space(sid, &raw)?;
-                written_ids.insert(sid.clone());
-            }
-        }
-
-        let header = writer.write_to_path_opts(seg_path, durable_sync)?;
-        let segment_bytes = std::fs::metadata(seg_path)?.len();
-        Ok((
-            header,
-            segment_bytes,
-            written_ids,
-            BTreeMap::new(),
-            Vec::new(),
-            encoded_ledger_lens,
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_sharded_spaces_catalog(
-        &self,
-        data_dir: &Path,
-        seg_path: &Path,
-        checkpoint_seq: u64,
-        live_shards: &[(String, Arc<SpaceShardHandle>)],
-        keep_events_space: Option<&str>,
-        explicit_compact: bool,
-        durable_sync: bool,
-    ) -> EpistemicResult<PersistedSegmentBatch> {
-        let spaces_dir = data_dir.join(SPACES_DIR_NAME);
-        ensure_dir_0700_fast(&spaces_dir)?;
-
-        let prev_catalog = {
-            let meta = self.inner.meta.read().map_err(|_| lock_err("meta"))?;
-            meta.space_catalog.clone()
-        };
-
-        let mut used_names = BTreeSet::new();
-        for (sid, arc) in live_shards {
-            let g = arc.read().map_err(|_| lock_err("shard"))?;
-            let want_high = explicit_compact || keep_events_space != Some(sid.as_str());
-            if g.state_ref()
-                .is_none_or(|s| !s.dirty && !(want_high && g.fast_compressed))
-                && let Some(existing) = prev_catalog.get(sid)
-            {
-                used_names.insert(existing.file_name.clone());
-            }
-        }
-
-        let mut next_catalog = BTreeMap::new();
-        let mut written_ids = BTreeSet::new();
-        let mut old_files = Vec::new();
-        let mut encoded_ledger_lens = BTreeMap::new();
-        let mut wrote_any_space = false;
-
-        for (sid, arc) in live_shards {
-            let mut shard = arc.write_exclusive()?;
-            let want_high = explicit_compact || keep_events_space != Some(sid.as_str());
-            let needs_recompress = want_high && shard.fast_compressed;
-            let needs_encode = shard
-                .state_ref()
-                .is_some_and(|s| s.dirty || !shard.in_segment || needs_recompress);
-            if !needs_encode
-                && !needs_recompress
-                && let Some(existing) = prev_catalog.get(sid)
-            {
-                if let Some(space) = shard.state_ref()
-                    && !space.dirty
-                    && space.events_loaded
-                {
-                    encoded_ledger_lens.insert(sid.clone(), space.epistemic.ledger().len());
-                }
-                next_catalog.insert(sid.clone(), existing.clone());
-                written_ids.insert(sid.clone());
-                continue;
-            }
-            if needs_recompress && shard.state.is_none() {
-                let _ = self.inner.ensure_shard_materialized(&mut shard)?;
-                self.inner.ensure_shard_events_loaded(&mut shard)?;
-            }
-            if (needs_encode || needs_recompress)
-                && shard.state_ref().is_some_and(|s| !s.events_loaded)
-            {
-                self.inner.ensure_shard_events_loaded(&mut shard)?;
-            }
-
-            let opt_built = if needs_encode || (needs_recompress && shard.state.is_some()) {
-                if let Some(space) = shard.state_mut() {
-                    if explicit_compact && space.recall.has_delta() {
-                        space.recall.flush_delta_to_postings()?;
-                    }
-                    space.refresh_active_count();
-                    let bytes = space.encode_section_bytes_opts(want_high, explicit_compact)?;
-                    let sum = space.summary();
-                    let bloom =
-                        build_space_bloom(space.epistemic.atoms().keys().map(String::as_str));
-                    encoded_ledger_lens.insert(sid.clone(), space.epistemic.ledger().len());
-                    space.dirty = false;
-                    Some((bytes, sum, bloom))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let (payload, summary) = if let Some((bytes, sum, bloom)) = opt_built {
-                shard.summary = sum.clone();
-                shard.bloom = Some(bloom);
-                shard.in_segment = true;
-                shard.fast_compressed = !want_high;
-                (PersistedSpaceView::Owned(bytes), sum)
-            } else if let Some(raw) = self.inner.read_persisted_space(sid)? {
-                (raw, shard.summary.clone())
-            } else {
-                continue;
-            };
-
-            let file_blake3 = *blake3::hash(&payload).as_bytes();
-            let file_len = u32::try_from(payload.len())
-                .map_err(|_| EngineError::CapacityOverflow("space file_len"))?;
-            let reused = prev_catalog.get(sid).and_then(|prev| {
-                (prev.file_blake3 == file_blake3
-                    && prev.file_len == file_len
-                    && spaces_dir.join(&prev.file_name).is_file())
-                .then(|| prev.file_name.clone())
-            });
-            let file_name = if let Some(name) = reused {
-                used_names.insert(name.clone());
-                name
-            } else {
-                let name = space_file_name_for_hash(&file_blake3, &used_names);
-                used_names.insert(name.clone());
-                atomic_write_space_file_opts(&spaces_dir.join(&name), &payload, durable_sync)?;
-                wrote_any_space = true;
-                if let Some(prev) = prev_catalog.get(sid)
-                    && prev.file_name != name
-                {
-                    old_files.push(prev.file_name.clone());
-                }
-                name
-            };
-
-            next_catalog.insert(
-                sid.clone(),
-                CatalogSpaceEntry {
-                    space_id: sid.clone(),
-                    file_name,
-                    file_len,
-                    raw_len: 0,
-                    file_blake3,
-                    summary,
-                },
-            );
-            written_ids.insert(sid.clone());
-        }
-
-        if wrote_any_space && durable_sync {
-            sync_spaces_dir(&spaces_dir)?;
-        }
-
-        let (frame_spaces, blob_count, blob_raw_bytes, blob_packed_bytes) = {
-            let meta = self.inner.meta.read().map_err(|_| lock_err("meta"))?;
-            let blobs = self.inner.blobs.read().map_err(|_| lock_err("blobs"))?;
-            (
-                meta.frame_spaces.clone(),
-                blobs.len(),
-                blobs.total_raw_bytes(),
-                blobs.total_packed_bytes(),
-            )
-        };
-
-        let catalog = RootCatalog {
-            spaces: next_catalog,
-            frame_spaces,
-            blob_count,
-            blob_raw_bytes,
-            blob_packed_bytes,
-        };
-        let cat_bytes = catalog.encode()?;
-        let space_files_bytes = catalog.total_space_file_bytes();
-
-        let mut writer = Nmg1SegmentWriter::new(checkpoint_seq);
-        writer.put_space(ROOT_CATALOG_SPACE_KEY, &cat_bytes)?;
-        let header = writer.write_to_path_opts(seg_path, durable_sync)?;
-        let root_bytes = std::fs::metadata(seg_path)?.len();
-        let total_seg_bytes = root_bytes.saturating_add(space_files_bytes);
-
-        Ok((
-            header,
-            total_seg_bytes,
-            written_ids,
-            catalog.spaces,
-            old_files,
-            encoded_ledger_lens,
-        ))
     }
 }

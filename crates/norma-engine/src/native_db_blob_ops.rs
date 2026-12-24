@@ -25,22 +25,24 @@ impl NativeDb {
             .write_gate
             .read()
             .map_err(|_| lock_err("write_gate"))?;
-        let (blob_id, needs_ckpt, did_change) = {
+        let (blob_id, needs_ckpt, overflowed, did_change) = {
             let mut blobs = self.inner.blobs.write().map_err(|_| lock_err("blobs"))?;
             let (blob_id, changed) = blobs.put_with_ts(sp, payload, now)?;
             let mut ckpt = false;
+            let mut overflowed = false;
             if changed {
                 let (kind, wal_bytes) = encode_put_blob_wal(sp, now, payload)?;
-                ckpt = self.inner.wal_append_or_overflow(kind, 0, &wal_bytes)?.1;
+                let (appended, c) = self.inner.wal_append_or_overflow(kind, 0, &wal_bytes)?;
+                ckpt = c;
+                overflowed = !appended;
             }
-            (blob_id, ckpt, changed)
+            (blob_id, ckpt, overflowed, changed)
         };
         drop(wg);
         if did_change {
             xg.mark_mutated();
         }
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(None, false)?;
+        if self.maybe_auto_checkpoint(None, needs_ckpt, overflowed)? {
             xg.mark_mutated();
         }
         Ok(blob_id)
@@ -59,6 +61,7 @@ impl NativeDb {
             .map_err(|_| lock_err("write_gate"))?;
         let now = current_unix_ms();
         let mut needs_ckpt = false;
+        let mut overflowed = false;
         let mut did_change = false;
         let ids = {
             let mut blobs = self.inner.blobs.write().map_err(|_| lock_err("blobs"))?;
@@ -101,6 +104,7 @@ impl NativeDb {
                             needs_ckpt = true;
                         }
                         if !appended {
+                            overflowed = true;
                             break;
                         }
                     }
@@ -113,8 +117,7 @@ impl NativeDb {
         if did_change {
             xg.mark_mutated();
         }
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(None, false)?;
+        if self.maybe_auto_checkpoint(None, needs_ckpt, overflowed)? {
             xg.mark_mutated();
         }
         Ok(ids)
@@ -213,13 +216,14 @@ impl NativeDb {
                 }
             }
         }
-        let (report, needs_ckpt) = {
+        let (report, needs_ckpt, overflowed) = {
             let mut blobs = self.inner.blobs.write().map_err(|_| lock_err("blobs"))?;
             blobs.ensure_loaded()?;
             let total_before = blobs.len();
             let unreferenced = blobs.collect_unreferenced_ids(&referenced)?;
             let (swept_count, bytes_reclaimed) = blobs.remove_ids(&unreferenced)?;
             let mut ckpt = false;
+            let mut overflowed = false;
             if swept_count > 0 {
                 self.inner.ensure_aux_loaded()?;
                 {
@@ -229,7 +233,9 @@ impl NativeDb {
                 let (kind, wal_bytes) = encode_wal_op(&WalOp::SweepBlobs {
                     removed_ids: unreferenced,
                 })?;
-                ckpt = self.inner.wal_append_or_overflow(kind, 0, &wal_bytes)?.1;
+                let (appended, c) = self.inner.wal_append_or_overflow(kind, 0, &wal_bytes)?;
+                ckpt = c;
+                overflowed = !appended;
             }
             (
                 BlobSweepReport {
@@ -239,14 +245,14 @@ impl NativeDb {
                     bytes_reclaimed,
                 },
                 ckpt,
+                overflowed,
             )
         };
         drop(wg);
         if report.swept_count > 0 {
             xg.mark_mutated();
         }
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(None, false)?;
+        if self.maybe_auto_checkpoint(None, needs_ckpt, overflowed)? {
             xg.mark_mutated();
         }
         Ok(report)

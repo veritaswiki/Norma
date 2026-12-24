@@ -15,7 +15,12 @@ use crate::native_db::wal_codec::{
 };
 use crate::native_db::{NativeDb, lock_err};
 
-type SpaceGroupOutcome = (Vec<(usize, EpistemicResult<AssertResponse>)>, bool, bool);
+type SpaceGroupOutcome = (
+    Vec<(usize, EpistemicResult<AssertResponse>)>,
+    bool,
+    bool,
+    bool,
+);
 
 impl NativeDb {
     pub fn assert_atom(&self, mut req: AssertRequest) -> EpistemicResult<AssertResponse> {
@@ -80,18 +85,17 @@ impl NativeDb {
             };
             (resp, pending_wal, did_commit)
         };
-        let needs_ckpt = if let Some(pending) = pending_wal {
+        let (needs_ckpt, overflowed) = if let Some(pending) = pending_wal {
             self.inner.finish_wal_append(pending)?
         } else {
-            false
+            (false, false)
         };
         drop(wg);
         if did_commit {
             xg.mark_mutated();
         }
 
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(Some(&sp), false)?;
+        if self.maybe_auto_checkpoint(Some(&sp), needs_ckpt, overflowed)? {
             xg.mark_mutated();
         }
         Ok(resp)
@@ -176,7 +180,7 @@ impl NativeDb {
                         });
                         local_results.push((orig_idx, Err(e)));
                     }
-                    return Ok((local_results, false, false));
+                    return Ok((local_results, false, false, false));
                 }
             };
 
@@ -187,6 +191,7 @@ impl NativeDb {
             let mut cur_touched: Vec<String> = Vec::with_capacity(group.len());
             let mut did_write = false;
             let mut needs_ckpt = false;
+            let mut overflowed = false;
 
             let mut shard = shard_arc.write_exclusive()?;
             if let Err(err) = self
@@ -205,7 +210,7 @@ impl NativeDb {
                     });
                     local_results.push((orig_idx, Err(e)));
                 }
-                return Ok((local_results, false, false));
+                return Ok((local_results, false, false, false));
             }
 
             let Some(space) = shard.state_mut() else {
@@ -218,7 +223,7 @@ impl NativeDb {
                         }),
                     ));
                 }
-                return Ok((local_results, false, false));
+                return Ok((local_results, false, false, false));
             };
 
             for (orig_idx, item, fast_wal, _, mut fallback_req) in group {
@@ -316,16 +321,22 @@ impl NativeDb {
                     self.inner
                         .wal_append_for_space(Some(sp_name), kind, 0, &payload)?;
                 did_write = true;
-                if ckpt || !appended {
+                if ckpt {
                     needs_ckpt = true;
+                }
+                if !appended {
+                    needs_ckpt = true;
+                    overflowed = true;
+                    break;
                 }
             }
 
-            Ok((local_results, did_write, needs_ckpt))
+            Ok((local_results, did_write, needs_ckpt, overflowed))
         };
 
         let mut any_did_write = false;
         let mut any_needs_ckpt = false;
+        let mut any_overflowed = false;
         let mut last_ckpt_space: Option<String> = None;
 
         if space_groups.len() > 1 && total_reqs >= 256 {
@@ -348,7 +359,7 @@ impl NativeDb {
                     out
                 });
             for (sp_name, outcome_res) in group_outcomes {
-                let (local_results, did_write, needs_ckpt) = outcome_res?;
+                let (local_results, did_write, needs_ckpt, overflowed) = outcome_res?;
                 for (orig_idx, step) in local_results {
                     if let Some(slot) = results.get_mut(orig_idx) {
                         *slot = Some(step);
@@ -360,11 +371,15 @@ impl NativeDb {
                 if needs_ckpt {
                     any_needs_ckpt = true;
                     last_ckpt_space = Some(sp_name);
+                }
+                if overflowed {
+                    any_overflowed = true;
                 }
             }
         } else {
             for (sp_name, group) in space_groups {
-                let (local_results, did_write, needs_ckpt) = run_group(&sp_name, group)?;
+                let (local_results, did_write, needs_ckpt, overflowed) =
+                    run_group(&sp_name, group)?;
                 for (orig_idx, step) in local_results {
                     if let Some(slot) = results.get_mut(orig_idx) {
                         *slot = Some(step);
@@ -376,6 +391,9 @@ impl NativeDb {
                 if needs_ckpt {
                     any_needs_ckpt = true;
                     last_ckpt_space = Some(sp_name);
+                }
+                if overflowed {
+                    any_overflowed = true;
                 }
             }
         }
@@ -384,8 +402,7 @@ impl NativeDb {
         if any_did_write {
             xg.mark_mutated();
         }
-        if any_needs_ckpt {
-            let _ = self.checkpoint_compact_internal(last_ckpt_space.as_deref(), false)?;
+        if self.maybe_auto_checkpoint(last_ckpt_space.as_deref(), any_needs_ckpt, any_overflowed)? {
             xg.mark_mutated();
         }
 
@@ -475,10 +492,10 @@ impl NativeDb {
             };
             (resp, touched, pending_wal, committed)
         };
-        let needs_ckpt = if let Some(pending) = pending_wal {
+        let (needs_ckpt, overflowed) = if let Some(pending) = pending_wal {
             self.inner.finish_wal_append(pending)?
         } else {
-            false
+            (false, false)
         };
         drop(wg);
         if did_commit {
@@ -486,8 +503,7 @@ impl NativeDb {
         }
 
         let _ = touched;
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(Some(&sp), false)?;
+        if self.maybe_auto_checkpoint(Some(&sp), needs_ckpt, overflowed)? {
             xg.mark_mutated();
         }
         Ok(resp)
@@ -519,7 +535,7 @@ impl NativeDb {
                 id: sp.clone(),
             })?;
 
-        let (resp, needs_ckpt, did_commit) = {
+        let (resp, needs_ckpt, overflowed, did_commit) = {
             let mut shard = shard_arc.write_exclusive()?;
             let _ = self.inner.ensure_shard_materialized(&mut shard)?;
             self.inner
@@ -548,23 +564,24 @@ impl NativeDb {
             };
 
             let mut needs_ckpt = false;
+            let mut overflowed = false;
             if committed {
                 self.inner.index_atom_space(&touched, &sp)?;
                 let (kind, payload) = encode_wal_op(&WalOp::ApplyFeedback(Box::new(wal_req)))?;
-                let (_, ckpt) = self
-                    .inner
-                    .wal_append_for_space(Some(&sp), kind, 0, &payload)?;
+                let (appended, ckpt) =
+                    self.inner
+                        .wal_append_for_space(Some(&sp), kind, 0, &payload)?;
                 needs_ckpt = ckpt;
+                overflowed = !appended;
             }
-            (resp, needs_ckpt, committed)
+            (resp, needs_ckpt, overflowed, committed)
         };
         drop(wg);
         if did_commit {
             xg.mark_mutated();
         }
 
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(Some(&sp), false)?;
+        if self.maybe_auto_checkpoint(Some(&sp), needs_ckpt, overflowed)? {
             xg.mark_mutated();
         }
         Ok(resp)
@@ -598,7 +615,7 @@ impl NativeDb {
                 id: sp.to_owned(),
             })?;
 
-        let needs_ckpt = {
+        let (needs_ckpt, overflowed) = {
             let mut shard = shard_arc.write_exclusive()?;
             if !self.inner.ensure_shard_materialized(&mut shard)? {
                 return Err(EpistemicError::NotFound {
@@ -617,16 +634,15 @@ impl NativeDb {
                 dst_atom_id: dst_atom_id.to_owned(),
                 weight_q16,
             })?;
-            self.inner
-                .wal_append_for_space(Some(sp), kind, 0, &payload)?
-                .1
+            let (appended, ckpt) = self
+                .inner
+                .wal_append_for_space(Some(sp), kind, 0, &payload)?;
+            (ckpt, !appended)
         };
         drop(wg);
         xg.mark_mutated();
 
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(Some(sp), false)?;
-        }
+        let _ = self.maybe_auto_checkpoint(Some(sp), needs_ckpt, overflowed)?;
         Ok(())
     }
 
@@ -647,7 +663,7 @@ impl NativeDb {
             .read()
             .map_err(|_| lock_err("write_gate"))?;
         let shard_arc = self.inner.get_or_create_shard(&sp)?;
-        let needs_ckpt = {
+        let (needs_ckpt, overflowed) = {
             let mut shard = shard_arc.write_exclusive()?;
             let _ = self.inner.ensure_shard_materialized(&mut shard)?;
             {
@@ -664,16 +680,15 @@ impl NativeDb {
             }
             self.inner.index_frame_space(&fid, &sp)?;
             let (kind, payload) = encode_wal_op(&WalOp::RecordFrame(Box::new(wal_frame)))?;
-            self.inner
-                .wal_append_for_space(Some(&sp), kind, 0, &payload)?
-                .1
+            let (appended, ckpt) = self
+                .inner
+                .wal_append_for_space(Some(&sp), kind, 0, &payload)?;
+            (ckpt, !appended)
         };
         drop(wg);
         xg.mark_mutated();
 
-        if needs_ckpt {
-            let _ = self.checkpoint_compact_internal(Some(&sp), false)?;
-        }
+        let _ = self.maybe_auto_checkpoint(Some(&sp), needs_ckpt, overflowed)?;
         Ok(())
     }
 }

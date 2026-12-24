@@ -285,20 +285,24 @@ pub fn run_gates_with_config(
                             };
                             (corpus.config.seed, corpus.baselines.v010_seed_atoms_per_sec)
                         };
-                        let more_corpus_gates = normalized[idx + 1..].iter().any(|next_id| {
-                            matches!(
-                                next_id.as_str(),
-                                "G11"
-                                    | "G12"
-                                    | "G13"
-                                    | "G14"
-                                    | "G15"
-                                    | "G16"
-                                    | "G17"
-                                    | "G18"
-                                    | "G19"
-                            )
-                        });
+                        let more_corpus_gates = normalized
+                            .get(idx + 1..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .any(|next_id| {
+                                matches!(
+                                    next_id.as_str(),
+                                    "G11"
+                                        | "G12"
+                                        | "G13"
+                                        | "G14"
+                                        | "G15"
+                                        | "G16"
+                                        | "G17"
+                                        | "G18"
+                                        | "G19"
+                                )
+                            });
                         if !more_corpus_gates {
                             ultra_corpus = None;
                         }

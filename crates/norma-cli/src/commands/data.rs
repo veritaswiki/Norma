@@ -12,6 +12,7 @@ use super::{emit_json, emit_output, err_arg};
 use crate::cli::{
     AssertArgs, CompileArgs, CompileFormat, DerefArgs, FeedbackNoteArgs, RecallArgs,
     build_atom_kind, build_recall_scope, parse_prefix_ratio_milli, parse_witness_kind,
+    resolve_temporal_anchor,
 };
 use crate::error::CliError;
 use crate::format::{print_explain_summary, print_recall_summary};
@@ -100,6 +101,8 @@ pub(super) fn compute_lease_anchor(
 
 pub(crate) fn run_compile_cmd(store: &NormaStore, a: &CompileArgs) -> Result<(), CliError> {
     let sc = a.scope.to_scope_key();
+    let (question_date, reference_timestamp_ms) =
+        resolve_temporal_anchor(a.question_date.as_deref(), a.reference_timestamp_ms)?;
     let mut req = CompileRequest::new(a.scope.space.clone());
     req.session_id = sc.session.clone().unwrap_or_else(|| "default".into());
     req.target_scope = sc;
@@ -110,6 +113,8 @@ pub(crate) fn run_compile_cmd(store: &NormaStore, a: &CompileArgs) -> Result<(),
     req.prev_frame_id = a.prev_frame.clone();
     req.known_prefix_hash = a.known_prefix_hash.clone();
     req.include_quarantine = a.include_quarantine;
+    req.question_date = question_date;
+    req.reference_timestamp_ms = reference_timestamp_ms;
     emit_output(a.format == CompileFormat::Json, &store.compile(req)?, |r| {
         print!("{}", r.full_text);
         if !r.full_text.ends_with('\n') {
@@ -129,6 +134,8 @@ pub(crate) fn build_recall_output(
     if a.limit == 0 {
         return Err(err_arg("--limit must be >= 1"));
     }
+    let (question_date, reference_timestamp_ms) =
+        resolve_temporal_anchor(a.question_date.as_deref(), a.reference_timestamp_ms)?;
     let sc = build_recall_scope(
         a.scope.as_deref(),
         a.workspace.as_deref(),
@@ -144,6 +151,8 @@ pub(crate) fn build_recall_output(
     req.limit = a.limit.min(MAX_RECALL_LIMIT);
     req.include_quarantine = a.include_quarantine;
     req.explain = a.explain;
+    req.question_date = question_date;
+    req.reference_timestamp_ms = reference_timestamp_ms;
     let t0 = Instant::now();
     let resp = store.recall(&req)?;
     let explanation = resp.explanation;
@@ -198,6 +207,8 @@ pub(crate) fn run_explain_cmd(store: &NormaStore, a: &RecallArgs) -> Result<(), 
     if a.limit == 0 {
         return Err(err_arg("--limit must be >= 1"));
     }
+    let (question_date, reference_timestamp_ms) =
+        resolve_temporal_anchor(a.question_date.as_deref(), a.reference_timestamp_ms)?;
     let sc = build_recall_scope(
         a.scope.as_deref(),
         a.workspace.as_deref(),
@@ -212,6 +223,8 @@ pub(crate) fn run_explain_cmd(store: &NormaStore, a: &RecallArgs) -> Result<(), 
     req.limit = a.limit.min(MAX_RECALL_LIMIT);
     req.include_quarantine = a.include_quarantine;
     req.explain = true;
+    req.question_date = question_date;
+    req.reference_timestamp_ms = reference_timestamp_ms;
     let report = store.explain_recall(&req)?;
     emit_output(a.json, &report, print_explain_summary)
 }

@@ -97,9 +97,9 @@ pub fn run_g06() -> GateResult {
                                 hint: format!(
                                     "hint_{i} {}",
                                     if i % 2 == 0 {
-                                        &case.full_text[..case.full_text.len().min(60)]
+                                        case.full_text.chars().take(60).collect::<String>()
                                     } else {
-                                        "log_artifact"
+                                        "log_artifact".to_string()
                                     }
                                 ),
                                 data: format!("blob_payload_{i}\n{}\nend_blob", case.full_text)

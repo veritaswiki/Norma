@@ -136,6 +136,16 @@ pub fn atomic_write_0600(path: &Path, data: &[u8]) -> EngineResult<()> {
 }
 
 pub fn atomic_write_0600_opts(path: &Path, data: &[u8], sync: bool) -> EngineResult<()> {
+    atomic_write_file_0600_opts(path, sync, |file| {
+        file.write_all(data)?;
+        Ok(())
+    })
+}
+
+pub fn atomic_write_file_0600_opts<F, T>(path: &Path, sync: bool, write_fn: F) -> EngineResult<T>
+where
+    F: FnOnce(&mut File) -> EngineResult<T>,
+{
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -143,7 +153,7 @@ pub fn atomic_write_0600_opts(path: &Path, data: &[u8], sync: bool) -> EngineRes
         ensure_dir_0700(parent)?;
     }
     let tmp_path = unique_temp_sibling(path)?;
-    let write_res = (|| -> EngineResult<()> {
+    let write_res = (|| -> EngineResult<T> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -152,7 +162,7 @@ pub fn atomic_write_0600_opts(path: &Path, data: &[u8], sync: bool) -> EngineRes
             opts.mode(FILE_MODE_0600);
         }
         let mut file = opts.open(&tmp_path)?;
-        file.write_all(data)?;
+        let out = write_fn(&mut file)?;
         if sync {
             file.sync_all()?;
         }
@@ -162,7 +172,7 @@ pub fn atomic_write_0600_opts(path: &Path, data: &[u8], sync: bool) -> EngineRes
         if sync {
             sync_parent_dir(path)?;
         }
-        Ok(())
+        Ok(out)
     })();
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);

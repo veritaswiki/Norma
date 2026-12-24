@@ -78,6 +78,110 @@ EOF
     exit 1
   fi
 
+  mkdir -p "$TMP_DIR/rule5-field-precision/crates/norma-server/src"
+  cat >"$TMP_DIR/rule5-field-precision/crates/norma-server/src/lib.rs" <<'EOF'
+// Positive 1: multi-line derive + generic + #[cfg(...)] + api_key field
+#[derive(
+    Clone,
+    Debug,
+)]
+#[cfg(unix)]
+pub struct GenericClientConfig<T>
+where
+    T: Clone,
+{
+    pub endpoint: T,
+    #[cfg(unix)]
+    pub api_key: Option<String>,
+}
+
+// Positive 2: nested sensitive type in field
+pub struct AuthToken(String);
+
+#[derive(Debug)]
+pub struct WrapperConfig {
+    pub inner: AuthToken,
+}
+
+// Positive 3: renamed field via serde attribute
+#[derive(Serialize)]
+pub struct RenamedSecretPayload {
+    #[serde(rename = "auth_token")]
+    pub value: String,
+}
+
+// Positive 4: tuple newtype with sensitive name
+#[derive(Debug)]
+pub struct SessionKey(pub [u8; 32]);
+
+// Positive 5: enum struct variant with sensitive field
+#[derive(Debug)]
+pub enum AuthMode {
+    None,
+    Bearer {
+        bearer: String,
+    },
+}
+
+// Positive 6: pub(crate) visibility modifier with parens before struct
+#[derive(Debug)]
+pub(crate) struct InternalCreds {
+    pub password: String,
+}
+
+// Positive 7: enum tuple variant with sensitive variant name
+#[derive(Debug)]
+pub enum Cred {
+    None,
+    ApiKey(String),
+}
+
+// Positive 8: multi-line enum tuple variant with sensitive payload type
+#[derive(Debug)]
+pub enum MultiLineEnum {
+    Token(
+        AuthToken,
+    ),
+}
+
+// Positive 9: generic struct with Fn(...) -> ... bound containing parens and arrow
+#[derive(Debug)]
+pub struct GenericFnSecret<F: Fn(u8) -> u8> {
+    pub callback: F,
+    pub secret_val: String,
+}
+
+// Negative 1: unrelated struct in same file where external_semantic_seeds appears elsewhere
+pub fn helper_using_seeds() {
+    let external_semantic_seeds = vec!["alpha", "beta"];
+    let _ = external_semantic_seeds.len();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnrelatedQueryMeta {
+    pub limit: usize,
+    pub space_id: String,
+}
+
+// Negative 2: manual Debug impl (no Copy/Debug/Serialize derive) on secret struct
+#[derive(Clone)]
+pub struct RedactedConfig {
+    pub auth_token: Option<String>,
+}
+EOF
+  RULE5_OUT="$(bash "$0" "$TMP_DIR/rule5-field-precision/crates" 2>&1)"
+  RULE5_WARNS="$(grep -cE '^\[WARN\].*Copy/Debug/Serialize derive' <<<"$RULE5_OUT" || true)"
+  if [[ "$RULE5_WARNS" -ne 9 ]]; then
+    echo "[SELF-TEST FAIL] rule5-field-precision expected 9 warnings, got $RULE5_WARNS" >&2
+    echo "$RULE5_OUT" >&2
+    exit 1
+  fi
+  if grep -qE 'UnrelatedQueryMeta|RedactedConfig' <<<"$RULE5_OUT"; then
+    echo "[SELF-TEST FAIL] rule5-field-precision falsely warned on unrelated or non-Debug struct" >&2
+    echo "$RULE5_OUT" >&2
+    exit 1
+  fi
+
   mkdir -p "$TMP_DIR/bad-cfg-test-header/crates/norma-store/src"
   cat >"$TMP_DIR/bad-cfg-test-header/crates/norma-store/src/lib.rs" <<'EOF'
 #[cfg(test)]
@@ -92,7 +196,7 @@ EOF
     exit 1
   fi
 
-  echo "[SELF-TEST OK] check-rust-l1.sh rejected production .unwrap(), undocumented unsafe, single-trait #[derive(Debug)] on auth_token, and post-#[cfg(test)] .unwrap()"
+  echo "[SELF-TEST OK] check-rust-l1.sh rejected production .unwrap(), undocumented unsafe, post-#[cfg(test)] .unwrap(), and verified field-level Rule 5 precision (9 positive, 2 negative)"
   exit 0
 fi
 
@@ -104,6 +208,21 @@ fi
 
 ERRORS=0
 WARNINGS=0
+
+ERR_UNSAFE=0
+WARN_FFI=0
+ERR_PANIC=0
+WARN_PANIC=0
+WARN_SLICE=0
+ERR_SECRET=0
+WARN_SECRET=0
+ERR_ASYNC=0
+
+ANN_SAFETY=0
+ANN_SAFETY_FFI=0
+ANN_INVARIANT=0
+ANN_SLICE_SAFE=0
+ANN_ASYNC_OK=0
 
 fail() { echo "[FAIL] $1"; ERRORS=$((ERRORS + 1)); }
 warn() { echo "[WARN] $1"; WARNINGS=$((WARNINGS + 1)); }
@@ -238,9 +357,19 @@ for file in "${RS_FILES[@]}"; do
   PROD="$(prod_lines "$file")"
   [[ -z "$PROD" ]] && continue
 
+  # Count accepted manual annotations in production lines
+  ANN_SAFETY=$((ANN_SAFETY + $(grep -cE '//[[:space:]]*SAFETY:' <<<"$PROD" || true)))
+  ANN_SAFETY_FFI=$((ANN_SAFETY_FFI + $(grep -cE '//[[:space:]]*SAFETY-FFI:' <<<"$PROD" || true)))
+  ANN_INVARIANT=$((ANN_INVARIANT + $(grep -cE 'INVARIANT:' <<<"$PROD" || true)))
+  ANN_SLICE_SAFE=$((ANN_SLICE_SAFE + $(grep -cE 'SLICE-SAFE:' <<<"$PROD" || true)))
+  ANN_ASYNC_OK=$((ANN_ASYNC_OK + $(grep -cE 'ASYNC-SYNC-OK:' <<<"$PROD" || true)))
+
   # 1. Unsafe boundary: unsafe block or unsafe impl Send/Sync without preceding // SAFETY:
   while IFS= read -r hit; do
-    [[ -n "$hit" ]] && fail "$file:$hit — unsafe without preceding '// SAFETY:' comment"
+    if [[ -n "$hit" ]]; then
+      fail "$file:$hit — unsafe without preceding '// SAFETY:' comment"
+      ERR_UNSAFE=$((ERR_UNSAFE + 1))
+    fi
   done < <(awk '
     {
       idx = index($0, ":")
@@ -261,45 +390,342 @@ for file in "${RS_FILES[@]}"; do
   if grep -qE 'extern[[:space:]]+"(C|system)"[[:space:]]+fn[[:space:]]' <<<"$PROD"; then
     if ! grep -qE 'catch_unwind|SAFETY-FFI:' <<<"$PROD"; then
       warn "$file — extern \"C\" fn without catch_unwind (panic across FFI is UB; annotate // SAFETY-FFI: if infallible)"
+      WARN_FFI=$((WARN_FFI + 1))
     fi
   fi
 
   # 3. Production .unwrap() (FAIL) & .expect() (WARN); escape hatch: // INVARIANT:
   while IFS= read -r hit; do
-    [[ -n "$hit" ]] && fail "$file:$hit — production .unwrap() forbidden (use ? or Result)"
+    if [[ -n "$hit" ]]; then
+      fail "$file:$hit — production .unwrap() forbidden (use ? or Result)"
+      ERR_PANIC=$((ERR_PANIC + 1))
+    fi
   done < <(grep -E '\.unwrap\([[:space:]]*\)' <<<"$PROD" | grep -vE 'INVARIANT:|#[[:space:]]*expect\(' || true)
 
   while IFS= read -r hit; do
-    [[ -n "$hit" ]] && warn "$file:$hit — production .expect() review (prefer ? or annotate // INVARIANT:)"
+    if [[ -n "$hit" ]]; then
+      warn "$file:$hit — production .expect() review (prefer ? or annotate // INVARIANT:)"
+      WARN_PANIC=$((WARN_PANIC + 1))
+    fi
   done < <(grep -E '\.expect\(' <<<"$PROD" | grep -vE 'INVARIANT:|#[[:space:]]*expect\(' || true)
 
   # 4. Panic-DoS: direct range slicing (e.g. s[..n], buf[a..b]) without .get(..)
   while IFS= read -r hit; do
-    [[ -n "$hit" ]] && warn "$file:$hit — direct range slicing (panic-DoS / UTF-8 boundary hazard; prefer .get(..))"
+    if [[ -n "$hit" ]]; then
+      warn "$file:$hit — direct range slicing (panic-DoS / UTF-8 boundary hazard; prefer .get(..))"
+      WARN_SLICE=$((WARN_SLICE + 1))
+    fi
   done < <(grep -E '[[:alnum:]_\)]\[[^]]*\.\.[^]]*\]' <<<"$PROD" | grep -vE '^[0-9]+:[[:space:]]*//|&\[|SLICE-SAFE:' || true)
 
-  # 5. Zeroize & compiler DSE traps
+  # 5. Zeroize & compiler DSE traps + struct/enum field-level sensitive derive check
   while IFS= read -r hit; do
-    [[ -n "$hit" ]] && fail "$file:$hit — ptr::write_bytes is non-volatile & DSE-eliminable (use zeroize crate)"
+    if [[ -n "$hit" ]]; then
+      fail "$file:$hit — ptr::write_bytes is non-volatile & DSE-eliminable (use zeroize crate)"
+      ERR_SECRET=$((ERR_SECRET + 1))
+    fi
   done < <(grep -E 'ptr::write_bytes[[:space:]]*\(' <<<"$PROD" | grep -vE 'compiler_fence' || true)
 
-  if grep -qiE '(secret|private_?key|signing_?key|master_?key|session_?key|password|passphrase|auth_?token|api_?key|seed|nonce|credential)' <<<"$PROD"; then
+  if grep -qiE '(secret|private_?key|signing_?key|master_?key|session_?key|password|passphrase|auth_?token|api_?key|bearer|cookie|seed|nonce|credential)' <<<"$PROD"; then
     while IFS= read -r hit; do
-      [[ -n "$hit" ]] && fail "$file:$hit — mem::forget/ManuallyDrop/Box::leak in secret-bearing file bypasses ZeroizeOnDrop"
+      if [[ -n "$hit" ]]; then
+        fail "$file:$hit — mem::forget/ManuallyDrop/Box::leak in secret-bearing file bypasses ZeroizeOnDrop"
+        ERR_SECRET=$((ERR_SECRET + 1))
+      fi
     done < <(grep -E '(^|[^[:alnum:]_])(mem::forget|ManuallyDrop::new|Box::leak)[[:space:]]*\(' <<<"$PROD" || true)
-
-    while IFS= read -r hit; do
-      [[ -n "$hit" ]] && warn "$file:$hit — Copy/Debug/Serialize derive in secret-bearing file (verify no secret type leaks or skips Drop)"
-    done < <(grep -E '#\[derive[[:space:]]*\(([^)]*[^)[:alnum:]_])?(Copy|Debug|Serialize)([^[:alnum:]_]|$)' <<<"$PROD" || true)
   fi
+
+  # Field-level sensitive derive check: inspect the struct/enum body immediately following
+  # #[derive(...Copy|Debug|Serialize...)] for sensitive field names, nested types, tuple
+  # payloads, or #[serde(rename = "...")] attributes.
+  while IFS= read -r hit; do
+    if [[ -n "$hit" ]]; then
+      warn "$file:$hit — Copy/Debug/Serialize derive on sensitive-field type (redact Debug or remove Serialize/Copy)"
+      WARN_SECRET=$((WARN_SECRET + 1))
+    fi
+  done < <(awk '
+    BEGIN {
+      sens = "(secret|private_?key|signing_?key|master_?key|session_?key|password|passphrase|auth_?token|api_?key|bearer|cookie|seed|nonce|credential)"
+      st = 0
+      has_sens_derive = 0
+      derive_ln = 0
+      derive_text = ""
+      derive_buf = ""
+      attr_depth = 0
+      item_kind = ""
+      item_name = ""
+      seen_where = 0
+      angle_depth = 0
+      brace_depth = 0
+      paren_depth = 0
+      enum_paren_depth = 0
+      hit = 0
+    }
+    function strip_comment(s,    i, n, c, c2, in_s) {
+      n = length(s)
+      in_s = 0
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (in_s) {
+          if (c == "\\") { i++; continue }
+          if (c == "\"") in_s = 0
+          continue
+        }
+        if (c == "\"") { in_s = 1; continue }
+        c2 = (i < n) ? substr(s, i, 2) : ""
+        if (c2 == "//") return substr(s, 1, i - 1)
+      }
+      return s
+    }
+    function count_char(s, ch,    i, n, cnt) {
+      cnt = 0; n = length(s)
+      for (i = 1; i <= n; i++) if (substr(s, i, 1) == ch) cnt++
+      return cnt
+    }
+    function reset_state() {
+      st = 0
+      has_sens_derive = 0
+      derive_ln = 0
+      derive_text = ""
+      derive_buf = ""
+      attr_depth = 0
+      item_kind = ""
+      item_name = ""
+      seen_where = 0
+      angle_depth = 0
+      brace_depth = 0
+      paren_depth = 0
+      enum_paren_depth = 0
+      hit = 0
+    }
+    function check_serde_rename(code,    low) {
+      low = tolower(code)
+      if (low ~ /rename[[:space:]]*=[[:space:]]*"[^"]*"/) {
+        if (low ~ sens) hit = 1
+      }
+    }
+    function check_enum_line(code, depth_before, paren_before,    vname, p1, p2, b1, b2, inner) {
+      if (code ~ /^[[:space:]]*#\[/) {
+        check_serde_rename(code)
+        return
+      }
+      if (depth_before >= 2 || paren_before >= 1) {
+        if (tolower(code) ~ sens) hit = 1
+        return
+      }
+      # depth_before == 1 && paren_before == 0: inspect inline struct variant { ... } or tuple variant Name( ... )
+      b1 = index(code, "{")
+      if (b1 > 0) {
+        inner = substr(code, b1 + 1)
+        b2 = index(inner, "}")
+        if (b2 > 0) inner = substr(inner, 1, b2 - 1)
+        if (tolower(inner) ~ sens) hit = 1
+      }
+      p1 = index(code, "(")
+      if (p1 > 0) {
+        vname = substr(code, 1, p1 - 1)
+        if (tolower(vname) ~ sens) hit = 1
+        inner = substr(code, p1 + 1)
+        p2 = index(inner, ")")
+        if (p2 > 0) inner = substr(inner, 1, p2 - 1)
+        if (tolower(inner) ~ sens) hit = 1
+      }
+    }
+    {
+      idx = index($0, ":")
+      ln = substr($0, 1, idx - 1) + 0
+      raw = substr($0, idx + 1)
+      code = strip_comment(raw)
+      trim = code
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", trim)
+
+      # State 0 or 1: detect #[derive(...)]
+      if ((st == 0 || st == 1) && attr_depth == 0 && trim ~ /^#\[[[:space:]]*derive[[:space:]]*\(/) {
+        if (st == 0) {
+          derive_ln = ln
+          derive_text = raw
+        }
+        derive_buf = trim
+        if (index(derive_buf, ")") > 0) {
+          if (derive_buf ~ /#\[[[:space:]]*derive[[:space:]]*\(([^)]*[^)[:alnum:]_])?(Copy|Debug|Serialize)([^[:alnum:]_]|$)/) {
+            has_sens_derive = 1
+            derive_ln = ln
+            derive_text = raw
+          }
+          st = has_sens_derive ? 1 : 0
+        } else {
+          st = 10 # collecting multi-line #[derive(...)]
+        }
+        next
+      }
+
+      # State 10: continuing multi-line #[derive(...)]
+      if (st == 10) {
+        derive_buf = derive_buf " " trim
+        if (index(trim, ")") > 0) {
+          if (derive_buf ~ /#\[[[:space:]]*derive[[:space:]]*\(([^)]*[^)[:alnum:]_])?(Copy|Debug|Serialize)([^[:alnum:]_]|$)/) {
+            has_sens_derive = 1
+          }
+          st = has_sens_derive ? 1 : 0
+        }
+        next
+      }
+
+      if (st == 0) next
+
+      # State 1: awaiting struct/enum after sensitive #[derive(...)]
+      if (st == 1) {
+        if (trim == "") next
+        if (attr_depth > 0) {
+          attr_depth += count_char(trim, "[") - count_char(trim, "]")
+          if (attr_depth < 0) attr_depth = 0
+          next
+        }
+        if (trim ~ /^#\[/) {
+          attr_depth = count_char(trim, "[") - count_char(trim, "]")
+          if (attr_depth < 0) attr_depth = 0
+          next
+        }
+        if (match(code, /(^|[^[:alnum:]_])(struct|enum)[[:space:]]+[[:alnum:]_]+/)) {
+          rest = substr(code, RSTART, RLENGTH)
+          sub(/^[^[:alnum:]_]+/, "", rest)
+          split(rest, toks, /[[:space:]]+/)
+          item_kind = toks[1]
+          item_name = toks[2]
+          seen_where = 0
+          angle_depth = 0
+          enum_paren_depth = 0
+          hit = 0
+          scan = substr(code, RSTART + RLENGTH)
+          # Fall through to header scanning (st = 2) on the remainder after struct/enum <Name>
+          st = 2
+        } else {
+          reset_state()
+          next
+        }
+      } else if (st == 2) {
+        scan = code
+      }
+
+      # State 2: scanning struct/enum header (generics / where) until {, (, or ; at angle_depth == 0
+      if (st == 2) {
+        bpos = 0; ppos = 0; spos = 0
+        sn = length(scan)
+        for (si = 1; si <= sn; si++) {
+          sc = substr(scan, si, 1)
+          sc2 = (si < sn) ? substr(scan, si, 2) : ""
+          if (sc2 == "->") { si++; continue }
+          if (sc == "<") { angle_depth++; continue }
+          if (sc == ">" && angle_depth > 0) { angle_depth--; continue }
+          if (angle_depth > 0) continue
+          if (substr(scan, si) ~ /^where([^[:alnum:]_]|$)/ && (si == 1 || substr(scan, si - 1, 1) !~ /[[:alnum:]_]/)) {
+            seen_where = 1
+          }
+          if (sc == "{") { bpos = si; break }
+          if (sc == "(" && !seen_where && item_kind == "struct") { ppos = si; break }
+          if (sc == ";") { spos = si; break }
+        }
+        if (bpos > 0) {
+          # Braced body starts on this line
+          after_b = substr(scan, bpos + 1)
+          brace_depth = 1 + count_char(after_b, "{") - count_char(after_b, "}")
+          if (item_kind == "struct") {
+            if (tolower(after_b) ~ sens) hit = 1
+          } else {
+            check_enum_line(after_b, 1, 0)
+            enum_paren_depth = count_char(after_b, "(") - count_char(after_b, ")")
+            if (enum_paren_depth < 0) enum_paren_depth = 0
+          }
+          if (brace_depth <= 0) {
+            if (hit) print derive_ln ":" derive_text
+            reset_state()
+          } else {
+            st = 3
+          }
+          next
+        }
+        if (ppos > 0) {
+          # Tuple struct starts on this line
+          if (tolower(item_name) ~ sens) hit = 1
+          after_p = substr(scan, ppos + 1)
+          paren_depth = 1 + count_char(after_p, "(") - count_char(after_p, ")")
+          if (tolower(after_p) ~ sens) hit = 1
+          if (paren_depth <= 0) {
+            if (hit) print derive_ln ":" derive_text
+            reset_state()
+          } else {
+            st = 4
+          }
+          next
+        }
+        if (spos > 0) {
+          # Unit struct
+          reset_state()
+          next
+        }
+        next
+      }
+
+      # State 3: inside braced struct or enum body
+      if (st == 3) {
+        depth_before = brace_depth
+        paren_before = enum_paren_depth
+        if (item_kind == "struct") {
+          if (trim ~ /^#\[/) {
+            check_serde_rename(code)
+          } else if (trim != "" && trim != "}") {
+            if (tolower(code) ~ sens) hit = 1
+          }
+        } else {
+          check_enum_line(code, depth_before, paren_before)
+          if (trim !~ /^#\[/) {
+            enum_paren_depth += count_char(code, "(") - count_char(code, ")")
+            if (enum_paren_depth < 0) enum_paren_depth = 0
+          }
+        }
+        brace_depth += count_char(code, "{") - count_char(code, "}")
+        if (brace_depth <= 0) {
+          if (hit) print derive_ln ":" derive_text
+          reset_state()
+        }
+        next
+      }
+
+      # State 4: inside multi-line tuple struct body
+      if (st == 4) {
+        if (trim ~ /^#\[/) {
+          check_serde_rename(code)
+        } else if (tolower(code) ~ sens) {
+          hit = 1
+        }
+        paren_depth += count_char(code, "(") - count_char(code, ")")
+        if (paren_depth <= 0) {
+          if (hit) print derive_ln ":" derive_text
+          reset_state()
+        }
+        next
+      }
+    }
+  ' <<<"$PROD")
 
   # 6. Async hazard: std::sync::{Mutex,RwLock} or blocking std I/O in async file
   if grep -qE '(^|[^[:alnum:]_])async[[:space:]]+(fn|move|\{)|\.await([^[:alnum:]_]|$)' <<<"$PROD"; then
     while IFS= read -r hit; do
-      [[ -n "$hit" ]] && fail "$file:$hit — std::sync::Mutex/RwLock or blocking std call in async file (use tokio::sync / spawn_blocking or annotate // ASYNC-SYNC-OK:)"
+      if [[ -n "$hit" ]]; then
+        fail "$file:$hit — std::sync::Mutex/RwLock or blocking std call in async file (use tokio::sync / spawn_blocking or annotate // ASYNC-SYNC-OK:)"
+        ERR_ASYNC=$((ERR_ASYNC + 1))
+      fi
     done < <(grep -E 'std::sync::(Mutex|RwLock)|std::thread::sleep|std::fs::' <<<"$PROD" | grep -vE 'spawn_blocking|ASYNC-SYNC-OK:' || true)
   fi
 done
 
+echo "--- Rule Breakdown (errors / warnings) ---"
+echo "  [1] unsafe-boundary : $ERR_UNSAFE error(s), 0 warning(s)"
+echo "  [2] ffi-boundary    : 0 error(s), $WARN_FFI warning(s)"
+echo "  [3] panic-hygiene   : $ERR_PANIC error(s), $WARN_PANIC warning(s)"
+echo "  [4] slice-bounds    : 0 error(s), $WARN_SLICE warning(s)"
+echo "  [5] secret-hygiene  : $ERR_SECRET error(s), $WARN_SECRET warning(s)"
+echo "  [6] async-hazard    : $ERR_ASYNC error(s), 0 warning(s)"
+echo "--- Accepted Manual Annotations ---"
+echo "  // SAFETY: $ANN_SAFETY, // SAFETY-FFI: $ANN_SAFETY_FFI, // INVARIANT: $ANN_INVARIANT, // SLICE-SAFE: $ANN_SLICE_SAFE, // ASYNC-SYNC-OK: $ANN_ASYNC_OK"
 echo "=== Rust L1 Security Gate Summary: $ERRORS error(s), $WARNINGS warning(s) ==="
 [[ "$ERRORS" -eq 0 ]]

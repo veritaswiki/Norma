@@ -609,11 +609,11 @@ impl SpaceSoaArena {
         if subj_changed {
             for &h in &subj_hashes {
                 let docs = self.subj_delta.entry(h).or_default();
-                if !docs.contains(&doc_id) {
+                if docs.last().is_none_or(|&last| doc_id > last) || !docs.contains(&doc_id) {
                     docs.push(doc_id);
                 }
             }
-            if self.subj_csr_dirty || self.subj_delta.len() > 256 {
+            if self.subj_csr_dirty || self.subj_delta.len() > self.subj_keys.len().max(256) {
                 self.finalize_subj_csr();
             }
         }

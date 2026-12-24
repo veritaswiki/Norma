@@ -289,7 +289,7 @@ fn inject_user_profile_logit(signals: &QueryRoutingSignals, ctx_has_profile_rows
     if signals.has_abstention_cue || signals.has_classification_cue || signals.has_summary_cue {
         return -3_200;
     }
-    if signals.has_preference_cue {
+    if signals.has_preference_cue || signals.has_open_advisory_cue {
         return if signals.has_profile_facts || ctx_has_profile_rows {
             3_400
         } else {

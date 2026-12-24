@@ -353,7 +353,9 @@ pub(super) fn seed_bmp_and_refine_exact(
             if s.len() >= 3
                 && facet_count < distinct_facets.len()
                 && !is_facet_stop_word(s)
-                && !distinct_facets[..facet_count]
+                && !distinct_facets
+                    .get(..facet_count)
+                    .unwrap_or(&[])
                     .iter()
                     .any(|&prev| prev.eq_ignore_ascii_case(s))
             {
@@ -369,7 +371,7 @@ pub(super) fn seed_bmp_and_refine_exact(
                 }
                 let body = clause_body_slice(soa.clause_str(doc_id));
                 let mut matched = 0usize;
-                for &facet in &distinct_facets[..facet_count] {
+                for &facet in distinct_facets.get(..facet_count).unwrap_or(&[]) {
                     if contains_ascii_ci(body, facet) {
                         matched += 1;
                     }
@@ -413,23 +415,50 @@ pub(super) fn seed_bmp_and_refine_exact(
         }
         if needle_count > 0 {
             let bmp_max_lex = scores.max_lex();
+            let mut needle_doc_hits = [0usize; 8];
+            let mut doc_masks: Vec<(DocId, u8)> = Vec::new();
             for &(doc_id, _) in bmp_scores {
                 let f = soa.flag(doc_id as usize);
                 if (f & (SOA_FLAG_ACTIVE | SOA_FLAG_CONTESTED)) == 0 {
                     continue;
                 }
                 let clause = soa.clause_str(doc_id);
-                let mut boost = 0u32;
-                let mut hits = 0usize;
+                let mut mask = 0u8;
                 for i in 0..needle_count {
                     if contains_bounded_compound_ci(clause, exact_needles[i]) {
                         needle_matched[i] = true;
-                        boost = boost.saturating_add(needle_weights[i]);
+                        needle_doc_hits[i] = needle_doc_hits[i].saturating_add(1);
+                        mask |= 1u8 << i;
+                    }
+                }
+                if mask != 0 {
+                    doc_masks.push((doc_id, mask));
+                }
+            }
+            let multi_facet_large_space = soa.len() > 256
+                && terms
+                    .iter()
+                    .filter(|qt| qt.parent_exact_idx == NO_PARENT_IDX && qt.text(arena).len() >= 3)
+                    .count()
+                    >= 4;
+            for (doc_id, mask) in doc_masks {
+                let mut boost = 0u32;
+                let mut hits = 0usize;
+                let mut any_selective = false;
+                for i in 0..needle_count {
+                    if (mask & (1u8 << i)) != 0 {
                         hits += 1;
+                        let is_broad_entity = multi_facet_large_space && needle_doc_hits[i] >= 5;
+                        if is_broad_entity {
+                            boost = boost.saturating_add(450);
+                        } else {
+                            any_selective = true;
+                            boost = boost.saturating_add(needle_weights[i]);
+                        }
                     }
                 }
                 if hits > 0 {
-                    if hits == needle_count || boost >= 4_800 {
+                    if any_selective && (hits == needle_count || boost >= 4_800) {
                         boost = boost.max(bmp_max_lex.saturating_add(6_000));
                     }
                     scores.add_lex_if_present(doc_id, boost.min(120_000), CH_BM25);

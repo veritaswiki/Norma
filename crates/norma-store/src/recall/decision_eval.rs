@@ -1,30 +1,40 @@
 #[path = "decision_eval_features.rs"]
 mod features;
+#[path = "decision_eval_profile.rs"]
+mod profile;
+#[cfg(test)]
+#[path = "decision_eval_tests.rs"]
+mod wave4_tests;
 
 use norma_core::decision_engine::{
     DecisionContext, DecisionEngineConfig, DecisionFeatureRow, QueryRoutingSignals, WhTarget,
     score_abstention_guard, score_act_salience_5, score_completion_aspect_match_fast,
-    score_evidence_rubric_5_fast, score_inject_user_profile, score_is_superseded_or_stale_fast,
-    score_tile_answers_query, score_wh_target_fast,
+    score_evidence_rubric_5_fast, score_is_superseded_or_stale_fast, score_tile_answers_query,
+    score_wh_target_fast,
 };
-use norma_core::{AtomKind, AtomValue, LifecycleState, QueryIntent, ScopeKey, estimate_tokens};
+use norma_core::query_planner::has_open_preference_advisory_cues;
+use norma_core::{QueryIntent, ScopeKey};
 use norma_engine::epistemic::EpistemicState;
 use norma_engine::native_db::soa::SpaceSoaArena;
 
 use crate::NormaStore;
 use crate::derived_cache_types::{
-    DocId, SOA_FLAG_ACTIVE, SOA_FLAG_CONTESTED, SOA_FLAG_HARD_PIN, clause_body_slice,
-    extract_atom_anchor_iso,
+    DocId, SOA_FLAG_ACTIVE, SOA_FLAG_CONTESTED, SOA_FLAG_HARD_PIN, extract_atom_anchor_iso,
 };
 
 pub(super) use self::features::has_preference_cue_fast;
 use self::features::{
-    AspectPolar, build_feature_row, contains_icase, detect_query_aspect, detect_wh_isa_hits,
+    AspectPolar, build_feature_row, detect_query_aspect, detect_wh_isa_hits,
     extract_content_facets_buf, has_abstention_cue_fast, has_any_decision2_nl_cue,
-    has_preference_statement, precompute_facet_stems,
+    precompute_facet_stems,
 };
+#[cfg(test)]
+use self::profile::{
+    OPEN_PREF_PROFILE_MAX_LINE_BYTES, OPEN_PREF_PROFILE_MAX_TOTAL_TOKENS, has_preference_statement,
+};
+use self::profile::{evaluate_profile_injection, has_evolution_baseline};
 use super::compile_evidence::PreparedClause;
-use super::entity_state_table::{EntityStateTable, query_entity_state_table};
+use super::entity_state_table::EntityStateTable;
 use super::multihop_subengine::MultiHopAppliedHints;
 use super::score_table::CandScore;
 use super::turn_role::query_targets_assistant;
@@ -32,7 +42,8 @@ use super::types::CH_REDIRECT;
 
 const MAX_DECISION2_RERANK_DOCS: usize = 24;
 const MAX_DECISION2_COMPILE_DOCS: usize = 32;
-const PROFILE_INJECT_SPREAD_MIN: u16 = 620;
+const DEFAULT_SUPERSEDED_PENALTY: u64 = 12_000;
+const EVOLUTION_SUPERSEDED_PENALTY: u64 = 1_500;
 
 impl NormaStore {
     #[must_use]
@@ -45,6 +56,15 @@ impl NormaStore {
 pub(crate) struct Decision2CompileAnchors {
     pub(crate) header_lines: Vec<String>,
     pub(crate) tail_lines: Vec<String>,
+    pub(crate) profile_lines_injected: usize,
+}
+
+#[must_use]
+pub fn count_injected_profile_lines(delta_block: &str) -> usize {
+    delta_block
+        .lines()
+        .filter(|line| line.starts_with("[DECISION2_USER_PROFILE "))
+        .count()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -96,6 +116,8 @@ pub(super) fn apply_decision2_candidate_rerank(
         && !signals.has_multi_session_cue
         && !signals.has_relational_cue
         && !signals.has_preference_cue
+        && !signals.has_open_advisory_cue
+        && !signals.has_evolution_reason_cue
     {
         let margin_req = if signals.wh_target != WhTarget::Other {
             15_000
@@ -109,7 +131,8 @@ pub(super) fn apply_decision2_candidate_rerank(
         }
     }
 
-    let pref_cue = signals.has_preference_cue;
+    let pref_cue = signals.has_preference_cue || signals.has_open_advisory_cue;
+    let evolution_cue = signals.has_evolution_reason_cue;
     let wh_target = signals.wh_target;
     let (wh_active, q_aspect, q_targets_asst) = if !check_nl {
         (false, AspectPolar::None, false)
@@ -133,7 +156,7 @@ pub(super) fn apply_decision2_candidate_rerank(
                 | QueryIntent::MultiHopRelational
         ) {
         ranked_buf.len().min(MAX_DECISION2_RERANK_DOCS)
-    } else if wh_active || check_aspect || pref_cue {
+    } else if wh_active || check_aspect || pref_cue || evolution_cue {
         ranked_buf.len().min(16)
     } else {
         ranked_buf.len().min(6)
@@ -141,9 +164,17 @@ pub(super) fn apply_decision2_candidate_rerank(
     let top_score = ranked_buf.first().map_or(0, |r| r.0);
     let mut facet_buf = [""; 12];
     let facet_len = extract_content_facets_buf(q_trimmed, &mut facet_buf);
-    let facets = &facet_buf[..facet_len];
+    let facets = facet_buf.get(..facet_len).unwrap_or(&[]);
     let mut facet_stems = [None; 12];
     precompute_facet_stems(facets, &mut facet_stems);
+    let evolution_reason_with_baseline = evolution_cue
+        && has_evolution_baseline(
+            soa,
+            ep,
+            ranked_buf.get(..n).unwrap_or(ranked_buf),
+            facets,
+            &facet_stems,
+        );
     let mut leg_masks = [0u8; MAX_DECISION2_RERANK_DOCS];
     let mut touched = 0usize;
     let mut min_touched_score = u64::MAX;
@@ -154,6 +185,7 @@ pub(super) fn apply_decision2_candidate_rerank(
             && !wh_active
             && !check_aspect
             && !pref_cue
+            && !evolution_cue
             && slot.0.saturating_add(8_500) < top_score
         {
             break;
@@ -206,7 +238,15 @@ pub(super) fn apply_decision2_candidate_rerank(
         {
             let sv = score_is_superseded_or_stale_fast(&row);
             if sv.prob_milli >= 700 && sv.spread_confidence_milli >= 500 {
-                slot.0 = slot.0.saturating_sub(12_000);
+                let penalty = if evolution_reason_with_baseline
+                    && row.is_superseded_span
+                    && !row.is_contested
+                {
+                    EVOLUTION_SUPERSEDED_PENALTY
+                } else {
+                    DEFAULT_SUPERSEDED_PENALTY
+                };
+                slot.0 = slot.0.saturating_sub(penalty);
             }
         }
         if wh_active {
@@ -233,7 +273,9 @@ pub(super) fn apply_decision2_candidate_rerank(
 
     if has_leg_hints && touched > 0 {
         let mut order: [usize; MAX_DECISION2_RERANK_DOCS] = std::array::from_fn(|i| i);
-        order[..touched].sort_unstable_by(|&a, &b| ranked_buf[b].0.cmp(&ranked_buf[a].0));
+        if let Some(slice) = order.get_mut(..touched) {
+            slice.sort_unstable_by(|&a, &b| ranked_buf[b].0.cmp(&ranked_buf[a].0));
+        }
         let mut covered_legs = 0u8;
         for &idx in order.iter().take(touched) {
             let lm = leg_masks.get(idx).copied().unwrap_or(0);
@@ -255,43 +297,6 @@ pub(super) fn apply_decision2_candidate_rerank(
     } else {
         ranked_buf.len()
     }
-}
-
-fn format_compact_profile_clause(
-    soa: &SpaceSoaArena,
-    ep: &EpistemicState,
-    target_scope: &ScopeKey,
-    doc_id: DocId,
-) -> Option<String> {
-    let atom = soa.atom_id_at(doc_id).and_then(|aid| ep.get_atom(aid))?;
-    if atom.status != LifecycleState::Active || !atom.scope.subsumes(target_scope) {
-        return None;
-    }
-    let body = match &atom.kind {
-        AtomKind::State {
-            subject,
-            slot,
-            value: AtomValue::Literal(v) | AtomValue::Sym(v),
-            ..
-        } => {
-            let trimmed = v.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let end = trimmed.floor_char_boundary(96);
-            let capped = trimmed.get(..end).unwrap_or(trimmed).trim_end();
-            format!("{subject}.{slot}={capped}")
-        }
-        _ => clause_body_slice(soa.clause_str(doc_id)).trim().to_owned(),
-    };
-    if body.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "[DECISION2_USER_PROFILE @atom:{}] \"{}\"",
-        atom.short_id(),
-        body.replace('"', "'").replace('\n', " ")
-    ))
 }
 
 fn extract_clause_iso_date(clause: &str) -> Option<&str> {
@@ -345,7 +350,8 @@ pub(super) fn evaluate_compile_decision2_anchors(
 
     let has_profile_tbl = profile_table.is_some_and(|t| !t.is_empty());
     let has_pref_cue = has_preference_cue_fast(q_trimmed);
-    let need_profile = has_profile_tbl && has_pref_cue;
+    let open_advisory_query = has_open_preference_advisory_cues(q_trimmed);
+    let need_profile = has_profile_tbl && (has_pref_cue || open_advisory_query);
     let has_abst_cue = intent == QueryIntent::AbstentionCheck || has_abstention_cue_fast(q_trimmed);
     let is_temporal = matches!(intent, QueryIntent::TemporalReasoning);
     let has_multi_leg = subquery_plan.is_some_and(|p| p.legs.len() >= 2);
@@ -356,61 +362,34 @@ pub(super) fn evaluate_compile_decision2_anchors(
     if need_profile || has_abst_cue {
         let mut facet_buf = [""; 12];
         let facet_len = extract_content_facets_buf(q_trimmed, &mut facet_buf);
-        let facets = &facet_buf[..facet_len];
+        let facets = facet_buf.get(..facet_len).unwrap_or(&[]);
         let q_aspect = detect_query_aspect(q_trimmed);
         let q_targets_asst = query_targets_assistant(q_trimmed);
-        let scoped_profile_lines: Vec<String> = if need_profile {
-            profile_table
-                .map(|tbl| {
-                    query_entity_state_table(tbl, q_trimmed, 6)
-                        .into_iter()
-                        .filter_map(|(doc_id, _)| {
-                            format_compact_profile_clause(soa, ep, target_scope, doc_id)
-                        })
-                        .take(3)
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let has_profile_facts = !scoped_profile_lines.is_empty();
-        let signals = QueryRoutingSignals::from_query(q_trimmed, has_profile_facts);
+        let mut signals = QueryRoutingSignals::from_query(q_trimmed, false);
+        let open_pref_gate = open_advisory_query
+            && !has_abst_cue
+            && !is_temporal
+            && !signals.has_abstention_cue
+            && !signals.has_classification_cue
+            && !signals.has_summary_cue
+            && !signals.has_temporal_cue;
 
-        let delta_has_pref = if need_profile && has_profile_facts {
-            contains_icase(compiled_delta, "[user_profile_state]")
-                || contains_icase(compiled_delta, "user:self")
-                || has_preference_statement(compiled_delta)
-        } else {
-            true
-        };
-        if cfg.enable_intent_and_profile_gate && !delta_has_pref && has_profile_facts {
-            let pv = score_inject_user_profile(&signals, has_profile_facts);
-            if pv.prob_milli >= 500 && pv.spread_confidence_milli >= PROFILE_INJECT_SPREAD_MIN {
-                for line in scoped_profile_lines {
-                    let has_new_facet = facets
-                        .iter()
-                        .any(|f| contains_icase(&line, f) && !contains_icase(compiled_delta, f));
-                    if !has_new_facet {
-                        continue;
-                    }
-                    let short_tag = line.split_whitespace().nth(1).unwrap_or("");
-                    let already_present = (!short_tag.is_empty()
-                        && (compiled_prefix.contains(short_tag)
-                            || compiled_delta.contains(short_tag)))
-                        || compiled_delta.contains(&line)
-                        || bitemp_headers.iter().any(|h| h == &line);
-                    if already_present {
-                        continue;
-                    }
-                    let tok = estimate_tokens(&line);
-                    if tok <= 48 {
-                        out.header_lines.push(line);
-                        break;
-                    }
-                }
-            }
-        }
+        evaluate_profile_injection(
+            cfg.enable_intent_and_profile_gate,
+            soa,
+            ep,
+            target_scope,
+            q_trimmed,
+            facets,
+            profile_table,
+            need_profile,
+            open_pref_gate,
+            compiled_prefix,
+            compiled_delta,
+            bitemp_headers,
+            &mut signals,
+            &mut out,
+        );
 
         if cfg.enable_abstention_guard
             && (signals.has_abstention_cue || intent == QueryIntent::AbstentionCheck)
@@ -566,7 +545,7 @@ pub fn score_blob_tile_candidates_decision2(
     }
     let mut facet_buf = [""; 12];
     let facet_len = extract_content_facets_buf(q_trimmed, &mut facet_buf);
-    let facets = &facet_buf[..facet_len];
+    let facets = facet_buf.get(..facet_len).unwrap_or(&[]);
     let facet_total = u16::try_from(facets.len()).unwrap_or(u16::MAX);
     let mut facet_stems = [None; 12];
     precompute_facet_stems(facets, &mut facet_stems);

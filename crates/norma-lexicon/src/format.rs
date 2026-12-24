@@ -136,20 +136,25 @@ pub struct Nlx1Header {
 impl Nlx1Header {
     pub fn encode(&self) -> [u8; NLX1_HEADER_SIZE] {
         let mut out = [0u8; NLX1_HEADER_SIZE];
-        out[0..4].copy_from_slice(&self.magic);
-        out[4..6].copy_from_slice(&self.version.to_le_bytes());
-        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
-        out[8..16].copy_from_slice(&self.lemma_fst_off.to_le_bytes());
-        out[16..24].copy_from_slice(&self.lemma_fst_len.to_le_bytes());
-        out[24..32].copy_from_slice(&self.lex_to_syn_off.to_le_bytes());
-        out[32..40].copy_from_slice(&self.lex_to_syn_len.to_le_bytes());
-        out[40..48].copy_from_slice(&self.syn_csr_off.to_le_bytes());
-        out[48..56].copy_from_slice(&self.syn_csr_len.to_le_bytes());
-        out[56..64].copy_from_slice(&self.syn_lemmas_off.to_le_bytes());
-        out[64..72].copy_from_slice(&self.syn_lemmas_len.to_le_bytes());
-        out[72..80].copy_from_slice(&self.geo_nodes_off.to_le_bytes());
-        out[80..88].copy_from_slice(&self.geo_nodes_len.to_le_bytes());
-        out[88..120].copy_from_slice(&self.blake3_payload);
+        let mut put = |range: std::ops::Range<usize>, src: &[u8]| {
+            if let Some(dst) = out.get_mut(range) {
+                dst.copy_from_slice(src);
+            }
+        };
+        put(0..4, &self.magic);
+        put(4..6, &self.version.to_le_bytes());
+        put(6..8, &self.flags.to_le_bytes());
+        put(8..16, &self.lemma_fst_off.to_le_bytes());
+        put(16..24, &self.lemma_fst_len.to_le_bytes());
+        put(24..32, &self.lex_to_syn_off.to_le_bytes());
+        put(32..40, &self.lex_to_syn_len.to_le_bytes());
+        put(40..48, &self.syn_csr_off.to_le_bytes());
+        put(48..56, &self.syn_csr_len.to_le_bytes());
+        put(56..64, &self.syn_lemmas_off.to_le_bytes());
+        put(64..72, &self.syn_lemmas_len.to_le_bytes());
+        put(72..80, &self.geo_nodes_off.to_le_bytes());
+        put(80..88, &self.geo_nodes_len.to_le_bytes());
+        put(88..120, &self.blake3_payload);
         out
     }
 
@@ -165,8 +170,11 @@ impl Nlx1Header {
         if version != NLX1_VERSION {
             return Err(Nlx1Error::UnsupportedVersion(version));
         }
-        let mut blake3_payload = [0u8; 32];
-        blake3_payload.copy_from_slice(&bytes[88..120]);
+        let blake3_payload: [u8; 32] = bytes
+            .get(88..120)
+            .ok_or(Nlx1Error::Truncated("header"))?
+            .try_into()
+            .map_err(|_| Nlx1Error::Truncated("header"))?;
         Ok(Self {
             magic,
             version,

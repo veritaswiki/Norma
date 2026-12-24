@@ -1,5 +1,8 @@
 use norma_core::LifecycleState;
 use norma_core::decision_engine::{DecisionFeatureRow, WhTarget};
+use norma_core::query_planner::{
+    has_evolution_reason_cues, has_open_preference_advisory_cues, has_preference_query_cues,
+};
 use norma_engine::epistemic::EpistemicState;
 use norma_engine::native_db::soa::SpaceSoaArena;
 
@@ -7,6 +10,7 @@ use crate::derived_cache_types::{
     DocId, SOA_FLAG_ACTIVE, SOA_FLAG_CONTESTED, base_score_bonus_from_soa,
 };
 
+use super::profile::has_preference_statement;
 use crate::recall::score_table;
 use crate::recall::turn_role::{TurnRole, resolve_atom_role};
 use crate::recall::types::{CH_ALIAS, CH_CONCEPT};
@@ -148,7 +152,11 @@ pub(super) fn extract_content_facets_buf<'a>(query: &'a str, out: &mut [&'a str;
         let tok = raw.trim_matches(['_', '-']);
         if tok.len() >= 3
             && !is_stop_facet(tok)
-            && !out[..len].iter().any(|e| e.eq_ignore_ascii_case(tok))
+            && !out
+                .get(..len)
+                .unwrap_or(&[])
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(tok))
         {
             if let Some(slot) = out.get_mut(len) {
                 *slot = tok;
@@ -434,15 +442,29 @@ pub(super) fn has_any_decision2_nl_cue(q: &str) -> bool {
             "喜欢",
             "偏好",
             "最爱",
+            "口味",
+            "喜好",
+            "习惯",
+            "忌口",
             "经常",
             "推荐",
             "建议",
+            "适合",
             "过敏",
             "素食",
             "讨厌",
+            "受不了",
+            "避免",
             "通常",
             "提到",
             "是否",
+            "原因",
+            "原来",
+            "曾经",
+            "改",
+            "换",
+            "变",
+            "戒",
             "不",
             "没",
         ];
@@ -455,20 +477,28 @@ pub(super) fn has_any_decision2_nl_cue(q: &str) -> bool {
             2 => "if|is|my|no|we",
             3 => "who|why|how|for|did|are|was|has|had|ago|now|all|day|you|not",
             4 => {
-                "whom|what|when|where|like|love|hate|best|were|have|ever|date|year|long|last|used|many|much|list|both|wife|done|quit|your|none"
+                "whom|what|when|where|like|love|hate|best|were|have|ever|date|year|long|last|used|many|much|list|both|wife|done|quit|your|none|suit|tips"
             }
             5 => {
-                "whose|which|likes|liked|loves|loved|enjoy|vegan|avoid|after|since|until|first|prior|month|still|total|every|count|owner|going|never"
+                "whose|which|likes|liked|loves|loved|enjoy|vegan|avoid|align|ideas|stand|suits|shift|after|since|until|first|prior|month|still|total|every|count|owner|going|never"
             }
             6 => {
-                "prefer|enjoys|advice|before|during|latest|trying|friend|sister|mother|father|finish|remind|follow|anyone"
+                "prefer|enjoys|advice|reason|switch|longer|evolve|before|during|latest|trying|friend|sister|mother|father|finish|remind|follow|anyone"
             }
             7 => {
-                "usually|suggest|dislike|mention|earliest|updated|changed|between|brother|husband|partner|stopped|already|working|looking|nothing|neither"
+                "usually|suggest|dislike|aligned|evolved|shifted|mention|earliest|updated|changed|between|brother|husband|partner|stopped|already|working|looking|nothing|neither"
             }
-            8 => "favorite|allergic|previous|finished|planning|progress|yourself|anything|anywhere",
-            9 => "preferred|recommend|mentioned|currently|colleague|completed|graduated|assistant",
-            10 => "vegetarian|originally|altogether",
+            8 => {
+                "favorite|allergic|tailored|switched|avoiding|previous|finished|planning|progress|yourself|anything|anywhere"
+            }
+            9 => {
+                "preferred|recommend|switching|evolution|mentioned|currently|colleague|completed|graduated|assistant"
+            }
+            10 => "vegetarian|preference|originally|altogether",
+            11 => "preferences|suggestions",
+            12 => "personalized|personalised",
+            14 => "recommendation",
+            15 => "recommendations",
             _ => continue,
         };
         if bucket.split('|').any(|p| tok.eq_ignore_ascii_case(p)) {
@@ -479,50 +509,10 @@ pub(super) fn has_any_decision2_nl_cue(q: &str) -> bool {
 }
 
 #[inline]
-pub(super) fn has_preference_statement(clause: &str) -> bool {
-    const PREF_CUES: &[&str] = &[
-        "i prefer",
-        "my favorite",
-        "my favourite",
-        "i like ",
-        "i love ",
-        "i enjoy ",
-        "i usually ",
-        "i always ",
-        "i'm allergic",
-        "i am allergic",
-        "recommend",
-        "suggest",
-    ];
-    PREF_CUES.iter().any(|c| contains_icase(clause, c))
-}
-
-#[inline]
 pub(in crate::recall) fn has_preference_cue_fast(query: &str) -> bool {
-    const Q_PREF: &[&str] = &[
-        "prefer",
-        "preference",
-        "recommend",
-        "suggest",
-        "advice",
-        "for me",
-        "would i like",
-        "suit me",
-        "what should i",
-        "which should i",
-        "my favorite",
-        "my favourite",
-        "allerg",
-        "推荐",
-        "建议",
-        "适合我",
-        "我喜欢",
-        "我偏好",
-        "过敏",
-    ];
-    Q_PREF
-        .iter()
-        .any(|c| contains_icase(query, c) || query.contains(c))
+    has_preference_query_cues(query)
+        || has_open_preference_advisory_cues(query)
+        || has_evolution_reason_cues(query)
 }
 
 #[inline]

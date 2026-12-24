@@ -13,11 +13,16 @@ pub(super) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
     }
     let b0 = nb[0];
     let b0_up = b0.to_ascii_uppercase();
+    let tail = nb.get(1..).unwrap_or(&[]);
     let end = hb.len() - nlen;
     if b0 == b0_up {
         let mut i = 0usize;
         while i <= end {
-            if hb[i] == b0 && hb[i + 1..i + nlen].eq_ignore_ascii_case(&nb[1..]) {
+            if hb[i] == b0
+                && hb
+                    .get(i + 1..i + nlen)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(tail))
+            {
                 return true;
             }
             i += 1;
@@ -26,7 +31,11 @@ pub(super) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
         let mut i = 0usize;
         while i <= end {
             let c = hb[i];
-            if (c == b0 || c == b0_up) && hb[i + 1..i + nlen].eq_ignore_ascii_case(&nb[1..]) {
+            if (c == b0 || c == b0_up)
+                && hb
+                    .get(i + 1..i + nlen)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(tail))
+            {
                 return true;
             }
             i += 1;
@@ -137,7 +146,10 @@ pub(super) fn is_facet_stop_word(s: &str) -> bool {
     for (dst, &b) in buf.iter_mut().zip(s.as_bytes()) {
         *dst = b.to_ascii_lowercase();
     }
-    let lower = std::str::from_utf8(&buf[..s.len()]).unwrap_or("");
+    let lower = buf
+        .get(..s.len())
+        .and_then(|sl| std::str::from_utf8(sl).ok())
+        .unwrap_or("");
     SORTED_STOPS.binary_search(&lower).is_ok()
 }
 

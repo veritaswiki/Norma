@@ -22,8 +22,8 @@ use crate::cli::{
     BenchArgs, Cli, CliAtomKind, CliCardinality, CliDurability, CliValueType, Command,
     CompileFormat, DoctorArgs, ExportArgs, ExportFormat, ImportArgs, ImportFormat, InspectArgs,
     RecallArgs, ServeArgs, build_atom_kind, build_recall_scope, parse_atom_value,
-    parse_compact_step, parse_loopback_http_url, parse_prefix_ratio_milli, parse_witness_kind,
-    resolve_data_dir_with, resolve_data_dir_with_db,
+    parse_compact_step, parse_loopback_http_url, parse_prefix_ratio_milli, parse_question_date_ms,
+    parse_witness_kind, resolve_data_dir_with, resolve_data_dir_with_db, resolve_temporal_anchor,
 };
 #[allow(unused_imports)]
 use crate::commands::{
@@ -414,4 +414,154 @@ fn serve_args_debug_redacts_auth_token() {
     let dbg_none = format!("{args_none:?}");
     assert!(dbg_none.contains("auth_token: None"));
     assert!(!dbg_none.contains("REDACTED"));
+}
+
+#[test]
+fn durability_flag_help_and_bulk_ingest_parsing() {
+    let usage = Cli::usage_text();
+    assert!(
+        usage.contains("--durability <normal|full|bulk-ingest>"),
+        "usage must document normal|full|bulk-ingest: {usage}"
+    );
+
+    let default_cli = Cli::try_parse_from(["norma", "inspect"]).expect("default durability");
+    assert_eq!(default_cli.durability, CliDurability::Normal);
+    assert_eq!(
+        DurabilityMode::from(default_cli.durability),
+        DurabilityMode::Normal
+    );
+
+    let full_cli =
+        Cli::try_parse_from(["norma", "--durability", "full", "inspect"]).expect("full durability");
+    assert_eq!(full_cli.durability, CliDurability::Full);
+    assert_eq!(
+        DurabilityMode::from(full_cli.durability),
+        DurabilityMode::Full
+    );
+
+    let bulk_cli = Cli::try_parse_from(["norma", "--durability", "bulk-ingest", "inspect"])
+        .expect("bulk-ingest durability");
+    assert_eq!(bulk_cli.durability, CliDurability::BulkIngest);
+    assert_eq!(
+        DurabilityMode::from(bulk_cli.durability),
+        DurabilityMode::BulkIngest
+    );
+
+    let bulk_eq_cli = Cli::try_parse_from(["norma", "--durability=bulk_ingest", "inspect"])
+        .expect("bulk_ingest alias");
+    assert_eq!(bulk_eq_cli.durability, CliDurability::BulkIngest);
+
+    let err = Cli::try_parse_from(["norma", "--durability", "unsafe-fast", "inspect"])
+        .expect_err("invalid durability must fail");
+    assert!(err.to_string().contains("normal|full|bulk-ingest"));
+}
+
+#[test]
+fn temporal_anchor_flags_parse_and_resolve_for_compile_recall_and_explain() {
+    let (iso, ms) = parse_question_date_ms("2023-05-25").expect("iso date");
+    assert_eq!(iso, "2023-05-25");
+    assert_eq!(ms, 1_684_972_800_000_i64);
+
+    let (iso_dt, ms_dt) = parse_question_date_ms(" 2023-05-25T14:30:00Z ").expect("iso datetime");
+    assert_eq!(iso_dt, "2023-05-25");
+    assert_eq!(ms_dt, 1_684_972_800_000_i64);
+
+    assert!(parse_question_date_ms("").is_err());
+    assert!(parse_question_date_ms("   ").is_err());
+    assert!(parse_question_date_ms("2023-02-30").is_err());
+    assert!(parse_question_date_ms("2023-05-25junk").is_err());
+    assert!(parse_question_date_ms("not-a-date").is_err());
+
+    assert_eq!(
+        resolve_temporal_anchor(Some("2023-05-25"), None).expect("derived ms"),
+        (Some("2023-05-25".to_string()), Some(1_684_972_800_000_i64))
+    );
+    assert_eq!(
+        resolve_temporal_anchor(Some("2023-05-25"), Some(1_684_999_999_000_i64))
+            .expect("explicit ms preserved"),
+        (Some("2023-05-25".to_string()), Some(1_684_999_999_000_i64))
+    );
+    assert_eq!(
+        resolve_temporal_anchor(None, Some(1_684_972_800_000_i64)).expect("ms only"),
+        (None, Some(1_684_972_800_000_i64))
+    );
+
+    let compile_cli = Cli::try_parse_from([
+        "norma",
+        "compile",
+        "--space",
+        "default",
+        "--query",
+        "two months ago",
+        "--question-date",
+        "2023-05-25",
+        "--reference-timestamp-ms",
+        "1684972800000",
+    ])
+    .expect("parse compile temporal flags");
+    match compile_cli.command {
+        Command::Compile(a) => {
+            assert_eq!(a.question_date.as_deref(), Some("2023-05-25"));
+            assert_eq!(a.reference_timestamp_ms, Some(1_684_972_800_000_i64));
+        }
+        other => panic!("expected Compile, got {other:?}"),
+    }
+
+    let recall_cli = Cli::try_parse_from([
+        "norma",
+        "recall",
+        "two months ago",
+        "--space",
+        "default",
+        "--question-date=2023-05-25",
+        "--reference-timestamp-ms=1684972800000",
+    ])
+    .expect("parse recall temporal flags");
+    match recall_cli.command {
+        Command::Recall(a) => {
+            assert_eq!(a.question_date.as_deref(), Some("2023-05-25"));
+            assert_eq!(a.reference_timestamp_ms, Some(1_684_972_800_000_i64));
+        }
+        other => panic!("expected Recall, got {other:?}"),
+    }
+
+    let explain_cli = Cli::try_parse_from([
+        "norma",
+        "explain",
+        "two months ago",
+        "--space",
+        "default",
+        "--question-date",
+        "2023-05-25",
+        "--reference-timestamp-ms",
+        "1684972800000",
+    ])
+    .expect("parse explain temporal flags");
+    match explain_cli.command {
+        Command::Explain(a) => {
+            assert_eq!(a.question_date.as_deref(), Some("2023-05-25"));
+            assert_eq!(a.reference_timestamp_ms, Some(1_684_972_800_000_i64));
+        }
+        other => panic!("expected Explain, got {other:?}"),
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "norma",
+            "compile",
+            "--reference-timestamp-ms",
+            "not-a-timestamp",
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "norma",
+            "recall",
+            "q",
+            "--reference-timestamp-ms",
+            "not-a-timestamp",
+        ])
+        .is_err()
+    );
 }

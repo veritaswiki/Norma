@@ -151,7 +151,9 @@ pub(crate) fn encode_space_v6_opts(
     high_compress: bool,
     include_recall: bool,
 ) -> EpistemicResult<Vec<u8>> {
-    if !space.events_loaded && space.epistemic.ledger().base_seq() > 0 {
+    if !space.events_loaded
+        && (space.epistemic.ledger().base_seq() > 0 || space.persisted_event_count > 0)
+    {
         return Err(EngineError::Codec("cannot encode space with unloaded events".into()).into());
     }
     let meta = space
@@ -162,28 +164,6 @@ pub(crate) fn encode_space_v6_opts(
             entity: "space",
             id: space.space_id.clone(),
         })?;
-    let mut ordered_atoms: Vec<&Atom> = space.epistemic.atoms().values().collect();
-    ordered_atoms.sort_by(|a, b| {
-        a.origin_seq
-            .cmp(&b.origin_seq)
-            .then_with(|| a.atom_id.cmp(&b.atom_id))
-    });
-    let mut atom_idx_map: FxHashMap<String, u32> =
-        FxHashMap::with_capacity_and_hasher(ordered_atoms.len(), Default::default());
-    for (i, atom) in ordered_atoms.iter().enumerate() {
-        let idx = u32::try_from(i).map_err(|_| EngineError::CapacityOverflow("atom_idx"))?;
-        atom_idx_map.insert(atom.atom_id.clone(), idx);
-    }
-    let mut doc_only_ids: Vec<&str> = Vec::new();
-    for aid in &space.doc_to_atom {
-        if !atom_idx_map.contains_key(aid) {
-            let idx = u32::try_from(ordered_atoms.len().saturating_add(doc_only_ids.len()))
-                .map_err(|_| EngineError::CapacityOverflow("atom_idx"))?;
-            doc_only_ids.push(aid.as_str());
-            atom_idx_map.insert(aid.clone(), idx);
-        }
-    }
-
     let comp_events = |raw: &[u8]| {
         if high_compress {
             compress_frame_high(raw)
@@ -199,15 +179,44 @@ pub(crate) fn encode_space_v6_opts(
         }
     };
 
-    let atoms_raw = encode_atoms_v5(space, meta, &ordered_atoms, &atom_idx_map, &doc_only_ids)?;
-    let atoms_comp = comp(&atoms_raw);
-
     let ev_count = space.epistemic.ledger().len() as u64;
-    let events_comp = if ev_count == 0 {
-        Vec::new()
-    } else {
-        let events_raw = encode_events_v5(space, &atom_idx_map, meta.created_at_ms)?;
-        comp_events(&events_raw)
+    let (atoms_comp, events_comp) = {
+        let mut ordered_atoms: Vec<&Atom> = space.epistemic.atoms().values().collect();
+        ordered_atoms.sort_by(|a, b| {
+            a.origin_seq
+                .cmp(&b.origin_seq)
+                .then_with(|| a.atom_id.cmp(&b.atom_id))
+        });
+        let mut atom_idx_map: FxHashMap<&str, u32> =
+            FxHashMap::with_capacity_and_hasher(ordered_atoms.len(), Default::default());
+        for (i, atom) in ordered_atoms.iter().enumerate() {
+            let idx = u32::try_from(i).map_err(|_| EngineError::CapacityOverflow("atom_idx"))?;
+            atom_idx_map.insert(atom.atom_id.as_str(), idx);
+        }
+        let mut doc_only_ids: Vec<&str> = Vec::new();
+        for aid in &space.doc_to_atom {
+            if !atom_idx_map.contains_key(aid.as_str()) {
+                let idx = u32::try_from(ordered_atoms.len().saturating_add(doc_only_ids.len()))
+                    .map_err(|_| EngineError::CapacityOverflow("atom_idx"))?;
+                doc_only_ids.push(aid.as_str());
+                atom_idx_map.insert(aid.as_str(), idx);
+            }
+        }
+        let atoms_comp = {
+            let atoms_raw =
+                encode_atoms_v5(space, meta, &ordered_atoms, &atom_idx_map, &doc_only_ids)?;
+            comp(&atoms_raw)
+        };
+        drop(ordered_atoms);
+        drop(doc_only_ids);
+
+        let events_comp = if ev_count == 0 {
+            Vec::new()
+        } else {
+            let events_raw = encode_events_v5(space, &atom_idx_map, meta.created_at_ms)?;
+            comp_events(&events_raw)
+        };
+        (atoms_comp, events_comp)
     };
 
     let soa_comp = space
@@ -275,21 +284,19 @@ pub(crate) fn encode_space_v6_opts(
     let meta_comp = if !space.soa.is_empty() && !space.soa.meta.dirty {
         v6_flags |= V7_FLAG_HAS_SOA_META;
         comp(&space.soa.meta.encode_bin()?)
+    } else if !space.soa.is_empty() && space.soa.meta.dirty {
+        let mut tmp_meta = crate::native_db::soa_meta::SoaMetaIndex::default();
+        tmp_meta.rebuild_from_arena(
+            space.soa.len(),
+            |i| space.soa.flag(i),
+            |d| space.soa.atom_id_at(d),
+            &space.epistemic,
+            crate::native_db::soa_meta_codec::atom_looks_like_exemplar_core,
+        );
+        v6_flags |= V7_FLAG_HAS_SOA_META;
+        comp(&tmp_meta.encode_bin()?)
     } else {
-        let mut tmp_meta = space.soa.meta.clone();
-        if !space.soa.is_empty() && tmp_meta.dirty {
-            tmp_meta.rebuild_from_arena(
-                space.soa.len(),
-                |i| space.soa.flag(i),
-                |d| space.soa.atom_id_at(d),
-                &space.epistemic,
-                crate::native_db::soa_meta_codec::atom_looks_like_exemplar_core,
-            );
-            v6_flags |= V7_FLAG_HAS_SOA_META;
-            comp(&tmp_meta.encode_bin()?)
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     };
 
     let total = V7_HEADER_SIZE

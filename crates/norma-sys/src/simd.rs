@@ -69,9 +69,12 @@ impl SimdKernels {
             return;
         }
         #[cfg(target_arch = "x86_64")]
-        if n >= 4 && is_x86_feature_detected!("avx2") {
+        if n >= 4
+            && is_x86_feature_detected!("avx2")
+            && let (Some(sa), Some(sb), Some(sout)) = (a.get(..n), b.get(..n), out.get_mut(..n))
+        {
             // SAFETY: Runtime feature check confirmed avx2 support and slices have >= n elements.
-            unsafe { bitset_and_avx2(&a[..n], &b[..n], &mut out[..n]) };
+            unsafe { bitset_and_avx2(sa, sb, sout) };
             return;
         }
         for i in 0..n {
@@ -100,7 +103,9 @@ impl SimdKernels {
             return;
         }
         if q_w == 0 {
-            out[..n].fill(0);
+            if let Some(dst) = out.get_mut(..n) {
+                dst.fill(0);
+            }
             return;
         }
         let avg_q8 = u64::from(avg_doc_len_q8.max(256));
@@ -268,7 +273,9 @@ fn intersect_gallop_u32(small: &[u32], large: &[u32], out: &mut Vec<u32>) {
                 step <<= 1;
             }
             let hi = (j + step + 1).min(n);
-            let rel = large[j..hi].partition_point(|&v| v < x);
+            let rel = large
+                .get(j..hi)
+                .map_or(0, |s| s.partition_point(|&v| v < x));
             j += rel;
         }
         if j < n && large[j] == x {
@@ -343,8 +350,11 @@ unsafe fn intersect_avx2_u32(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
             }
         }
     }
-    if i < a.len() && j < b.len() {
-        intersect_scalar_u32(&a[i..], &b[j..], out);
+    if let (Some(sa), Some(sb)) = (a.get(i..), b.get(j..))
+        && !sa.is_empty()
+        && !sb.is_empty()
+    {
+        intersect_scalar_u32(sa, sb, out);
     }
 }
 

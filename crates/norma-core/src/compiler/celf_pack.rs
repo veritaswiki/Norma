@@ -84,7 +84,10 @@ fn hash_ascii_lower_term(raw: &str) -> u64 {
         for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
             *dst = b.to_ascii_lowercase();
         }
-        let s = std::str::from_utf8(&buf[..bytes.len()]).unwrap_or(raw);
+        let s = buf
+            .get(..bytes.len())
+            .and_then(|sl| std::str::from_utf8(sl).ok())
+            .unwrap_or(raw);
         hash_term_u64(s)
     } else {
         hash_term_u64(&raw.to_ascii_lowercase())
@@ -102,7 +105,7 @@ fn extract_unit_facet_hashes_into(clause: &str, out: &mut Vec<u64>) {
             continue;
         }
         let h = hash_ascii_lower_term(raw);
-        if !out[start..].contains(&h) {
+        if !out.get(start..).unwrap_or(&[]).contains(&h) {
             out.push(h);
             if out.len().saturating_sub(start) >= 8 {
                 break;
@@ -255,7 +258,7 @@ pub(super) fn select_delta_units_celfpp(units: &[CelfUnitMeta<'_>], budget: u32)
                     base_gain_micro: u.gain,
                     tokens: u.eff_tok,
                     session_idx: unit_sess_idx[index],
-                    facet_hashes: &facet_pool[s..e],
+                    facet_hashes: facet_pool.get(s..e).unwrap_or(&[]),
                     bridge_key: bridge_keys[index],
                     mandatory: u.mandatory,
                 }

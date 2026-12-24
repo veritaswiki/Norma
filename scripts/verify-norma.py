@@ -8,12 +8,16 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TIERS = ("l0", "l1", "l2", "l3")
+# Monotonic decreasing warning ratchet for scripts/check-rust-l1.sh (only tighten, never raise).
+RUST_L1_MAX_WARNINGS = 15
+RUST_L1_SUMMARY_RE = re.compile(r"Rust L1 Security Gate Summary:\s*(\d+)\s+error\(s\),\s*(\d+)\s+warning\(s\)")
 
 
 @dataclass(frozen=True)
@@ -22,6 +26,7 @@ class CheckSpec:
     tier: str
     cmd: list[str]
     needs_norma_bin: bool = False
+    max_warnings: int | None = None
 
 
 def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec]:
@@ -32,7 +37,12 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
     plan: list[CheckSpec] = [
         CheckSpec("cargo-fmt", "l0", ["cargo", "fmt", "--all", "--", "--check"]),
         CheckSpec("arch-check", "l0", ["bash", "scripts/arch-check.sh"]),
-        CheckSpec("rust-l1", "l0", ["bash", "scripts/check-rust-l1.sh", "crates"]),
+        CheckSpec(
+            "rust-l1",
+            "l0",
+            ["bash", "scripts/check-rust-l1.sh", "crates"],
+            max_warnings=RUST_L1_MAX_WARNINGS,
+        ),
         CheckSpec("rust-l1-self-test", "l0", ["bash", "scripts/check-rust-l1.sh", "--self-test"]),
         CheckSpec(
             "release-parity",
@@ -268,6 +278,23 @@ def main(argv: list[str] | None = None) -> int:
         duration_ms = int((time.monotonic() - step_start) * 1000)
         ok = rc == 0
         summary = summarize_output(stdout, stderr)
+        ratchet_error: str | None = None
+        warnings_count: int | None = None
+        if spec.max_warnings is not None and ok:
+            m = RUST_L1_SUMMARY_RE.search(stdout + "\n" + stderr)
+            if m is None:
+                ok = False
+                ratchet_error = "could not parse warning count from Rust L1 Security Gate Summary"
+            else:
+                warnings_count = int(m.group(2))
+                if warnings_count > spec.max_warnings:
+                    ok = False
+                    ratchet_error = (
+                        f"warnings={warnings_count} exceeds max_warnings ratchet "
+                        f"({spec.max_warnings})"
+                    )
+        if ratchet_error is not None:
+            summary = f"{summary} [RATCHET FAIL: {ratchet_error}]" if summary else ratchet_error
         entry: dict[str, object] = {
             "name": spec.name,
             "tier": spec.tier,
@@ -276,9 +303,15 @@ def main(argv: list[str] | None = None) -> int:
             "duration_ms": duration_ms,
             "summary": summary,
         }
+        if spec.max_warnings is not None:
+            entry["max_warnings"] = spec.max_warnings
+            if warnings_count is not None:
+                entry["warnings"] = warnings_count
         if not ok:
             overall_ok = False
             tail_lines = (stdout + "\n" + stderr).splitlines()[-20:]
+            if ratchet_error is not None:
+                tail_lines.append(f"[RATCHET FAIL] {ratchet_error}")
             entry["error_tail"] = "\n".join(tail_lines)
         results.append(entry)
 

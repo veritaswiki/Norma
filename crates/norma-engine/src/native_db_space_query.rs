@@ -144,13 +144,17 @@ impl SpaceState {
             };
             word_terms.clear();
             word_terms.extend(query_terms.iter().copied().filter(|&(_, w)| w >= WORD_W_Q8));
+            let has_cjk_tri = query_terms.iter().any(|&(tid, w)| {
+                w < WORD_W_Q8
+                    && self
+                        .recall
+                        .sym
+                        .get_str(tid)
+                        .is_some_and(|s| s.chars().any(norma_core::is_cjk_char))
+            });
             let bmp_k = top_k.max(16);
-            let alpha_q16 = if self.doc_to_atom.len() > 256 && word_terms.len() >= 2 {
-                45_875
-            } else {
-                Q16_ONE
-            };
-            if !word_terms.is_empty() {
+            let alpha_q16 = Q16_ONE;
+            if !word_terms.is_empty() && !has_cjk_tri {
                 daat_bmp_top_k(
                     &self.recall.postings,
                     word_terms,

@@ -130,7 +130,7 @@ pub(crate) fn load_disk_snapshot(
 
     let blobs = BlobStoreState::lazy_from_path(blobs_path, blob_stats)?;
     let gseq_map = GlobalSeqLog::load_stub_seq_map(&dir.join(GLOBAL_SEQ_FILE_NAME));
-    let mut recovered_tagged: Vec<(u64, WalFrame)> = Vec::new();
+    let mut recovered_tagged: Vec<(bool, u64, u64, WalFrame)> = Vec::new();
     let mut trunc_bytes = 0u64;
     let sync_flag = durability == EngineDurabilityMode::StrictDurable;
 
@@ -144,7 +144,7 @@ pub(crate) fn load_disk_snapshot(
             rec.frames
                 .into_iter()
                 .filter(|f| f.seq > last_checkpoint_seq)
-                .map(|f| (0u64, f)),
+                .map(|f| (false, f.seq, 0u64, f)),
         );
         Some(w)
     } else {
@@ -184,14 +184,19 @@ pub(crate) fn load_disk_snapshot(
                 SpaceWalShard::open_paths(sh, &p0, &p1, ring_bytes, threshold, durability)?;
             trunc_bytes = trunc_bytes.saturating_add(tr);
             for f in frames {
-                let order = gseq_map.get(&(sh, f.seq)).copied().unwrap_or(f.seq);
-                recovered_tagged.push((order, f));
+                if let Some(&gs) = gseq_map.get(&(sh, f.seq)) {
+                    recovered_tagged.push((false, gs, sh, f));
+                } else {
+                    recovered_tagged.push((true, f.seq, sh, f));
+                }
             }
             recovered_shards.insert(sh, Arc::new(shard));
         }
     }
-    recovered_tagged.sort_by_key(|(gseq, f)| (*gseq, f.seq));
-    let recovered_frames: Vec<WalFrame> = recovered_tagged.into_iter().map(|(_, f)| f).collect();
+    recovered_tagged
+        .sort_by_key(|(missing_gseq, order, sh, f)| (*missing_gseq, *order, *sh, f.seq));
+    let recovered_frames: Vec<WalFrame> =
+        recovered_tagged.into_iter().map(|(_, _, _, f)| f).collect();
 
     Ok(DiskSnapshot {
         dir_map,

@@ -190,7 +190,7 @@ fn eq_icase_bytes(a: &[u8], lower_b: &[u8]) -> bool {
     a.len() == lower_b.len() && a.eq_ignore_ascii_case(lower_b)
 }
 
-fn contains_bytes_icase(haystack: &[u8], lower_needle: &[u8]) -> bool {
+pub(super) fn contains_bytes_icase(haystack: &[u8], lower_needle: &[u8]) -> bool {
     if lower_needle.is_empty() || lower_needle.len() > haystack.len() {
         return false;
     }
@@ -199,7 +199,7 @@ fn contains_bytes_icase(haystack: &[u8], lower_needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(lower_needle))
 }
 
-fn contains_phrase_bounded_icase(haystack: &[u8], lower_phrase: &[u8]) -> bool {
+pub(super) fn contains_phrase_bounded_icase(haystack: &[u8], lower_phrase: &[u8]) -> bool {
     if lower_phrase.is_empty() || lower_phrase.len() > haystack.len() {
         return false;
     }

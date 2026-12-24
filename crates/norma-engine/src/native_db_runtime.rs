@@ -44,6 +44,7 @@ fn space_mmap_enabled() -> bool {
 pub(crate) enum PendingWalFlush {
     Done {
         needs_ckpt: bool,
+        overflowed: bool,
     },
     Strict {
         shard: Arc<SpaceWalShard>,
@@ -192,38 +193,49 @@ impl NativeDbInner {
         if !needs_load {
             return Ok(());
         }
-        if let Some(raw) = self.read_persisted_space(&shard.space_id)?
-            && let Some(space) = shard.state_mut()
-        {
-            let persisted_count = if space.epistemic.ledger().base_seq() > 0 {
-                let mut tail = std::mem::take(space.epistemic.ledger_mut());
-                if let Err(err) = decode_space_events_into(&raw, &mut space.epistemic) {
+        if let Some(raw) = self.read_persisted_space(&shard.space_id)? {
+            if let Some(space) = shard.state_mut() {
+                let persisted_count = if space.epistemic.ledger().base_seq() > 0 {
+                    let mut tail = std::mem::take(space.epistemic.ledger_mut());
+                    if let Err(err) = decode_space_events_into(&raw, &mut space.epistemic) {
+                        *space.epistemic.ledger_mut() = tail;
+                        return Err(err);
+                    }
+                    let persisted = std::mem::take(space.epistemic.ledger_mut()).into_records();
+                    let p_len = persisted.len();
+                    if let Err(err) = tail.prepend_persisted_prefix(persisted) {
+                        *space.epistemic.ledger_mut() = tail;
+                        return Err(err.into());
+                    }
                     *space.epistemic.ledger_mut() = tail;
-                    return Err(err);
+                    p_len
+                } else {
+                    decode_space_events_into(&raw, &mut space.epistemic)?;
+                    space.epistemic.ledger().len()
+                };
+                space.events_loaded = true;
+                space.persisted_event_count = persisted_count as u64;
+                if (space.recall_built || space.lazy_v6_recall.is_some())
+                    && space.persisted_events_indexed
+                {
+                    space.indexed_ledger_len = space.indexed_ledger_len.max(persisted_count);
+                } else {
+                    space.recall_built = false;
+                    space.persisted_events_indexed = false;
+                    space.indexed_ledger_len = 0;
                 }
-                let persisted = std::mem::take(space.epistemic.ledger_mut()).into_records();
-                let p_len = persisted.len();
-                if let Err(err) = tail.prepend_persisted_prefix(persisted) {
-                    *space.epistemic.ledger_mut() = tail;
-                    return Err(err.into());
-                }
-                *space.epistemic.ledger_mut() = tail;
-                p_len
-            } else {
-                decode_space_events_into(&raw, &mut space.epistemic)?;
-                space.epistemic.ledger().len()
-            };
-            space.events_loaded = true;
-            space.persisted_event_count = space.epistemic.ledger().len() as u64;
-            if (space.recall_built && space.persisted_events_indexed)
-                || space.lazy_v6_recall.is_some()
-            {
-                space.indexed_ledger_len = space.indexed_ledger_len.max(persisted_count);
-            } else {
-                space.recall_built = false;
-                space.persisted_events_indexed = false;
-                space.indexed_ledger_len = 0;
             }
+            return Ok(());
+        }
+        if let Some(space) = shard.state_mut() {
+            if space.persisted_event_count > 0 || space.epistemic.ledger().base_seq() > 0 {
+                return Err(EngineError::Codec(format!(
+                    "missing persisted space '{}' for unloaded events",
+                    shard.space_id
+                ))
+                .into());
+            }
+            space.events_loaded = true;
         }
         Ok(())
     }
@@ -503,7 +515,7 @@ impl NativeDbInner {
         }
     }
 
-    pub(crate) fn wal_current_bytes_total(&self) -> u64 {
+    pub(crate) fn wal_persisted_bytes_total(&self) -> u64 {
         let mut total = match self.wal_shards.read() {
             Ok(g) => g.values().map(|s| s.current_bytes()).sum::<u64>(),
             Err(poisoned) => poisoned
@@ -523,6 +535,82 @@ impl NativeDbInner {
         total
     }
 
+    pub(crate) fn wal_pending_bytes_total(&self) -> u64 {
+        let mut total = match self.wal_shards.read() {
+            Ok(g) => g.values().map(|s| s.pending_bytes()).sum::<u64>(),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .values()
+                .map(|s| s.pending_bytes())
+                .sum::<u64>(),
+        };
+        if let Ok(glog) = self.global_seq.read() {
+            total = total.saturating_add(glog.pending_bytes());
+        }
+        total
+    }
+
+    pub(crate) fn wal_current_bytes_total(&self) -> u64 {
+        self.wal_persisted_bytes_total()
+            .saturating_add(self.wal_pending_bytes_total())
+    }
+
+    pub(crate) fn flush_wal_shards_for_hashes(
+        &self,
+        hashes: &[u64],
+        sync: bool,
+    ) -> EpistemicResult<()> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let targets: Vec<Arc<SpaceWalShard>> = {
+            let map = self.wal_shards.read().map_err(|_| lock_err("wal_shards"))?;
+            let mut out = Vec::with_capacity(hashes.len());
+            for sh in hashes {
+                if let Some(shard) = map.get(sh) {
+                    out.push(Arc::clone(shard));
+                }
+            }
+            out
+        };
+        for shard in targets {
+            if shard.pending_bytes() > 0 {
+                let _ = shard.flush_pending(sync)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_pending_wal(&self, sync: bool) -> EpistemicResult<bool> {
+        let shards = self.snapshot_wal_shards();
+        let mut needs_ckpt = false;
+        for shard in shards {
+            if sync || shard.pending_bytes() > 0 {
+                let (_, ckpt) = shard.flush_pending(sync)?;
+                if ckpt {
+                    needs_ckpt = true;
+                }
+            }
+        }
+        let glog = self
+            .global_seq
+            .read()
+            .map_err(|_| lock_err("global_seq"))?
+            .clone();
+        let _ = glog.flush_with_preflush(sync, |hashes| {
+            self.flush_wal_shards_for_hashes(hashes, sync)
+        })?;
+        if sync
+            && let Ok(mut lw) = self.legacy_wal.lock()
+            && let Some(ref mut w) = *lw
+            && w.current_bytes() > 0
+        {
+            w.sync()?;
+        }
+        Ok(needs_ckpt
+            || self.wal_current_bytes_total() >= self.config.wal_checkpoint_threshold_bytes.max(1))
+    }
+
     pub(crate) fn prepare_wal_append_for_space(
         &self,
         space_id: Option<&str>,
@@ -534,7 +622,13 @@ impl NativeDbInner {
             let sh = space_id.map_or(0, space_id_hash);
             let shard = self.get_or_open_space_wal(sh)?;
             let payload_hash = *blake3::hash(payload).as_bytes();
-            let ticket = shard.enqueue_strict(frame_kind, flags, payload.to_vec())?;
+            let Some(ticket) = shard.try_enqueue_strict(frame_kind, flags, payload.to_vec())?
+            else {
+                return Ok(PendingWalFlush::Done {
+                    needs_ckpt: true,
+                    overflowed: true,
+                });
+            };
             return Ok(PendingWalFlush::Strict {
                 shard,
                 ticket,
@@ -543,13 +637,23 @@ impl NativeDbInner {
                 payload_hash,
             });
         }
-        let (_, needs_ckpt) = self.wal_append_for_space(space_id, frame_kind, flags, payload)?;
-        Ok(PendingWalFlush::Done { needs_ckpt })
+        let (appended, needs_ckpt) =
+            self.wal_append_for_space(space_id, frame_kind, flags, payload)?;
+        Ok(PendingWalFlush::Done {
+            needs_ckpt,
+            overflowed: !appended,
+        })
     }
 
-    pub(crate) fn finish_wal_append(&self, pending: PendingWalFlush) -> EpistemicResult<bool> {
+    pub(crate) fn finish_wal_append(
+        &self,
+        pending: PendingWalFlush,
+    ) -> EpistemicResult<(bool, bool)> {
         match pending {
-            PendingWalFlush::Done { needs_ckpt } => Ok(needs_ckpt),
+            PendingWalFlush::Done {
+                needs_ckpt,
+                overflowed,
+            } => Ok((needs_ckpt, overflowed)),
             PendingWalFlush::Strict {
                 shard,
                 ticket,
@@ -565,17 +669,23 @@ impl NativeDbInner {
                     .clone();
                 let gseq = glog.next_ticket();
                 let ts_ms = u64::try_from(current_unix_ms().max(0)).unwrap_or(0);
-                glog.append_stub(GlobalSeqStub::new(
-                    frame_kind,
-                    gseq,
-                    space_hash,
-                    space_wal_seq,
-                    ts_ms,
-                    payload_hash,
-                ))?;
-                Ok(shard_ckpt
-                    || self.wal_current_bytes_total()
-                        >= self.config.wal_checkpoint_threshold_bytes.max(1))
+                glog.append_stub_with_preflush(
+                    GlobalSeqStub::new(
+                        frame_kind,
+                        gseq,
+                        space_hash,
+                        space_wal_seq,
+                        ts_ms,
+                        payload_hash,
+                    ),
+                    |hashes| self.flush_wal_shards_for_hashes(hashes, true),
+                )?;
+                Ok((
+                    shard_ckpt
+                        || self.wal_current_bytes_total()
+                            >= self.config.wal_checkpoint_threshold_bytes.max(1),
+                    false,
+                ))
             }
         }
     }
@@ -589,7 +699,10 @@ impl NativeDbInner {
     ) -> EpistemicResult<(bool, bool)> {
         let sh = space_id.map_or(0, space_id_hash);
         let shard = self.get_or_open_space_wal(sh)?;
-        let (space_wal_seq, shard_ckpt) = shard.append_frame(frame_kind, flags, payload)?;
+        let (seq_opt, shard_ckpt) = shard.try_append_frame(frame_kind, flags, payload)?;
+        let Some(space_wal_seq) = seq_opt else {
+            return Ok((false, true));
+        };
         let glog = self
             .global_seq
             .read()
@@ -598,14 +711,10 @@ impl NativeDbInner {
         let gseq = glog.next_ticket();
         let ts_ms = u64::try_from(current_unix_ms().max(0)).unwrap_or(0);
         let p_hash = *blake3::hash(payload).as_bytes();
-        glog.append_stub(GlobalSeqStub::new(
-            frame_kind,
-            gseq,
-            sh,
-            space_wal_seq,
-            ts_ms,
-            p_hash,
-        ))?;
+        glog.append_stub_with_preflush(
+            GlobalSeqStub::new(frame_kind, gseq, sh, space_wal_seq, ts_ms, p_hash),
+            |hashes| self.flush_wal_shards_for_hashes(hashes, false),
+        )?;
         let needs_ckpt = shard_ckpt
             || self.wal_current_bytes_total() >= self.config.wal_checkpoint_threshold_bytes.max(1);
         Ok((true, needs_ckpt))

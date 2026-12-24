@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::ArcSwap;
@@ -80,7 +80,7 @@ use wal_codec::{
 };
 use xproc::CrossProcSync;
 
-use crate::epistemic::{EpistemicError, EpistemicResult};
+use crate::epistemic::{EpistemicError, EpistemicResult, EpistemicState};
 use crate::error::EngineError;
 use crate::fs_perm::{DIR_MODE_0700, ensure_dir_0700};
 use crate::ledger::ChainVerifyReport;
@@ -129,6 +129,8 @@ pub struct DoctorReport {
     pub permissions_ok: bool,
     pub segment_ok: bool,
     pub wal_ok: bool,
+    pub persisted_wal_bytes: u64,
+    pub pending_wal_bytes: u64,
     pub event_chain: ChainVerifyReport,
     pub projection_parity_ok: bool,
     pub redactor_self_test_ok: bool,
@@ -194,6 +196,8 @@ pub(crate) struct NativeDbInner {
     pub(crate) last_checkpoint_seq: AtomicU64,
     pub(crate) wal_recovery_truncated_bytes: AtomicU64,
     pub(crate) space_files_bytes_read: AtomicU64,
+    pub(crate) auto_ckpt_defer_depth: AtomicUsize,
+    pub(crate) auto_ckpt_deferred_pending: AtomicBool,
     pub(crate) xproc: CrossProcSync,
 }
 
@@ -292,6 +296,8 @@ impl NativeDb {
                 last_checkpoint_seq: AtomicU64::new(last_checkpoint_seq),
                 wal_recovery_truncated_bytes: AtomicU64::new(snap.trunc_bytes),
                 space_files_bytes_read: AtomicU64::new(0),
+                auto_ckpt_defer_depth: AtomicUsize::new(0),
+                auto_ckpt_deferred_pending: AtomicBool::new(false),
                 xproc,
             }),
         };
@@ -315,20 +321,33 @@ impl NativeDb {
     }
 
     pub fn set_durability(&self, mode: EngineDurabilityMode) -> EpistemicResult<()> {
-        self.inner.durability.store(mode as u8, Ordering::Release);
-        if let Ok(glog) = self.inner.global_seq.read() {
-            glog.set_durability(mode);
-        }
-        if let Ok(mut lw) = self.inner.legacy_wal.lock()
-            && let Some(ref mut w) = *lw
+        let _wg = self
+            .inner
+            .write_gate
+            .write()
+            .map_err(|_| lock_err("write_gate"))?;
+        let prev = self.inner.durability_mode();
+        if (prev == EngineDurabilityMode::BulkIngest || self.inner.wal_pending_bytes_total() > 0)
+            && mode != EngineDurabilityMode::BulkIngest
         {
-            w.set_sync_on_commit(mode == EngineDurabilityMode::StrictDurable);
+            let _ = self
+                .inner
+                .flush_pending_wal(mode == EngineDurabilityMode::StrictDurable)?;
         }
         if let Ok(shards) = self.inner.wal_shards.read() {
             for shard in shards.values() {
                 shard.set_durability(mode);
             }
         }
+        if let Ok(mut lw) = self.inner.legacy_wal.lock()
+            && let Some(ref mut w) = *lw
+        {
+            w.set_sync_on_commit(mode == EngineDurabilityMode::StrictDurable);
+        }
+        if let Ok(glog) = self.inner.global_seq.read() {
+            glog.set_durability(mode);
+        }
+        self.inner.durability.store(mode as u8, Ordering::Release);
         Ok(())
     }
 
@@ -341,21 +360,57 @@ impl NativeDb {
         self.set_durability(mode)
     }
 
+    pub fn flush_wal(&self) -> EpistemicResult<()> {
+        let _wg = self
+            .inner
+            .write_gate
+            .read()
+            .map_err(|_| lock_err("write_gate"))?;
+        let needs_ckpt = self.inner.flush_pending_wal(false)?;
+        if needs_ckpt && self.inner.auto_ckpt_defer_depth.load(Ordering::Acquire) > 0 {
+            self.inner
+                .auto_ckpt_deferred_pending
+                .store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub fn defer_auto_checkpoint(&self) -> AutoCheckpointDeferGuard<'_> {
+        self.inner
+            .auto_ckpt_defer_depth
+            .fetch_add(1, Ordering::AcqRel);
+        AutoCheckpointDeferGuard {
+            db: self,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn maybe_auto_checkpoint(
+        &self,
+        keep_events_space: Option<&str>,
+        needs_ckpt: bool,
+        forced_overflow: bool,
+    ) -> EpistemicResult<bool> {
+        if !needs_ckpt && !forced_overflow {
+            return Ok(false);
+        }
+        if !forced_overflow && self.inner.auto_ckpt_defer_depth.load(Ordering::Acquire) > 0 {
+            self.inner
+                .auto_ckpt_deferred_pending
+                .store(true, Ordering::Release);
+            return Ok(false);
+        }
+        let _ = self.checkpoint_compact_internal(keep_events_space, false)?;
+        Ok(true)
+    }
+
     pub fn sync_wal(&self) -> EpistemicResult<()> {
-        if let Ok(shards) = self.inner.wal_shards.read() {
-            for shard in shards.values() {
-                shard.flush_and_sync()?;
-            }
-        }
-        if let Ok(glog) = self.inner.global_seq.read() {
-            glog.sync()?;
-        }
-        if let Ok(mut lw) = self.inner.legacy_wal.lock()
-            && let Some(ref mut w) = *lw
-            && w.current_bytes() > 0
-        {
-            w.sync()?;
-        }
+        let _wg = self
+            .inner
+            .write_gate
+            .read()
+            .map_err(|_| lock_err("write_gate"))?;
+        let _ = self.inner.flush_pending_wal(true)?;
         Ok(())
     }
 
@@ -386,6 +441,16 @@ impl NativeDb {
     #[must_use]
     pub fn wal_bytes(&self) -> u64 {
         self.inner.wal_current_bytes_total()
+    }
+
+    #[must_use]
+    pub fn wal_persisted_bytes(&self) -> u64 {
+        self.inner.wal_persisted_bytes_total()
+    }
+
+    #[must_use]
+    pub fn wal_pending_bytes(&self) -> u64 {
+        self.inner.wal_pending_bytes_total()
     }
 
     #[must_use]
@@ -514,10 +579,121 @@ impl NativeDb {
         Ok(out)
     }
 
+    pub fn soa_meta_rebuild_count(&self) -> u64 {
+        soa_meta::soa_meta_rebuild_count()
+    }
+
+    /// Read-only access to a space's `EpistemicState` without triggering lazy
+    /// `SpaceSoaArena` metadata rebuilds (`ensure_meta_fresh` / `rebuild_from_arena`).
+    pub fn with_space_epistemic<R>(
+        &self,
+        space_id: &str,
+        f: impl FnOnce(&EpistemicState) -> R,
+    ) -> EpistemicResult<R> {
+        let sp = space_id.trim();
+        {
+            let _hot = self.inner.check_xproc_hot()?;
+            let dir = self.inner.directory.load();
+            if let Some(shard_arc) = dir.get(sp) {
+                let snap = shard_arc.load_read_snap();
+                if let Some(ref space) = *snap {
+                    return Ok(f(&space.epistemic));
+                }
+            }
+        }
+        let _xg = self.inner.enter_xproc_read()?;
+        let shard_arc = self
+            .inner
+            .get_shard(sp)?
+            .ok_or_else(|| EpistemicError::NotFound {
+                entity: "space",
+                id: sp.to_owned(),
+            })?;
+        {
+            let snap = shard_arc.load_read_snap();
+            if let Some(ref space) = *snap {
+                return Ok(f(&space.epistemic));
+            }
+        }
+        {
+            let shard = shard_arc.read_or_note_contention()?;
+            if let Some(space) = shard.state_ref() {
+                return Ok(f(&space.epistemic));
+            }
+        }
+        shard_arc.record_slow_path_hit();
+        let space_arc = {
+            let mut shard = shard_arc.write_lock()?;
+            if shard.state_ref().is_none() {
+                shard_arc.detach_for_mutation(&mut shard);
+                if !self.inner.ensure_shard_materialized(&mut shard)? {
+                    return Err(EpistemicError::NotFound {
+                        entity: "space",
+                        id: sp.to_owned(),
+                    });
+                }
+            }
+            shard
+                .state
+                .clone()
+                .ok_or_else(|| EpistemicError::NotFound {
+                    entity: "space",
+                    id: sp.to_owned(),
+                })?
+        };
+        Ok(f(&space_arc.epistemic))
+    }
+
     pub fn checkpoint_compact(&self) -> EpistemicResult<CheckpointReport> {
         let mut xg = self.inner.enter_xproc_write()?;
         let rep = self.checkpoint_compact_internal(None, true)?;
         xg.mark_mutated();
         Ok(rep)
+    }
+}
+
+pub struct AutoCheckpointDeferGuard<'a> {
+    db: &'a NativeDb,
+    finished: bool,
+}
+
+impl AutoCheckpointDeferGuard<'_> {
+    pub fn finish(mut self, keep_events_space: Option<&str>) -> EpistemicResult<bool> {
+        self.finished = true;
+        let prev = self
+            .db
+            .inner
+            .auto_ckpt_defer_depth
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev != 1 {
+            return Ok(false);
+        }
+        let was_pending = self
+            .db
+            .inner
+            .auto_ckpt_deferred_pending
+            .swap(false, Ordering::AcqRel);
+        let over_threshold = self.db.inner.wal_current_bytes_total()
+            >= self.db.inner.config.wal_checkpoint_threshold_bytes.max(1);
+        if was_pending || over_threshold {
+            let mut xg = self.db.inner.enter_xproc_write()?;
+            let _ = self
+                .db
+                .checkpoint_compact_internal(keep_events_space, false)?;
+            xg.mark_mutated();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+impl Drop for AutoCheckpointDeferGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.db
+                .inner
+                .auto_ckpt_defer_depth
+                .fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }

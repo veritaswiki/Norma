@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 
 use crate::compiler::parse_reference_date_iso;
-use crate::query_planner::{QueryIntent, classify_query_intent, strip_few_shot_wrapper};
+use crate::query_planner::{
+    QueryIntent, classify_query_intent, looks_like_code_or_legal_text, strip_few_shot_wrapper,
+    strip_quoted_segments,
+};
 
 #[cfg(test)]
 #[path = "subquery_decomposer_test.rs"]
@@ -279,58 +282,28 @@ fn has_first_person_user_cue(lower: &str) -> bool {
         })
 }
 
-fn detect_open_consultation(lower: &str, intent: QueryIntent) -> bool {
+fn detect_open_consultation(raw: &str, intent: QueryIntent) -> bool {
     if matches!(
         intent,
         QueryIntent::AbstentionCheck
             | QueryIntent::InContextClassification
             | QueryIntent::LongDocumentSummary
             | QueryIntent::TemporalReasoning
-    ) || !has_first_person_user_cue(lower)
+    ) || looks_like_code_or_legal_text(raw)
     {
         return false;
     }
-    const FACTUAL_BLOCKS: &[&str] = &[
-        "how many",
-        "how much",
-        "how often",
-        "when did",
-        "what date",
-        "what time",
-        "where did",
-        "how old",
-        "did i ",
-        "have i ever",
-        "what did i",
-        "which did i",
-        "who did i",
-        "what was ",
-        "what were ",
-    ];
-    if FACTUAL_BLOCKS.iter().any(|b| lower.contains(b)) {
+    let unq = strip_quoted_segments(raw);
+    let lower = unq.to_ascii_lowercase();
+    if !has_first_person_user_cue(&lower) {
         return false;
     }
-    const CONSULT_CUES: &[&str] = &[
-        "recommend",
-        "suggest",
-        "any advice",
-        "need some advice",
-        "any recommendations",
-        "any suggestions",
-        "what do you think",
-        "trying to decide",
-        "whether to ",
-        "why is my",
-        "ways to ",
-        "ideas for ",
-        "any ideas",
-        "what should i",
-        "which one",
-        "tips for ",
-        "help me choose",
-        "help me decide",
-    ];
-    CONSULT_CUES.iter().any(|cue| lower.contains(cue))
+    const FACTUAL_BLOCKS: &str = "how many|how much|how often|when did|what date|what time|where did|how old|did i |have i ever|what did i|which did i|who did i|what was |what were ";
+    if FACTUAL_BLOCKS.split('|').any(|b| lower.contains(b)) {
+        return false;
+    }
+    const CONSULT_CUES: &str = "recommend|suggest|any advice|need some advice|any recommendations|any suggestions|what do you think|trying to decide|whether to |ways to |ideas for |any ideas|what should i|tips for |help me choose|help me decide";
+    CONSULT_CUES.split('|').any(|cue| lower.contains(cue))
 }
 
 fn extract_negated_terms(lower: &str) -> Vec<String> {
@@ -603,7 +576,7 @@ pub fn decompose_subqueries(raw_query: &str, question_date: Option<&str>) -> Sub
     let eff_anchor =
         parse_reference_date_iso(question_date, None).or_else(|| embedded_date.clone());
     let negated = extract_negated_terms(&lower);
-    let is_consult = detect_open_consultation(&lower, intent);
+    let is_consult = detect_open_consultation(clean, intent);
 
     if let Some(legs) = try_decompose_multi_month(&lower, eff_anchor.as_deref()) {
         return make_plan(

@@ -312,14 +312,19 @@ impl NormaStore {
         let eng_cfg = NativeDbConfig {
             wal_checkpoint_threshold_bytes: match config.durability {
                 DurabilityMode::Full | DurabilityMode::StrictDurable => 256 * 1024,
-                DurabilityMode::Normal
-                | DurabilityMode::HostDurable
-                | DurabilityMode::BulkIngest => 2 * 1024 * 1024,
+                DurabilityMode::Normal | DurabilityMode::HostDurable => 2 * 1024 * 1024,
+                DurabilityMode::BulkIngest => 32 * 1024 * 1024,
+            },
+            wal_ring_file_bytes: match config.durability {
+                DurabilityMode::BulkIngest => 64 * 1024 * 1024,
+                DurabilityMode::Full
+                | DurabilityMode::StrictDurable
+                | DurabilityMode::Normal
+                | DurabilityMode::HostDurable => norma_engine::SPACE_WAL_DEFAULT_BYTES,
             },
             redact_mode: config.redact_mode,
             durability: config.durability.to_engine_mode(),
             bitemporal: config.bitemporal,
-            ..NativeDbConfig::default()
         };
         let db = Arc::new(NativeDb::open(&config.data_dir, eng_cfg)?);
         if db.total_spaces_count() == 0 && !config.data_dir.join(NMG1_SEGMENT_FILE).exists() {
@@ -540,5 +545,61 @@ impl NormaStore {
             space_id,
             req.known_prefix_hash.as_deref(),
         ))
+    }
+
+    pub fn soa_meta_rebuild_count(&self) -> u64 {
+        self.db.soa_meta_rebuild_count()
+    }
+
+    pub fn checkpoints_completed(&self) -> u64 {
+        self.db.stats().checkpoints_completed
+    }
+}
+
+#[cfg(test)]
+mod wave3_durability_config_tests {
+    use norma_engine::{SPACE_WAL_DEFAULT_BYTES, TempDirGuard};
+
+    use super::{DurabilityMode, NormaStore, StoreConfig};
+
+    #[test]
+    fn durability_modes_preserve_full_normal_and_map_bulk_ingest_32_64_mib() {
+        assert_eq!(
+            norma_engine::wal::WAL_CHECKPOINT_THRESHOLD_BYTES,
+            256 * 1024
+        );
+        assert_eq!(SPACE_WAL_DEFAULT_BYTES, 4 * 1024 * 1024);
+
+        let dir_full = TempDirGuard::new("wave3_cfg_full").expect("tempdir full");
+        let st_full = NormaStore::open(
+            StoreConfig::new(dir_full.path()).with_durability(DurabilityMode::Full),
+        )
+        .expect("open full");
+        assert_eq!(st_full.db.stats().wal_threshold_bytes, 256 * 1024);
+        assert_eq!(
+            st_full.db.stats().wal_threshold_bytes,
+            norma_engine::wal::WAL_CHECKPOINT_THRESHOLD_BYTES
+        );
+        drop(st_full);
+
+        let dir_norm = TempDirGuard::new("wave3_cfg_normal").expect("tempdir normal");
+        let st_norm = NormaStore::open(
+            StoreConfig::new(dir_norm.path()).with_durability(DurabilityMode::Normal),
+        )
+        .expect("open normal");
+        assert_eq!(st_norm.db.stats().wal_threshold_bytes, 2 * 1024 * 1024);
+        drop(st_norm);
+
+        let dir_bulk = TempDirGuard::new("wave3_cfg_bulk").expect("tempdir bulk");
+        let st_bulk = NormaStore::open(
+            StoreConfig::new(dir_bulk.path()).with_durability(DurabilityMode::BulkIngest),
+        )
+        .expect("open bulk");
+        assert_eq!(st_bulk.db.stats().wal_threshold_bytes, 32 * 1024 * 1024);
+        // Verify checkpoint_threshold <= safe_write_capacity(64 MiB).
+        assert!(
+            st_bulk.db.stats().wal_threshold_bytes
+                <= norma_engine::RingWal::safe_write_capacity_for_ring(64 * 1024 * 1024)
+        );
     }
 }

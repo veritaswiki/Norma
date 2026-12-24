@@ -543,14 +543,20 @@ impl SealedSoaSlab {
             for k in 0..chunk {
                 dl_buf[k] = dls.get(doc_ids[off + k] as usize).copied().unwrap_or(0);
             }
-            SimdKernels::bm25_score_batch_q16(
-                &tfs[off..off + chunk],
-                &dl_buf[..chunk],
-                avg_doc_len_q8,
-                idf_q8,
-                q_w,
-                &mut out[off..off + chunk],
-            );
+            if let (Some(tf_chunk), Some(dl_chunk), Some(out_chunk)) = (
+                tfs.get(off..off + chunk),
+                dl_buf.get(..chunk),
+                out.get_mut(off..off + chunk),
+            ) {
+                SimdKernels::bm25_score_batch_q16(
+                    tf_chunk,
+                    dl_chunk,
+                    avg_doc_len_q8,
+                    idf_q8,
+                    q_w,
+                    out_chunk,
+                );
+            }
             off += chunk;
         }
     }
@@ -561,7 +567,9 @@ fn write_bytes_col(dst: &mut [u8], meta: SlabSliceMeta, src: &[u8]) {
     let e = s + meta.byte_len as usize;
     if let Some(slot) = dst.get_mut(s..e) {
         let copy_len = slot.len().min(src.len());
-        slot[..copy_len].copy_from_slice(&src[..copy_len]);
+        if let (Some(dst_part), Some(src_part)) = (slot.get_mut(..copy_len), src.get(..copy_len)) {
+            dst_part.copy_from_slice(src_part);
+        }
     }
 }
 
@@ -620,8 +628,12 @@ fn write_span_col(dst: &mut [u8], meta: SlabSliceMeta, src: &[(u32, u32)]) {
     for (i, &(a, b)) in src.iter().enumerate() {
         let pos = s + i * 8;
         if let Some(slot) = dst.get_mut(pos..pos + 8) {
-            slot[0..4].copy_from_slice(&a.to_le_bytes());
-            slot[4..8].copy_from_slice(&b.to_le_bytes());
+            if let Some(lo) = slot.get_mut(0..4) {
+                lo.copy_from_slice(&a.to_le_bytes());
+            }
+            if let Some(hi) = slot.get_mut(4..8) {
+                hi.copy_from_slice(&b.to_le_bytes());
+            }
         }
     }
 }

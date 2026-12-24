@@ -124,8 +124,9 @@ pub fn run_g01() -> GateResult {
                     let step_count = rng.next_range(1, 4);
                     let mut steps = Vec::with_capacity(step_count);
                     for s in 0..step_count {
+                        let prefix: String = code.chars().take(28).collect();
                         steps.push(CompactStep {
-                            cmd: format!("step_{s}_{i}:{}", &code[..code.len().min(28)]),
+                            cmd: format!("step_{s}_{i}:{prefix}"),
                             expect: if s == 0 { Some("ok".to_string()) } else { None },
                         });
                     }

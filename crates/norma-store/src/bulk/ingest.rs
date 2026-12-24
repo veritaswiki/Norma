@@ -226,6 +226,7 @@ impl NormaStore {
         if items.is_empty() {
             return Ok(BulkIngestReport::default());
         }
+        let ckpt_guard = self.db.defer_auto_checkpoint();
         let started = Instant::now();
         let default_now = current_unix_ms();
         let mut report = BulkIngestReport::default();
@@ -480,8 +481,9 @@ impl NormaStore {
 
         self.apply_pending_edges(pending_edges, &mut report)?;
         self.record_bulk_global_events(ops_by_group, &mut report)?;
+        self.db.flush_wal()?;
+        let _ = ckpt_guard.finish(touched_spaces.last().map(String::as_str))?;
 
-        let _ = touched_spaces;
         let _ = self.db.bump_catalog_epoch();
         report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(report)

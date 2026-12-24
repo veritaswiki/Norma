@@ -1,11 +1,16 @@
 use norma_core::fxhash::{FxHashMap, FxHashSet};
-use norma_core::{Atom, AtomKind, hash_term_u64, lemmatize_english_token};
+use norma_core::query_planner::{looks_like_code_or_legal_text, strip_quoted_segments};
+use norma_core::{Atom, AtomKind, AtomValue, hash_term_u64, lemmatize_english_token};
 use norma_engine::epistemic::EpistemicState;
 use norma_engine::native_db::soa::SpaceSoaArena;
 use norma_lexicon::{LexemeSynRef, Nlx1Lexicon, RelKind, SynsetEdge};
 
 use crate::derived_cache_types::{DocId, SOA_FLAG_ACTIVE, clause_body_slice};
 
+#[path = "entity_state_cues.rs"]
+mod cues;
+
+use self::cues::{has_first_person_profile_cue, has_strong_preference_cue};
 use super::turn_role::{TurnRole, resolve_atom_role};
 
 const MAX_PROFILE_ENTRIES: usize = 512;
@@ -48,6 +53,14 @@ impl EntityStateTable {
     pub fn is_empty(&self) -> bool {
         self.user_self.is_empty()
     }
+
+    #[must_use]
+    pub(crate) fn entry_meta(&self, doc_id: DocId) -> Option<(bool, u64)> {
+        self.user_self
+            .iter()
+            .find(|e| e.doc_id == doc_id)
+            .map(|e| (e.has_strong_pref_cue, e.origin_seq))
+    }
 }
 
 fn strip_leading_meta(s: &str) -> &str {
@@ -74,70 +87,6 @@ fn is_profile_stopword(low: &str) -> bool {
         || STOPS.split_ascii_whitespace().any(|w| w == low)
 }
 
-fn has_first_person_profile_cue(lower: &str) -> bool {
-    const CUES: &[&str] = &[
-        "i'm ",
-        "i am ",
-        "i've ",
-        "i have ",
-        "my ",
-        "i love ",
-        "i prefer ",
-        "i enjoy ",
-        "i like ",
-        "i usually ",
-        "i always ",
-        "i never ",
-        "i use ",
-        "i own ",
-        "i work ",
-        "i live ",
-        "i play ",
-        "i bought ",
-        "i got ",
-        "i replaced ",
-        "i upgraded ",
-        "i attended ",
-        "i tried ",
-        "i recently ",
-        "i started ",
-        "i collect ",
-        "i avoid ",
-        "i don't like",
-        "i hate ",
-        "i'm trying",
-        "i'm looking",
-        "i'm planning",
-        "i'm considering",
-        "i'm interested",
-        "i'm experimenting",
-        "i'm learning",
-        "i'm allergic",
-    ];
-    CUES.iter().any(|c| lower.contains(c))
-}
-
-fn has_strong_preference_cue(lower: &str) -> bool {
-    const STRONG: &[&str] = &[
-        "i prefer",
-        "i love ",
-        "i enjoy",
-        "my favorite",
-        "i usually",
-        "i always",
-        "i never",
-        "i avoid",
-        "i don't like",
-        "i'm allergic",
-        "i hate ",
-        "i use ",
-        "i own ",
-        "i'm interested",
-        "i'm experimenting",
-    ];
-    STRONG.iter().any(|c| lower.contains(c))
-}
-
 fn has_explicit_profile_slot(atom: &Atom) -> bool {
     match &atom.kind {
         AtomKind::State { subject, slot, .. } => {
@@ -158,13 +107,33 @@ fn extract_content_words(lower: &str, max_words: usize) -> Vec<String> {
     let mut out = Vec::with_capacity(max_words.min(24));
     for raw in lower.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') {
         let tok = raw.trim_matches(['-', '_']);
-        if tok.len() < 3 || is_profile_stopword(tok) {
-            continue;
-        }
-        if !out.iter().any(|w| w == tok) {
-            out.push(tok.to_owned());
-            if out.len() >= max_words {
-                break;
+        if tok.is_ascii() {
+            if tok.len() < 3 || is_profile_stopword(tok) {
+                continue;
+            }
+            if !out.iter().any(|w| w == tok) {
+                out.push(tok.to_owned());
+                if out.len() >= max_words {
+                    break;
+                }
+            }
+        } else {
+            let chars: Vec<char> = tok.chars().collect();
+            if chars.len() < 2 {
+                continue;
+            }
+            for win in chars.windows(2) {
+                let mut bg = String::with_capacity(8);
+                if let (Some(&c0), Some(&c1)) = (win.first(), win.get(1)) {
+                    bg.push(c0);
+                    bg.push(c1);
+                }
+                if !bg.is_empty() && !out.iter().any(|w| w == &bg) {
+                    out.push(bg);
+                    if out.len() >= max_words {
+                        return out;
+                    }
+                }
             }
         }
     }
@@ -372,17 +341,26 @@ pub(crate) fn build_entity_state_table_with_lexicon(
         if matches!(role, TurnRole::Assistant) {
             continue;
         }
-        let body = strip_leading_meta(clause_body_slice(soa.clause_str(doc_id)));
-        if body.len() < 20 {
+        let body = match &atom.kind {
+            AtomKind::State {
+                value: AtomValue::Literal(s) | AtomValue::Sym(s),
+                ..
+            } => strip_leading_meta(s.as_str()),
+            _ => strip_leading_meta(clause_body_slice(soa.clause_str(doc_id))),
+        };
+        let min_len = if body.is_ascii() { 20 } else { 12 };
+        if body.len() < min_len || looks_like_code_or_legal_text(body) {
             continue;
         }
-        let lower = body.to_ascii_lowercase();
+        let unquoted = strip_quoted_segments(body);
+        let unquoted_trim = unquoted.trim();
+        let lower = unquoted_trim.to_ascii_lowercase();
         let explicit_slot = has_explicit_profile_slot(atom);
-        let fp_cue = has_first_person_profile_cue(&lower);
+        let fp_cue = has_first_person_profile_cue(&lower, unquoted_trim);
         if !explicit_slot && !fp_cue {
             continue;
         }
-        let words = extract_content_words(&lower, MAX_ENTRY_TERMS);
+        let words = extract_content_words(&body.to_ascii_lowercase(), MAX_ENTRY_TERMS);
         let terms = extract_hashed_terms(&words, MAX_ENTRY_TERMS);
         if terms.is_empty() {
             continue;
@@ -397,7 +375,7 @@ pub(crate) fn build_entity_state_table_with_lexicon(
             terms: terms.into_boxed_slice(),
             syn_0: syn_0.into_boxed_slice(),
             syn_1: syn_1.into_boxed_slice(),
-            has_strong_pref_cue: explicit_slot || has_strong_preference_cue(&lower),
+            has_strong_pref_cue: explicit_slot || has_strong_preference_cue(&lower, unquoted_trim),
             origin_seq: soa.origin_seq(idx),
         });
     }
@@ -560,6 +538,30 @@ pub(crate) fn query_entity_state_table_with_lexicon(
         .into_iter()
         .take(max_hits)
         .map(|(sc, _, d)| (d, sc))
+        .collect()
+}
+
+pub(crate) fn top_recent_profile_entries(
+    table: &EntityStateTable,
+    max_hits: usize,
+) -> Vec<(DocId, bool, u64)> {
+    if table.user_self.is_empty() || max_hits == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(bool, u64, DocId)> = table
+        .user_self
+        .iter()
+        .map(|e| (e.has_strong_pref_cue, e.origin_seq, e.doc_id))
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked
+        .into_iter()
+        .take(max_hits)
+        .map(|(strong, seq, doc_id)| (doc_id, strong, seq))
         .collect()
 }
 

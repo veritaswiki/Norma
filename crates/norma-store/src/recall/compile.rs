@@ -580,9 +580,11 @@ impl NormaStore {
                     &bitemp_outcome.delta_header_lines,
                     primary_delta_replace,
                 );
-                bitemp_outcome
-                    .delta_header_lines
-                    .extend(d2_anchors.header_lines);
+                if d2_anchors.profile_lines_injected > 0 || !d2_anchors.header_lines.is_empty() {
+                    bitemp_outcome
+                        .delta_header_lines
+                        .extend(d2_anchors.header_lines);
+                }
                 bitemp_outcome
                     .authoritative_tail_lines
                     .extend(d2_anchors.tail_lines);

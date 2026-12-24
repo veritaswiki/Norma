@@ -9,15 +9,23 @@ use crate::tokenize::{tokenize_document, tokenize_query};
 
 #[path = "query_planner_cues.rs"]
 mod cues;
+#[path = "query_planner_preference_cues.rs"]
+mod preference_cues;
 #[cfg(test)]
 #[path = "query_planner_test.rs"]
 mod tests;
+#[path = "query_planner_text_guards.rs"]
+mod text_guards;
 
 use cues::truncate_to_token_budget;
 pub use cues::{
     extract_mcq_option_facets, has_narrative_mcq_cues, has_relational_hop_cues,
     strip_few_shot_wrapper,
 };
+pub use preference_cues::{
+    has_evolution_reason_cues, has_open_preference_advisory_cues, has_preference_query_cues,
+};
+pub use text_guards::{looks_like_code_or_legal_text, strip_quoted_segments};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QueryIntent {

@@ -16,7 +16,7 @@ use crate::firewall::{ServerMetrics, inspect_ingress_text, scrub_egress_json, sc
 use crate::mcp_dispatch::{
     JSONRPC_FORBIDDEN, JSONRPC_SECRET_REJECTED, MAX_DEREF_HANDLES, McpDispatcher, current_unix_ms,
 };
-use crate::service::batch::MAX_ASSERT_BATCH_ITEMS;
+use crate::service::batch::MAX_UDS_ASSERT_BATCH_ITEMS;
 use crate::service::uds_ops::{run_assert_batch_op, run_compile_op, run_deref_op, run_status_op};
 use crate::service::{NormaService, ServiceError};
 use crate::stdio::{StdioConfig, run_stdio_io};
@@ -665,7 +665,7 @@ fn f16_oversized_frame_batch_and_deref_handle_bounds_rejected() {
 
     assert_eq!(MAX_UDS_FRAME_BYTES, 16 * 1024 * 1024);
 
-    let too_many_items: Vec<JsonValue> = (0..=MAX_ASSERT_BATCH_ITEMS)
+    let too_many_items: Vec<JsonValue> = (0..=MAX_UDS_ASSERT_BATCH_ITEMS)
         .map(|i| {
             json_obj!({
                 "kind": "state",

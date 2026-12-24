@@ -335,9 +335,13 @@ impl NormaStore {
         } else if doc_count <= 64 {
             doc_count.max(limit)
         } else if matches!(intent, QueryIntent::SingleFact) && !is_user_q && !is_mcq {
-            limit.max(8)
+            if doc_count > 256 {
+                limit.saturating_mul(2).clamp(32, 512)
+            } else {
+                limit.max(8)
+            }
         } else {
-            keep.max(32)
+            keep.clamp(32, 512)
         };
         let mut bmp_scores_local = Vec::with_capacity(bmp_top_k.min(64));
         if !sym_terms.is_empty() || !active_syms.is_empty() {
@@ -422,7 +426,7 @@ impl NormaStore {
                     .is_some_and(|p| p.is_open_consultation))
                 || (d2_cfg.enabled
                     && d2_cfg.enable_intent_and_profile_gate
-                    && eff_query.len() >= 16
+                    && eff_query.len() >= 9
                     && super::decision_eval::has_preference_cue_fast(eff_query)));
         let cached_profile_tbl = if need_profile_table {
             let owned_sc;

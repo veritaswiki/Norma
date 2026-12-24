@@ -186,7 +186,13 @@ fn assert_batch_opt_in_consolidate_is_off_by_default_and_active_when_enabled() {
         }]
     });
     let _ = svc
-        .run_assert_batch(bare_req, "test", "agent", "sess-bare")
+        .run_assert_batch(
+            bare_req,
+            "test",
+            "agent",
+            "sess-bare",
+            MAX_ASSERT_BATCH_ITEMS,
+        )
         .expect("bare batch");
     let bare_rec = store
         .recall(&RecallRequest::new(
@@ -214,7 +220,7 @@ fn assert_batch_opt_in_consolidate_is_off_by_default_and_active_when_enabled() {
         }]
     });
     let _ = svc
-        .run_assert_batch(opt_req, "test", "agent", "sess-opt")
+        .run_assert_batch(opt_req, "test", "agent", "sess-opt", MAX_ASSERT_BATCH_ITEMS)
         .expect("opt-in batch");
     let opt_rec = store
         .recall(&RecallRequest::new(
@@ -411,6 +417,202 @@ fn mcp_assert_batch_canonicalize_dialogue_prevents_cross_space_bypass_and_enforc
                 .and_then(JsonValue::as_bool)
                 == Some(true),
         "expanded batch exceeding MAX_ASSERT_BATCH_ITEMS must be rejected: {resp4:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn uds_assert_batch_allows_8192_within_16mib_frame_while_mcp_keeps_2048() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use norma_core::to_json_string;
+    use norma_store::{DurabilityMode, NormaStore, StoreConfig};
+
+    use super::{MAX_UDS_ASSERT_BATCH_ITEMS, parse_assert_batch_items_with_limit};
+    use crate::auth_policy::CallerContext;
+    use crate::mcp_dispatch::McpDispatcher;
+    use crate::service::uds_ops::run_assert_batch_op;
+    use crate::uds::{
+        MAX_UDS_FRAME_BYTES, Nrm2Header, STATUS_OK, STATUS_PAYLOAD_TOO_LARGE, UDS_IO_TIMEOUT,
+        UdsConfig, UdsOpcode, read_nrm2_frame, spawn_uds, write_nrm2_frame,
+    };
+
+    assert_eq!(MAX_ASSERT_BATCH_ITEMS, 2_048);
+    assert_eq!(MAX_UDS_ASSERT_BATCH_ITEMS, 8_192);
+    assert_eq!(MAX_UDS_FRAME_BYTES, 16 * 1024 * 1024);
+
+    let dir = std::env::temp_dir().join(format!(
+        "norma_uds_batch_8192_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let store = Arc::new(
+        NormaStore::open(StoreConfig::new(&dir).with_durability(DurabilityMode::BulkIngest))
+            .expect("open store"),
+    );
+
+    // 1. MCP strictly keeps 2,048 item limit (2,049 must be rejected).
+    let mcp_over: Vec<JsonValue> = (0..=MAX_ASSERT_BATCH_ITEMS)
+        .map(|i| {
+            json_obj!({
+                "kind": "state",
+                "subject": (format!("mcp_{i}")),
+                "slot": "v",
+                "value": "x"
+            })
+        })
+        .collect();
+    let dispatcher = McpDispatcher::new(Arc::clone(&store));
+    let mcp_req = json_obj!({
+        "jsonrpc": "2.0",
+        "id": 1i64,
+        "method": "tools/call",
+        "params": {
+            "name": "mem_assert_batch",
+            "arguments": {
+                "space_id": "uds-cap",
+                "items": (JsonValue::Array(mcp_over))
+            }
+        }
+    });
+    let mcp_resp = dispatcher
+        .handle_json_rpc_with_caller(
+            mcp_req,
+            "mcp",
+            "agent",
+            "s1",
+            &CallerContext::local_admin(),
+            None,
+        )
+        .expect("mcp rpc");
+    assert!(
+        mcp_resp.get("error").is_some()
+            || mcp_resp
+                .pointer("/result/isError")
+                .and_then(JsonValue::as_bool)
+                == Some(true),
+        "MCP mem_assert_batch must keep 2,048 cap: {mcp_resp:?}"
+    );
+
+    // 2. UDS accepts 8,192 items within 16 MiB frame and stays memory-bounded.
+    let read_rss_kib = || -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| {
+            let rest = line.strip_prefix("VmRSS:")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })
+    };
+    let rss_before_kib = read_rss_kib();
+
+    let uds_ok_items: Vec<JsonValue> = (0..MAX_UDS_ASSERT_BATCH_ITEMS)
+        .map(|i| {
+            json_obj!({
+                "kind": "state",
+                "subject": (format!("uds_{i:05}")),
+                "slot": "k",
+                "value": (format!("val_{i:05}"))
+            })
+        })
+        .collect();
+    let uds_ok_body = to_json_string(&json_obj!({
+        "space_id": "uds-cap",
+        "items": (JsonValue::Array(uds_ok_items))
+    }));
+    assert!(
+        uds_ok_body.len() < MAX_UDS_FRAME_BYTES,
+        "8192-item JSON frame ({} bytes) must fit within 16 MiB frame ceiling",
+        uds_ok_body.len()
+    );
+
+    let sock_path = dir.join("norma.sock");
+    let handle = spawn_uds(Arc::clone(&store), UdsConfig::new(&sock_path)).expect("spawn_uds");
+    let mut s = UnixStream::connect(&sock_path).expect("connect uds");
+    let _ = s.set_read_timeout(Some(UDS_IO_TIMEOUT));
+    let _ = s.set_write_timeout(Some(UDS_IO_TIMEOUT));
+    write_nrm2_frame(
+        &mut s,
+        UdsOpcode::AssertBatch as u16,
+        0,
+        0,
+        10,
+        uds_ok_body.as_bytes(),
+    )
+    .expect("write 8192-item uds frame");
+    let (hdr, resp_bytes) = read_nrm2_frame(&mut s, MAX_UDS_FRAME_BYTES)
+        .expect("read 8192-item uds resp")
+        .expect("resp frame");
+    assert_eq!(hdr.status_code, STATUS_OK);
+    let resp_json = norma_core::parse_json_slice(&resp_bytes).expect("parse resp json");
+    assert_eq!(
+        resp_json["atoms_inserted"].as_u64(),
+        Some(MAX_UDS_ASSERT_BATCH_ITEMS as u64)
+    );
+    drop(uds_ok_body);
+    if let (Some(before), Some(after)) = (rss_before_kib, read_rss_kib()) {
+        let delta_mib = after.saturating_sub(before) / 1024;
+        assert!(
+            delta_mib < 256,
+            "8192-item UDS batch RSS delta ({delta_mib} MiB) exceeded 256 MiB ceiling"
+        );
+    }
+
+    // 3. UDS rejects frame exceeding 16 MiB ceiling with 413 Payload Too Large.
+    let hdr_too_big = Nrm2Header::new(
+        UdsOpcode::AssertBatch as u16,
+        0,
+        0,
+        u32::try_from(MAX_UDS_FRAME_BYTES + 1).expect("u32 len"),
+        11,
+    );
+    s.write_all(&hdr_too_big.encode()).expect("write big hdr");
+    s.flush().expect("flush big hdr");
+    let (hdr_413, _) = read_nrm2_frame(&mut s, MAX_UDS_FRAME_BYTES)
+        .expect("read 413")
+        .expect("413 frame");
+    assert_eq!(hdr_413.status_code, STATUS_PAYLOAD_TOO_LARGE);
+    drop(s);
+    handle.shutdown().expect("shutdown uds");
+
+    // 4. UDS rejects 8,193 items (> MAX_UDS_ASSERT_BATCH_ITEMS).
+    let uds_over: Vec<JsonValue> = (0..=MAX_UDS_ASSERT_BATCH_ITEMS)
+        .map(|i| {
+            json_obj!({
+                "kind": "state",
+                "subject": (format!("over_{i}")),
+                "slot": "k",
+                "value": "v"
+            })
+        })
+        .collect();
+    let uds_over_val = json_obj!({
+        "space_id": "uds-cap",
+        "items": (JsonValue::Array(uds_over))
+    });
+    assert!(
+        parse_assert_batch_items_with_limit(
+            uds_over_val.clone(),
+            "uds",
+            "batch_api",
+            "uds_batch",
+            MAX_UDS_ASSERT_BATCH_ITEMS
+        )
+        .is_err()
+    );
+    let uds_over_raw = to_json_string(&uds_over_val);
+    assert!(
+        run_assert_batch_op(
+            &store,
+            &CallerContext::local_admin(),
+            None,
+            uds_over_raw.as_bytes()
+        )
+        .is_err()
     );
 
     let _ = std::fs::remove_dir_all(&dir);

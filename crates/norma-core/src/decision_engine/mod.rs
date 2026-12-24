@@ -6,7 +6,10 @@ pub mod rules;
 #[path = "decision_engine_test.rs"]
 mod decision_engine_test;
 
-use crate::query_planner::{QueryIntent, classify_query_intent};
+use crate::query_planner::{
+    QueryIntent, classify_query_intent, has_evolution_reason_cues,
+    has_open_preference_advisory_cues, has_preference_query_cues,
+};
 
 pub use evaluator::{
     DecisionContext, DecisionEngine, evaluate_choice_options, evaluate_noul_logit,
@@ -353,6 +356,8 @@ impl DecisionBatchOutput {
 pub struct QueryRoutingSignals {
     pub planner_intent: Option<QueryIntent>,
     pub has_preference_cue: bool,
+    pub has_open_advisory_cue: bool,
+    pub has_evolution_reason_cue: bool,
     pub has_abstention_cue: bool,
     pub has_temporal_cue: bool,
     pub has_multi_session_cue: bool,
@@ -378,20 +383,12 @@ impl QueryRoutingSignals {
                 query,
                 "did i ever mention|is there any mention|have i mentioned|if not mentioned|有没有提到|是否提到",
             );
-        let has_first_person = contains_pipe_padded_icase(
-            query,
-            " i | my | me | mine | i'm | i've | i'd | for me| suit me|适合我|我喜欢|我偏好|我的",
-        );
-        let has_direct_rec = contains_pipe_icase(
-            query,
-            "recommend|recommendation|recommendations|suggest|what should i|which should i|help me choose|推荐|建议",
-        );
-        let has_pref_topic =
-            contains_pipe_icase(query, "prefer|preference|favorite|favourite|allerg");
-        let has_third_person_aux = contains_pipe_padded_icase(query, " does | his | her | their ")
-            || has_third_person_for_target(query);
-        let has_preference_cue = (has_first_person && has_pref_topic)
-            || (has_direct_rec && (!has_third_person_aux || has_first_person));
+        let has_open_advisory_cue = !has_abstention_cue && has_open_preference_advisory_cues(query);
+        let has_evolution_reason_cue = !has_abstention_cue && has_evolution_reason_cues(query);
+        let has_preference_cue = !has_abstention_cue
+            && (has_open_advisory_cue
+                || has_evolution_reason_cue
+                || has_preference_query_cues(query));
         let has_temporal_cue = intent == QueryIntent::TemporalReasoning
             || contains_pipe_icase(
                 query,
@@ -410,6 +407,8 @@ impl QueryRoutingSignals {
         Self {
             planner_intent: Some(intent),
             has_preference_cue,
+            has_open_advisory_cue,
+            has_evolution_reason_cue,
             has_abstention_cue,
             has_temporal_cue,
             has_multi_session_cue,
@@ -421,53 +420,6 @@ impl QueryRoutingSignals {
             query_leg_count: 1,
         }
     }
-}
-
-fn has_third_person_for_target(query: &str) -> bool {
-    let bytes = query.as_bytes();
-    let mut i = 0usize;
-    while i + 4 <= bytes.len() {
-        let boundary_ok = i == 0 || bytes.get(i - 1).is_some_and(|b| !b.is_ascii_alphanumeric());
-        let is_for = bytes
-            .get(i..i + 3)
-            .is_some_and(|w| w.eq_ignore_ascii_case(b"for"))
-            && bytes.get(i + 3).is_some_and(u8::is_ascii_whitespace);
-        if boundary_ok && is_for {
-            let mut ws = i + 4;
-            while bytes.get(ws).is_some_and(u8::is_ascii_whitespace) {
-                ws += 1;
-            }
-            let mut we = ws;
-            while bytes.get(we).is_some_and(u8::is_ascii_alphanumeric) {
-                we += 1;
-            }
-            if let Some(word) = query.get(ws..we)
-                && !word.is_empty()
-            {
-                let third_pron = word.eq_ignore_ascii_case("him")
-                    || word.eq_ignore_ascii_case("her")
-                    || word.eq_ignore_ascii_case("them");
-                if third_pron {
-                    return true;
-                }
-                let starts_upper = word.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
-                let generic_non_person = word.eq_ignore_ascii_case("i")
-                    || word.eq_ignore_ascii_case("the")
-                    || word.eq_ignore_ascii_case("a")
-                    || word.eq_ignore_ascii_case("an")
-                    || word.eq_ignore_ascii_case("my")
-                    || word.eq_ignore_ascii_case("me")
-                    || word.eq_ignore_ascii_case("our")
-                    || word.eq_ignore_ascii_case("us")
-                    || word.eq_ignore_ascii_case("your");
-                if starts_upper && !generic_non_person {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
 }
 
 fn contains_ascii_icase(raw: &str, pat: &str) -> bool {
@@ -482,54 +434,11 @@ fn contains_ascii_icase(raw: &str, pat: &str) -> bool {
             .any(|w| w.eq_ignore_ascii_case(pat_b))
 }
 
-fn contains_ascii_padded_icase(raw: &str, pat: &str) -> bool {
-    let raw_b = raw.as_bytes();
-    let pat_b = pat.as_bytes();
-    let plen = pat_b.len();
-    if plen == 0 {
-        return true;
-    }
-    let vlen = raw_b.len().saturating_add(2);
-    if plen > vlen {
-        return false;
-    }
-    for start in 0..=(vlen - plen) {
-        let mut matched = true;
-        for (idx, &pb) in pat_b.iter().enumerate() {
-            let vpos = start + idx;
-            let rb = if vpos == 0 || vpos == raw_b.len() + 1 {
-                b' '
-            } else {
-                raw_b.get(vpos - 1).copied().unwrap_or(0)
-            };
-            if !rb.eq_ignore_ascii_case(&pb) {
-                matched = false;
-                break;
-            }
-        }
-        if matched {
-            return true;
-        }
-    }
-    false
-}
-
 pub(crate) fn contains_pipe_icase(raw: &str, pipe_list: &str) -> bool {
     pipe_list.split('|').any(|t| {
         !t.is_empty()
             && if t.is_ascii() {
                 contains_ascii_icase(raw, t)
-            } else {
-                raw.contains(t)
-            }
-    })
-}
-
-fn contains_pipe_padded_icase(raw: &str, pipe_list: &str) -> bool {
-    pipe_list.split('|').any(|t| {
-        !t.is_empty()
-            && if t.is_ascii() {
-                contains_ascii_padded_icase(raw, t)
             } else {
                 raw.contains(t)
             }

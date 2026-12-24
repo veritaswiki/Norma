@@ -61,3 +61,14 @@ fn embed_spi_client_is_permanently_disabled_and_never_calls_vectors() {
     assert!(client.embed_texts(&["hello"]).is_none());
     assert_eq!(RecallMode::Hybrid.as_str(), "deterministic-fallback");
 }
+
+#[test]
+fn embed_spi_config_debug_redacts_api_key() {
+    let secret = "sk-embed-synthetic-9f8e7d6c";
+    let cfg = EmbedSpiConfig::from_url("http://127.0.0.1:18082", "mock", 50)
+        .expect("cfg")
+        .with_api_key(Some(secret.to_string()));
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains(secret), "raw api_key leaked in Debug: {dbg}");
+    assert!(dbg.contains("[REDACTED]"), "missing [REDACTED]: {dbg}");
+}

@@ -114,8 +114,8 @@ engine_json_struct!(CheckpointReport, "CheckpointReport" {
     checkpoint_seq, spaces_written, segment_bytes, blobs_bytes, merkle_root, wal_bytes_reclaimed
 });
 engine_json_struct!(DoctorReport, "DoctorReport" {
-    healthy, permissions_ok, segment_ok, wal_ok, event_chain, projection_parity_ok,
-    redactor_self_test_ok, issues
+    healthy, permissions_ok, segment_ok, wal_ok, persisted_wal_bytes, pending_wal_bytes,
+    event_chain, projection_parity_ok, redactor_self_test_ok, issues
 });
 engine_json_struct!(NativeDbStats, "NativeDbStats" {
     total_spaces, materialized_spaces, wal_bytes, wal_threshold_bytes, last_checkpoint_seq,

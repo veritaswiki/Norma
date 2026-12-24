@@ -93,28 +93,37 @@ impl GlobalSeqStub {
 
     fn encode_prefix(&self) -> [u8; 72] {
         let mut out = [0u8; 72];
-        out[0..4].copy_from_slice(&self.magic);
-        out[4..6].copy_from_slice(&self.version.to_le_bytes());
-        out[6..8].copy_from_slice(&self.op_kind.to_le_bytes());
-        out[8..16].copy_from_slice(&self.global_seq.to_le_bytes());
-        out[16..24].copy_from_slice(&self.space_hash.to_le_bytes());
-        out[24..32].copy_from_slice(&self.space_wal_seq.to_le_bytes());
-        out[32..40].copy_from_slice(&self.timestamp_ms.to_le_bytes());
-        out[40..72].copy_from_slice(&self.payload_blake3);
+        let mut put = |range: std::ops::Range<usize>, src: &[u8]| {
+            if let Some(dst) = out.get_mut(range) {
+                dst.copy_from_slice(src);
+            }
+        };
+        put(0..4, &self.magic);
+        put(4..6, &self.version.to_le_bytes());
+        put(6..8, &self.op_kind.to_le_bytes());
+        put(8..16, &self.global_seq.to_le_bytes());
+        put(16..24, &self.space_hash.to_le_bytes());
+        put(24..32, &self.space_wal_seq.to_le_bytes());
+        put(32..40, &self.timestamp_ms.to_le_bytes());
+        put(40..72, &self.payload_blake3);
         out
     }
 
     #[must_use]
     pub fn to_bytes(&self) -> [u8; GLOBAL_SEQ_STUB_BYTES] {
         let mut out = [0u8; GLOBAL_SEQ_STUB_BYTES];
-        out[0..72].copy_from_slice(&self.encode_prefix());
-        out[72..80].copy_from_slice(&self.stub_blake3_8);
+        if let Some(dst) = out.get_mut(0..72) {
+            dst.copy_from_slice(&self.encode_prefix());
+        }
+        if let Some(dst) = out.get_mut(72..80) {
+            dst.copy_from_slice(&self.stub_blake3_8);
+        }
         out
     }
 
     #[must_use]
     pub fn from_bytes(raw: &[u8; GLOBAL_SEQ_STUB_BYTES]) -> Option<Self> {
-        if raw[0..4] != GLOBAL_SEQ_MAGIC {
+        if raw.get(0..4) != Some(GLOBAL_SEQ_MAGIC.as_slice()) {
             return None;
         }
         let version = u16::from_le_bytes([raw[4], raw[5]]);
@@ -122,15 +131,13 @@ impl GlobalSeqStub {
             return None;
         }
         let op_kind = u16::from_le_bytes([raw[6], raw[7]]);
-        let global_seq = u64::from_le_bytes(raw[8..16].try_into().ok()?);
-        let space_hash = u64::from_le_bytes(raw[16..24].try_into().ok()?);
-        let space_wal_seq = u64::from_le_bytes(raw[24..32].try_into().ok()?);
-        let timestamp_ms = u64::from_le_bytes(raw[32..40].try_into().ok()?);
-        let mut payload_blake3 = [0u8; 32];
-        payload_blake3.copy_from_slice(&raw[40..72]);
-        let mut stub_blake3_8 = [0u8; 8];
-        stub_blake3_8.copy_from_slice(&raw[72..80]);
-        let h = blake3::hash(&raw[0..72]);
+        let global_seq = u64::from_le_bytes(raw.get(8..16)?.try_into().ok()?);
+        let space_hash = u64::from_le_bytes(raw.get(16..24)?.try_into().ok()?);
+        let space_wal_seq = u64::from_le_bytes(raw.get(24..32)?.try_into().ok()?);
+        let timestamp_ms = u64::from_le_bytes(raw.get(32..40)?.try_into().ok()?);
+        let payload_blake3: [u8; 32] = raw.get(40..72)?.try_into().ok()?;
+        let stub_blake3_8: [u8; 8] = raw.get(72..80)?.try_into().ok()?;
+        let h = blake3::hash(raw.get(0..72)?);
         if h.as_bytes().get(..8) != Some(stub_blake3_8.as_slice()) {
             return None;
         }
@@ -149,7 +156,7 @@ impl GlobalSeqStub {
 }
 
 struct GlobalSeqQueue {
-    pending: Vec<[u8; GLOBAL_SEQ_STUB_BYTES]>,
+    pending: Vec<(u64, [u8; GLOBAL_SEQ_STUB_BYTES])>,
     flushing: bool,
     next_batch_id: u64,
     last_done_batch: u64,
@@ -169,6 +176,7 @@ pub struct GlobalSeqLog {
     durability: AtomicU8,
     inflight: AtomicUsize,
     current_bytes: AtomicU64,
+    pending_bytes: AtomicU64,
     queue: Mutex<GlobalSeqQueue>,
     cv: Condvar,
     file: Mutex<GlobalSeqFile>,
@@ -222,7 +230,8 @@ impl GlobalSeqLog {
             ticket: AtomicU64::new(max_ticket),
             durability: AtomicU8::new(mode.to_u8()),
             inflight: AtomicUsize::new(0),
-            current_bytes: AtomicU64::new(len.max(write_pos)),
+            current_bytes: AtomicU64::new(write_pos),
+            pending_bytes: AtomicU64::new(0),
             queue: Mutex::new(GlobalSeqQueue {
                 pending: Vec::with_capacity(64),
                 flushing: false,
@@ -244,6 +253,10 @@ impl GlobalSeqLog {
         self.current_bytes.load(Ordering::Acquire)
     }
 
+    pub fn pending_bytes(&self) -> u64 {
+        self.pending_bytes.load(Ordering::Acquire)
+    }
+
     pub fn set_durability(&self, mode: EngineDurabilityMode) {
         self.durability.store(mode.to_u8(), Ordering::Release);
     }
@@ -257,25 +270,63 @@ impl GlobalSeqLog {
     }
 
     pub fn append_stub(&self, stub: GlobalSeqStub) -> EpistemicResult<()> {
+        self.append_stub_with_preflush(stub, |_| Ok(()))
+    }
+
+    pub fn append_stub_with_preflush<F>(
+        &self,
+        stub: GlobalSeqStub,
+        preflush: F,
+    ) -> EpistemicResult<()>
+    where
+        F: FnOnce(&[u64]) -> EpistemicResult<()>,
+    {
+        let space_hash = stub.space_hash;
         let bytes = stub.to_bytes();
         let mode = EngineDurabilityMode::from_u8(self.durability.load(Ordering::Acquire));
         match mode {
-            EngineDurabilityMode::HostDurable => self.write_batch(&[bytes], false),
+            EngineDurabilityMode::HostDurable => {
+                if self.pending_bytes.load(Ordering::Acquire) > 0 {
+                    let items = {
+                        let mut q = self
+                            .queue
+                            .lock()
+                            .map_err(|_| EngineError::Codec("gseq queue lock".into()))?;
+                        while q.flushing {
+                            q = self
+                                .cv
+                                .wait(q)
+                                .map_err(|_| EngineError::Codec("gseq cv lock".into()))?;
+                        }
+                        q.pending.push((space_hash, bytes));
+                        self.pending_bytes
+                            .fetch_add(GLOBAL_SEQ_STUB_BYTES as u64, Ordering::AcqRel);
+                        q.flushing = true;
+                        std::mem::take(&mut q.pending)
+                    };
+                    return self.flush_taken_batch(items, false, preflush);
+                }
+                preflush(&[space_hash])?;
+                self.write_batch(&[bytes], false)
+            }
             EngineDurabilityMode::BulkIngest => {
                 let batch = {
                     let mut q = self
                         .queue
                         .lock()
                         .map_err(|_| EngineError::Codec("gseq queue lock".into()))?;
-                    q.pending.push(bytes);
-                    if q.pending.len() >= 64 {
+                    q.pending.push((space_hash, bytes));
+                    self.pending_bytes
+                        .fetch_add(GLOBAL_SEQ_STUB_BYTES as u64, Ordering::AcqRel);
+                    if q.pending.len() >= 64 && !q.flushing {
+                        q.flushing = true;
                         Some(std::mem::take(&mut q.pending))
                     } else {
                         None
                     }
                 };
                 if let Some(items) = batch {
-                    self.write_batch(&items, false)?;
+                    return self.flush_taken_batch(items, false, preflush);
                 }
                 Ok(())
             }
@@ -292,7 +343,8 @@ impl GlobalSeqLog {
                     let batch_id = q.next_batch_id;
                     q.next_batch_id = q.next_batch_id.saturating_add(1);
                     drop(q);
-                    let res = self.write_batch(&[bytes], true);
+                    let res =
+                        preflush(&[space_hash]).and_then(|()| self.write_batch(&[bytes], true));
                     let mut q2 = self
                         .queue
                         .lock()
@@ -304,9 +356,12 @@ impl GlobalSeqLog {
                     return res;
                 }
                 let my_batch = q.next_batch_id;
-                q.pending.push(bytes);
+                q.pending.push((space_hash, bytes));
+                self.pending_bytes
+                    .fetch_add(GLOBAL_SEQ_STUB_BYTES as u64, Ordering::AcqRel);
                 let count = q.completed.entry(my_batch).or_insert(0);
                 *count = count.saturating_add(1);
+                let mut preflush_opt = Some(preflush);
                 loop {
                     if q.last_done_batch >= my_batch {
                         let err = q.last_err.clone();
@@ -342,10 +397,25 @@ impl GlobalSeqLog {
                             }
                         }
                         let batch = std::mem::take(&mut q.pending);
+                        let batch_bytes =
+                            (batch.len() as u64).saturating_mul(GLOBAL_SEQ_STUB_BYTES as u64);
+                        let mut hashes: Vec<u64> = Vec::with_capacity(batch.len().min(16));
+                        for &(sh, _) in &batch {
+                            if !hashes.contains(&sh) {
+                                hashes.push(sh);
+                            }
+                        }
+                        let raw: Vec<[u8; GLOBAL_SEQ_STUB_BYTES]> =
+                            batch.iter().map(|&(_, b)| b).collect();
                         let active_batch = q.next_batch_id;
                         q.next_batch_id = q.next_batch_id.saturating_add(1);
                         drop(q);
-                        let res = self.write_batch(&batch, true);
+                        let pre_res = match preflush_opt.take() {
+                            Some(pf) => pf(&hashes),
+                            None => Ok(()),
+                        };
+                        let res = pre_res.and_then(|()| self.write_batch(&raw, true));
+                        self.pending_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
                         let mut q2 = self
                             .queue
                             .lock()
@@ -366,22 +436,84 @@ impl GlobalSeqLog {
         }
     }
 
-    pub fn sync(&self) -> EpistemicResult<()> {
-        let pending = {
+    fn flush_taken_batch<F>(
+        &self,
+        items: Vec<(u64, [u8; GLOBAL_SEQ_STUB_BYTES])>,
+        sync: bool,
+        preflush: F,
+    ) -> EpistemicResult<()>
+    where
+        F: FnOnce(&[u64]) -> EpistemicResult<()>,
+    {
+        let mut hashes: Vec<u64> = Vec::with_capacity(items.len().min(16));
+        for &(sh, _) in &items {
+            if !hashes.contains(&sh) {
+                hashes.push(sh);
+            }
+        }
+        if let Err(err) = preflush(&hashes) {
             let mut q = self
                 .queue
                 .lock()
                 .map_err(|_| EngineError::Codec("gseq queue lock".into()))?;
-            std::mem::take(&mut q.pending)
-        };
-        if !pending.is_empty() {
-            return self.write_batch(&pending, true);
+            let mut restored = items;
+            restored.append(&mut q.pending);
+            q.pending = restored;
+            q.flushing = false;
+            self.cv.notify_all();
+            return Err(err);
         }
-        let f = self
-            .file
+        let batch_bytes = (items.len() as u64).saturating_mul(GLOBAL_SEQ_STUB_BYTES as u64);
+        let raw: Vec<[u8; GLOBAL_SEQ_STUB_BYTES]> = items.into_iter().map(|(_, b)| b).collect();
+        let res = self.write_batch(&raw, sync);
+        self.pending_bytes.fetch_sub(batch_bytes, Ordering::AcqRel);
+        let mut q = self
+            .queue
             .lock()
-            .map_err(|_| EngineError::Codec("gseq file lock".into()))?;
-        f.file.sync_data()?;
+            .map_err(|_| EngineError::Codec("gseq queue lock".into()))?;
+        q.flushing = false;
+        self.cv.notify_all();
+        res
+    }
+
+    pub fn flush_with_preflush<F>(&self, sync: bool, preflush: F) -> EpistemicResult<bool>
+    where
+        F: FnOnce(&[u64]) -> EpistemicResult<()>,
+    {
+        let taken = {
+            let mut q = self
+                .queue
+                .lock()
+                .map_err(|_| EngineError::Codec("gseq queue lock".into()))?;
+            while q.flushing {
+                q = self
+                    .cv
+                    .wait(q)
+                    .map_err(|_| EngineError::Codec("gseq cv lock".into()))?;
+            }
+            if q.pending.is_empty() {
+                None
+            } else {
+                q.flushing = true;
+                Some(std::mem::take(&mut q.pending))
+            }
+        };
+        if let Some(items) = taken {
+            self.flush_taken_batch(items, sync, preflush)?;
+            return Ok(true);
+        }
+        if sync {
+            let f = self
+                .file
+                .lock()
+                .map_err(|_| EngineError::Codec("gseq file lock".into()))?;
+            f.file.sync_data()?;
+        }
+        Ok(false)
+    }
+
+    pub fn sync(&self) -> EpistemicResult<()> {
+        let _ = self.flush_with_preflush(true, |_| Ok(()))?;
         Ok(())
     }
 
@@ -429,8 +561,7 @@ impl GlobalSeqLog {
         if end_pos > f.alloc_len {
             f.alloc_len = end_pos;
         }
-        self.current_bytes
-            .store(f.alloc_len.max(f.write_pos), Ordering::Release);
+        self.current_bytes.store(f.write_pos, Ordering::Release);
         if sync {
             f.file.sync_data()?;
         }
@@ -448,12 +579,12 @@ impl GlobalSeqLog {
                 .wait(q)
                 .map_err(|_| EngineError::Codec("gseq cv lock".into()))?;
         }
-        let pending = std::mem::take(&mut q.pending);
         let mut f = self
             .file
             .lock()
             .map_err(|_| EngineError::Codec("gseq file lock".into()))?;
-        let old_bytes = f.alloc_len.max(f.write_pos);
+        let old_bytes = f.write_pos;
+        let old_alloc_len = f.alloc_len;
         let mut retained: Vec<[u8; GLOBAL_SEQ_STUB_BYTES]> = Vec::new();
         if self.ticket.load(Ordering::Acquire) > checkpoint_seq
             && f.write_pos > 0
@@ -474,16 +605,9 @@ impl GlobalSeqLog {
                 }
             }
         }
-        for chunk in pending {
-            if let Some(stub) = GlobalSeqStub::from_bytes(&chunk)
-                && stub.global_seq > checkpoint_seq
-            {
-                retained.push(chunk);
-            }
-        }
 
         let new_bytes = if retained.is_empty() {
-            if old_bytes > 0 {
+            if old_bytes > 0 || old_alloc_len > 0 {
                 f.file.set_len(0)?;
                 if sync {
                     f.file.sync_data()?;
@@ -517,7 +641,25 @@ impl GlobalSeqLog {
             new_len
         };
 
+        let mut kept_pending: Vec<(u64, [u8; GLOBAL_SEQ_STUB_BYTES])> = Vec::new();
+        let mut dropped_pending_bytes = 0u64;
+        for (sh, chunk) in std::mem::take(&mut q.pending) {
+            if let Some(stub) = GlobalSeqStub::from_bytes(&chunk)
+                && stub.global_seq > checkpoint_seq
+            {
+                kept_pending.push((sh, chunk));
+            } else {
+                dropped_pending_bytes =
+                    dropped_pending_bytes.saturating_add(GLOBAL_SEQ_STUB_BYTES as u64);
+            }
+        }
+        q.pending = kept_pending;
+
         self.current_bytes.store(new_bytes, Ordering::Release);
+        if dropped_pending_bytes > 0 {
+            self.pending_bytes
+                .fetch_sub(dropped_pending_bytes, Ordering::AcqRel);
+        }
         self.ticket.fetch_max(checkpoint_seq, Ordering::AcqRel);
         drop(f);
         drop(q);
@@ -532,6 +674,8 @@ impl GlobalSeqLog {
         for chunk in bytes.as_chunks::<GLOBAL_SEQ_STUB_BYTES>().0 {
             if let Some(stub) = GlobalSeqStub::from_bytes(chunk) {
                 out.insert((stub.space_hash, stub.space_wal_seq), stub.global_seq);
+            } else {
+                break;
             }
         }
         out

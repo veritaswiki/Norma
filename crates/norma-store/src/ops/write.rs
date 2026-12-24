@@ -1,7 +1,7 @@
 use norma_core::json::{FromJson, ToJson, from_json_str, to_json_string};
 use norma_core::{
-    AtomKind, AtomValue, BlobKind, BlobMeta, Cardinality, MAX_ATOM_TOKENS, MICRO_ATOM_MAX_TOKENS,
-    Redactor, folding::looks_like_structured_document, tile_document_lossless_tokens,
+    AtomKind, AtomValue, BlobMeta, Cardinality, MAX_ATOM_TOKENS, MICRO_ATOM_MAX_TOKENS, Redactor,
+    folding::looks_like_structured_document, tile_document_lossless_tokens,
 };
 use norma_engine::AuxIdempotencyReceipt;
 use norma_engine::epistemic::{
@@ -26,8 +26,9 @@ use super::types::{
     PutBlobRequest, TransitionAction, TransitionRequest, TransitionResponse,
 };
 use super::write_helpers::{
-    AssertEventMeta, compact_atom_ref, from_engine_assert_resp, maybe_record_blob_synopsis,
-    opt_trim, sanitize_blob_payload, to_engine_assert_req, transition_event_type,
+    AssertEventMeta, PendingAdaptiveBlob, compact_atom_ref, from_engine_assert_resp,
+    maybe_record_blob_synopsis, opt_trim, prepare_adaptive_blob, sanitize_blob_payload,
+    to_engine_assert_req, transition_event_type,
 };
 
 impl NormaStore {
@@ -509,7 +510,9 @@ impl NormaStore {
 fn encode_idem_id_16(id: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
     let h = blake3::hash(id.as_bytes());
-    out.copy_from_slice(&h.as_bytes()[..16]);
+    if let Some(prefix) = h.as_bytes().get(..16) {
+        out.copy_from_slice(prefix);
+    }
     out
 }
 
@@ -541,8 +544,11 @@ impl NormaStore {
         }
 
         let mut normal_items = Vec::with_capacity(items.len());
+        let mut pending_adaptive_blobs: Vec<PendingAdaptiveBlob> = Vec::new();
         let mut extra_report = BulkIngestReport::default();
         let safe_ceiling = u32::from(MAX_ATOM_TOKENS.saturating_sub(12));
+        let mode = self.config.redact_mode;
+        let default_now = current_unix_ms();
 
         for item in items {
             let BulkIngestItem::Atom(mut atom) = item else {
@@ -617,24 +623,24 @@ impl NormaStore {
             }
 
             if raw_text.len() >= AUTO_ADAPTIVE_BLOB_MIN_BYTES && atom.deref_blobs.is_empty() {
-                let meta = self.put_blob(PutBlobRequest {
-                    space_id: sp.clone(),
-                    kind: BlobKind::TextUtf8,
-                    hint: format!("adaptive:{subject}.{slot}"),
-                    data: raw_text.as_bytes().to_vec(),
-                    actor_harness: atom.actor_harness.clone(),
-                    actor_agent: atom.actor_agent.clone(),
-                    session_id: atom.session_id.clone(),
-                    now_ms: atom.now_ms,
-                })?;
+                let prepared = prepare_adaptive_blob(
+                    &sp,
+                    &subject,
+                    &slot,
+                    &raw_text,
+                    &atom,
+                    mode,
+                    default_now,
+                )?;
                 extra_report.blobs_inserted = extra_report.blobs_inserted.saturating_add(1);
                 extra_report.blob_bytes_ingested = extra_report
                     .blob_bytes_ingested
-                    .saturating_add(meta.byte_len);
-                atom.deref_blobs.push(meta.blob_id.clone());
+                    .saturating_add(prepared.meta.byte_len);
+                atom.deref_blobs.push(prepared.meta.blob_id.clone());
                 if atom.evidence_ref.is_empty() {
-                    atom.evidence_ref = format!("blob:{}", meta.blob_id);
+                    atom.evidence_ref = format!("blob:{}", prepared.meta.blob_id);
                 }
+                pending_adaptive_blobs.push(prepared);
             }
 
             let probe_kind = AtomKind::State {
@@ -675,12 +681,6 @@ impl NormaStore {
             }
         }
 
-        if normal_items.is_empty() {
-            Ok(extra_report)
-        } else {
-            let mut rep = self.ingest_batch(normal_items)?;
-            rep.merge(&extra_report);
-            Ok(rep)
-        }
+        self.commit_adaptive_batch(&pending_adaptive_blobs, normal_items, extra_report)
     }
 }

@@ -28,9 +28,15 @@ fn parse_date_at(text: &str, pos: usize) -> Option<DateStamp<'_>> {
     if pos + 10 < b.len() && b[pos + 10].is_ascii_digit() {
         return None;
     }
-    if !b[pos..pos + 4].iter().all(u8::is_ascii_digit)
-        || !b[pos + 5..pos + 7].iter().all(u8::is_ascii_digit)
-        || !b[pos + 8..pos + 10].iter().all(u8::is_ascii_digit)
+    if !b
+        .get(pos..pos + 4)
+        .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+        || !b
+            .get(pos + 5..pos + 7)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+        || !b
+            .get(pos + 8..pos + 10)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
     {
         return None;
     }

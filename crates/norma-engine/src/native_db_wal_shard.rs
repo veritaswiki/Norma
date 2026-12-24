@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -15,39 +15,76 @@ pub use super::wal_gseq::{
     EngineDurabilityMode, GLOBAL_SEQ_FILE_NAME, GLOBAL_SEQ_MAGIC, GLOBAL_SEQ_STUB_BYTES,
     GlobalSeqLog, GlobalSeqStub,
 };
-use super::wal_io::{RingWal, SPACE_WAL_DEFAULT_BYTES};
+use super::wal_io::{RingWal, SPACE_WAL_DEFAULT_BYTES, WAL_RING_HEADER_SIZE, encoded_frame_bytes};
+
+#[path = "native_db_wal_shard_ckpt.rs"]
+mod ckpt;
+
+use ckpt::FlushErrorPolicy;
 
 pub const WAL_SHARDS_DIR_NAME: &str = "wal_shards";
 
 pub struct StrictWalTicket {
     slot: Arc<WalGenSlot>,
     my_batch: u64,
-    my_idx: usize,
+    seq: u64,
+}
+
+struct QueuedWalFrame {
+    seq: u64,
+    frame_kind: u16,
+    flags: u16,
+    payload: Vec<u8>,
+    encoded_bytes: u64,
 }
 
 struct CompletedBatch {
-    seqs: Vec<u64>,
     needs_ckpt: bool,
     waiters_left: usize,
     err: Option<String>,
 }
 
 struct SlotQueue {
-    pending: Vec<(u16, u16, Vec<u8>)>,
+    pending: Vec<QueuedWalFrame>,
+    next_alloc_seq: u64,
     flushing: bool,
-    in_flight: usize,
     retired: bool,
     next_batch_id: u64,
     last_done_batch: u64,
     completed: BTreeMap<u64, CompletedBatch>,
 }
 
+impl SlotQueue {
+    fn alloc_next_seq(&mut self, slot: &WalGenSlot) -> EpistemicResult<u64> {
+        let seq = self.next_alloc_seq;
+        let next = seq
+            .checked_add(1)
+            .ok_or(EngineError::CapacityOverflow("wal sequence overflow"))?;
+        self.next_alloc_seq = next;
+        slot.next_seq.store(next, Ordering::Release);
+        Ok(seq)
+    }
+
+    fn take_strict_batch_if_any(&mut self) -> Option<u64> {
+        let batch_id = self.next_batch_id;
+        if self.completed.contains_key(&batch_id) {
+            self.next_batch_id = self.next_batch_id.saturating_add(1);
+            Some(batch_id)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct WalGenSlot {
     pub slot_idx: usize,
+    ring_cap: u64,
     queue: Mutex<SlotQueue>,
     cv: Condvar,
     io: Mutex<RingWal>,
     current_bytes: AtomicU64,
+    pending_bytes: AtomicU64,
+    at_ring_start: AtomicBool,
     next_seq: AtomicU64,
     strict_inflight: AtomicUsize,
 }
@@ -56,12 +93,15 @@ impl WalGenSlot {
     fn from_ring(slot_idx: usize, ring: RingWal) -> Arc<Self> {
         let cur = ring.current_bytes();
         let nseq = ring.next_seq();
+        let ring_cap = ring.safe_write_capacity();
+        let at_start = ring.active_start_off() == WAL_RING_HEADER_SIZE;
         Arc::new(Self {
             slot_idx,
+            ring_cap,
             queue: Mutex::new(SlotQueue {
                 pending: Vec::with_capacity(32),
+                next_alloc_seq: nseq,
                 flushing: false,
-                in_flight: 0,
                 retired: false,
                 next_batch_id: 1,
                 last_done_batch: 0,
@@ -70,9 +110,26 @@ impl WalGenSlot {
             cv: Condvar::new(),
             io: Mutex::new(ring),
             current_bytes: AtomicU64::new(cur),
+            pending_bytes: AtomicU64::new(0),
+            at_ring_start: AtomicBool::new(at_start),
             next_seq: AtomicU64::new(nseq),
             strict_inflight: AtomicUsize::new(0),
         })
+    }
+
+    fn can_admit(&self, encoded_bytes: u64) -> bool {
+        let cur_persisted = self.current_bytes.load(Ordering::Acquire);
+        let cur_pending = self.pending_bytes.load(Ordering::Acquire);
+        let Some(projected) = cur_persisted
+            .checked_add(cur_pending)
+            .and_then(|v| v.checked_add(encoded_bytes))
+        else {
+            return false;
+        };
+        if projected <= self.ring_cap {
+            return true;
+        }
+        self.at_ring_start.load(Ordering::Acquire) || (cur_persisted == 0 && cur_pending == 0)
     }
 }
 
@@ -148,6 +205,8 @@ impl SpaceWalShard {
         let trunc = rec0
             .truncated_tail_bytes
             .saturating_add(rec1.truncated_tail_bytes);
+        let effective_threshold =
+            checkpoint_threshold.clamp(1, r0.safe_write_capacity().min(r1.safe_write_capacity()));
         let s0 = WalGenSlot::from_ring(0, r0);
         let s1 = WalGenSlot::from_ring(1, r1);
         let active_arc = if choose_one {
@@ -161,7 +220,7 @@ impl SpaceWalShard {
                 slots: [s0, s1],
                 active: ArcSwap::from(active_arc),
                 durability: AtomicU8::new(mode.to_u8()),
-                threshold: checkpoint_threshold.max(1),
+                threshold: effective_threshold,
             },
             recovered,
             trunc,
@@ -185,6 +244,17 @@ impl SpaceWalShard {
             .sum()
     }
 
+    pub fn pending_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .map(|s| s.pending_bytes.load(Ordering::Acquire))
+            .sum()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.current_bytes().saturating_add(self.pending_bytes())
+    }
+
     pub fn wal_threshold(&self) -> u64 {
         self.threshold
     }
@@ -203,45 +273,97 @@ impl SpaceWalShard {
         flags: u16,
         payload: &[u8],
     ) -> EpistemicResult<(u64, bool)> {
+        match self.try_append_frame(frame_kind, flags, payload)? {
+            (Some(seq), ckpt) => Ok((seq, ckpt)),
+            (None, _) => Err(EngineError::CapacityOverflow("wal ring full").into()),
+        }
+    }
+
+    pub fn try_append_frame(
+        &self,
+        frame_kind: u16,
+        flags: u16,
+        payload: &[u8],
+    ) -> EpistemicResult<(Option<u64>, bool)> {
+        let enc = encoded_frame_bytes(payload.len())?;
         let mode = EngineDurabilityMode::from_u8(self.durability.load(Ordering::Acquire));
         loop {
             let slot = self.active.load_full();
             match mode {
                 EngineDurabilityMode::HostDurable => {
-                    {
+                    let action = {
                         let mut q = slot
                             .queue
                             .lock()
                             .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
+                        while q.flushing {
+                            q = slot
+                                .cv
+                                .wait(q)
+                                .map_err(|_| EngineError::Codec("wal cv lock".into()))?;
+                        }
                         if q.retired {
                             continue;
                         }
-                        q.in_flight = q.in_flight.saturating_add(1);
-                    }
-                    let res = {
-                        let mut io = slot
-                            .io
-                            .lock()
-                            .map_err(|_| EngineError::Codec("wal io lock".into()))?;
-                        let seqs =
-                            io.append_batch_frames(&[(frame_kind, flags, payload)], false)?;
-                        slot.current_bytes
-                            .store(io.current_bytes(), Ordering::Release);
-                        slot.next_seq.store(io.next_seq(), Ordering::Release);
-                        (seqs.first().copied().unwrap_or(0), io.needs_checkpoint())
+                        if !slot.can_admit(enc) {
+                            if !q.pending.is_empty() {
+                                q.flushing = true;
+                                let items = std::mem::take(&mut q.pending);
+                                let batch_bytes: u64 =
+                                    items.iter().map(|it| it.encoded_bytes).sum();
+                                let strict_batch = q.take_strict_batch_if_any();
+                                Some((None, items, batch_bytes, strict_batch))
+                            } else {
+                                None
+                            }
+                        } else {
+                            let seq = q.alloc_next_seq(&slot)?;
+                            q.pending.push(QueuedWalFrame {
+                                seq,
+                                frame_kind,
+                                flags,
+                                payload: payload.to_vec(),
+                                encoded_bytes: enc,
+                            });
+                            slot.pending_bytes.fetch_add(enc, Ordering::AcqRel);
+                            q.flushing = true;
+                            let items = std::mem::take(&mut q.pending);
+                            let batch_bytes: u64 = items.iter().map(|it| it.encoded_bytes).sum();
+                            let strict_batch = q.take_strict_batch_if_any();
+                            Some((Some(seq), items, batch_bytes, strict_batch))
+                        }
                     };
-                    let mut q = slot
-                        .queue
-                        .lock()
-                        .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
-                    q.in_flight = q.in_flight.saturating_sub(1);
-                    if q.retired && q.in_flight == 0 {
-                        slot.cv.notify_all();
-                    }
-                    return Ok(res);
+                    let Some((seq_opt, items, batch_bytes, strict_batch)) = action else {
+                        return Ok((None, true));
+                    };
+                    let err_policy = if seq_opt.is_none() || items.len() > 1 {
+                        FlushErrorPolicy::RestorePending
+                    } else {
+                        FlushErrorPolicy::RollbackIfIdle
+                    };
+                    let res = self.write_slot_batch(&slot, &items, batch_bytes, false);
+                    self.finish_slot_flush(
+                        &slot,
+                        items,
+                        batch_bytes,
+                        strict_batch,
+                        err_policy,
+                        &res,
+                    )?;
+                    let ckpt = res?;
+                    return match seq_opt {
+                        Some(seq) => Ok((Some(seq), ckpt)),
+                        None => Ok((None, true)),
+                    };
                 }
                 EngineDurabilityMode::BulkIngest => {
-                    let batch = {
+                    enum BulkAction {
+                        OverflowNoFlush,
+                        OverflowFlushFirst(Vec<QueuedWalFrame>, u64, Option<u64>),
+                        Queued(u64, bool),
+                        FlushNow(u64, Vec<QueuedWalFrame>, u64, Option<u64>),
+                    }
+                    let action = {
                         let mut q = slot
                             .queue
                             .lock()
@@ -249,33 +371,104 @@ impl SpaceWalShard {
                         if q.retired {
                             continue;
                         }
-                        q.pending.push((frame_kind, flags, payload.to_vec()));
-                        if q.pending.len() >= 64 {
-                            q.in_flight = q.in_flight.saturating_add(1);
-                            Some(std::mem::take(&mut q.pending))
+                        if !slot.can_admit(enc) && q.flushing {
+                            while q.flushing {
+                                q = slot
+                                    .cv
+                                    .wait(q)
+                                    .map_err(|_| EngineError::Codec("wal cv lock".into()))?;
+                            }
+                            if q.retired {
+                                continue;
+                            }
+                        }
+                        if !slot.can_admit(enc) {
+                            if !q.pending.is_empty() && !q.flushing {
+                                q.flushing = true;
+                                let items = std::mem::take(&mut q.pending);
+                                let batch_bytes: u64 =
+                                    items.iter().map(|it| it.encoded_bytes).sum();
+                                let strict_batch = q.take_strict_batch_if_any();
+                                BulkAction::OverflowFlushFirst(items, batch_bytes, strict_batch)
+                            } else {
+                                BulkAction::OverflowNoFlush
+                            }
                         } else {
-                            None
+                            let seq = q.alloc_next_seq(&slot)?;
+                            q.pending.push(QueuedWalFrame {
+                                seq,
+                                frame_kind,
+                                flags,
+                                payload: payload.to_vec(),
+                                encoded_bytes: enc,
+                            });
+                            let cur_pending = slot
+                                .pending_bytes
+                                .fetch_add(enc, Ordering::AcqRel)
+                                .saturating_add(enc);
+                            let cur_persisted = slot.current_bytes.load(Ordering::Acquire);
+                            let total_bytes = cur_persisted.saturating_add(cur_pending);
+                            let over_count = q.pending.len() >= 64;
+                            let over_bytes = total_bytes >= self.threshold;
+                            if (over_count || over_bytes) && !q.flushing {
+                                q.flushing = true;
+                                let items = std::mem::take(&mut q.pending);
+                                let batch_bytes: u64 =
+                                    items.iter().map(|it| it.encoded_bytes).sum();
+                                let strict_batch = q.take_strict_batch_if_any();
+                                BulkAction::FlushNow(seq, items, batch_bytes, strict_batch)
+                            } else {
+                                BulkAction::Queued(seq, over_bytes)
+                            }
                         }
                     };
-                    if let Some(items) = batch {
-                        let res = self.write_slot_batch(&slot, &items, false);
-                        let mut q = slot
-                            .queue
-                            .lock()
-                            .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
-                        q.in_flight = q.in_flight.saturating_sub(1);
-                        if q.retired && q.in_flight == 0 {
-                            slot.cv.notify_all();
+                    match action {
+                        BulkAction::OverflowNoFlush => return Ok((None, true)),
+                        BulkAction::OverflowFlushFirst(items, batch_bytes, strict_batch) => {
+                            let res = self.write_slot_batch(&slot, &items, batch_bytes, false);
+                            self.finish_slot_flush(
+                                &slot,
+                                items,
+                                batch_bytes,
+                                strict_batch,
+                                FlushErrorPolicy::RestorePending,
+                                &res,
+                            )?;
+                            let _ = res?;
+                            return Ok((None, true));
                         }
-                        let (seqs, ckpt) = res?;
-                        return Ok((seqs.last().copied().unwrap_or(0), ckpt));
+                        BulkAction::Queued(seq, needs_ckpt) => {
+                            return Ok((Some(seq), needs_ckpt));
+                        }
+                        BulkAction::FlushNow(seq, items, batch_bytes, strict_batch) => {
+                            let err_policy = if items.len() > 1 {
+                                FlushErrorPolicy::RestorePending
+                            } else {
+                                FlushErrorPolicy::RollbackIfIdle
+                            };
+                            let res = self.write_slot_batch(&slot, &items, batch_bytes, false);
+                            self.finish_slot_flush(
+                                &slot,
+                                items,
+                                batch_bytes,
+                                strict_batch,
+                                err_policy,
+                                &res,
+                            )?;
+                            let ckpt = res?;
+                            return Ok((Some(seq), ckpt));
+                        }
                     }
-                    return Ok((slot.next_seq.load(Ordering::Acquire), false));
                 }
                 EngineDurabilityMode::StrictDurable => {
                     drop(slot);
-                    let ticket = self.enqueue_strict(frame_kind, flags, payload.to_vec())?;
-                    return self.wait_strict(ticket);
+                    let Some(ticket) =
+                        self.try_enqueue_strict(frame_kind, flags, payload.to_vec())?
+                    else {
+                        return Ok((None, true));
+                    };
+                    let (seq, ckpt) = self.wait_strict(ticket)?;
+                    return Ok((Some(seq), ckpt));
                 }
             }
         }
@@ -287,6 +480,17 @@ impl SpaceWalShard {
         flags: u16,
         payload: Vec<u8>,
     ) -> EpistemicResult<StrictWalTicket> {
+        self.try_enqueue_strict(frame_kind, flags, payload)?
+            .ok_or_else(|| EngineError::CapacityOverflow("wal ring full").into())
+    }
+
+    pub fn try_enqueue_strict(
+        &self,
+        frame_kind: u16,
+        flags: u16,
+        payload: Vec<u8>,
+    ) -> EpistemicResult<Option<StrictWalTicket>> {
+        let enc = encoded_frame_bytes(payload.len())?;
         loop {
             let slot = self.active.load_full();
             let mut q = slot
@@ -296,14 +500,34 @@ impl SpaceWalShard {
             if q.retired {
                 continue;
             }
+            if !slot.can_admit(enc) && q.flushing {
+                while q.flushing {
+                    q = slot
+                        .cv
+                        .wait(q)
+                        .map_err(|_| EngineError::Codec("wal cv lock".into()))?;
+                }
+                if q.retired {
+                    continue;
+                }
+            }
+            if !slot.can_admit(enc) {
+                return Ok(None);
+            }
+            let seq = q.alloc_next_seq(&slot)?;
             let my_batch = q.next_batch_id;
-            let my_idx = q.pending.len();
-            q.pending.push((frame_kind, flags, payload));
+            q.pending.push(QueuedWalFrame {
+                seq,
+                frame_kind,
+                flags,
+                payload,
+                encoded_bytes: enc,
+            });
+            slot.pending_bytes.fetch_add(enc, Ordering::AcqRel);
             let entry = q
                 .completed
                 .entry(my_batch)
                 .or_insert_with(|| CompletedBatch {
-                    seqs: Vec::new(),
                     needs_ckpt: false,
                     waiters_left: 0,
                     err: None,
@@ -311,11 +535,11 @@ impl SpaceWalShard {
             entry.waiters_left = entry.waiters_left.saturating_add(1);
             slot.strict_inflight.fetch_add(1, Ordering::AcqRel);
             drop(q);
-            return Ok(StrictWalTicket {
+            return Ok(Some(StrictWalTicket {
                 slot,
                 my_batch,
-                my_idx,
-            });
+                seq,
+            }));
         }
     }
 
@@ -323,28 +547,27 @@ impl SpaceWalShard {
         let slot = ticket.slot;
         let _inflight_guard = StrictSlotGuard(&slot.strict_inflight);
         let my_batch = ticket.my_batch;
-        let my_idx = ticket.my_idx;
+        let my_seq = ticket.seq;
         let mut q = slot
             .queue
             .lock()
             .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
         loop {
             if q.last_done_batch >= my_batch {
-                let (seq, ckpt, err_opt) = if let Some(done) = q.completed.get_mut(&my_batch) {
-                    let s = done.seqs.get(my_idx).copied().unwrap_or(0);
+                let (ckpt, err_opt) = if let Some(done) = q.completed.get_mut(&my_batch) {
                     let c = done.needs_ckpt;
                     let e = done.err.clone();
                     done.waiters_left = done.waiters_left.saturating_sub(1);
                     if done.waiters_left == 0 {
                         q.completed.remove(&my_batch);
                     }
-                    (s, c, e)
+                    (c, e)
                 } else {
-                    (0, false, Some("missing group commit batch".into()))
+                    (false, Some("missing group commit batch".into()))
                 };
                 return match err_opt {
                     Some(msg) => Err(EngineError::Codec(msg).into()),
-                    None => Ok((seq, ckpt)),
+                    None => Ok((my_seq, ckpt)),
                 };
             }
             if !q.flushing {
@@ -367,29 +590,23 @@ impl SpaceWalShard {
                     }
                 }
                 let items = std::mem::take(&mut q.pending);
+                let batch_bytes: u64 = items.iter().map(|it| it.encoded_bytes).sum();
                 let active_batch = q.next_batch_id;
                 q.next_batch_id = q.next_batch_id.saturating_add(1);
                 drop(q);
-                let res = self.write_slot_batch(&slot, &items, true);
-                let mut q2 = slot
+                let res = self.write_slot_batch(&slot, &items, batch_bytes, true);
+                self.finish_slot_flush(
+                    &slot,
+                    items,
+                    batch_bytes,
+                    Some(active_batch),
+                    FlushErrorPolicy::RollbackIfIdle,
+                    &res,
+                )?;
+                q = slot
                     .queue
                     .lock()
                     .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
-                if let Some(done) = q2.completed.get_mut(&active_batch) {
-                    match res {
-                        Ok((seqs, ckpt)) => {
-                            done.seqs = seqs;
-                            done.needs_ckpt = ckpt;
-                        }
-                        Err(err) => {
-                            done.err = Some(err.to_string());
-                        }
-                    }
-                }
-                q2.flushing = false;
-                q2.last_done_batch = active_batch;
-                slot.cv.notify_all();
-                q = q2;
                 continue;
             }
             q = slot
@@ -397,150 +614,5 @@ impl SpaceWalShard {
                 .wait(q)
                 .map_err(|_| EngineError::Codec("wal cv lock".into()))?;
         }
-    }
-
-    fn write_slot_batch(
-        &self,
-        slot: &WalGenSlot,
-        items: &[(u16, u16, Vec<u8>)],
-        sync_now: bool,
-    ) -> EpistemicResult<(Vec<u64>, bool)> {
-        if items.is_empty() {
-            return Ok((Vec::new(), false));
-        }
-        let refs: Vec<(u16, u16, &[u8])> = items
-            .iter()
-            .map(|(k, f, p)| (*k, *f, p.as_slice()))
-            .collect();
-        let mut io = slot
-            .io
-            .lock()
-            .map_err(|_| EngineError::Codec("wal io lock".into()))?;
-        let seqs = io.append_batch_frames(&refs, sync_now)?;
-        let ckpt = io.needs_checkpoint();
-        slot.current_bytes
-            .store(io.current_bytes(), Ordering::Release);
-        slot.next_seq.store(io.next_seq(), Ordering::Release);
-        Ok((seqs, ckpt))
-    }
-
-    pub fn flush_and_sync(&self) -> EpistemicResult<()> {
-        for slot in &self.slots {
-            let pending = {
-                let mut q = slot
-                    .queue
-                    .lock()
-                    .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
-                std::mem::take(&mut q.pending)
-            };
-            let mut io = slot
-                .io
-                .lock()
-                .map_err(|_| EngineError::Codec("wal io lock".into()))?;
-            if !pending.is_empty() {
-                let refs: Vec<(u16, u16, &[u8])> = pending
-                    .iter()
-                    .map(|(k, f, p)| (*k, *f, p.as_slice()))
-                    .collect();
-                let _ = io.append_batch_frames(&refs, true)?;
-                slot.current_bytes
-                    .store(io.current_bytes(), Ordering::Release);
-                slot.next_seq.store(io.next_seq(), Ordering::Release);
-            } else {
-                io.sync()?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn begin_ping_pong_checkpoint(&self) -> EpistemicResult<(usize, u64)> {
-        let old = self.active.load_full();
-        let new_idx = 1usize.saturating_sub(old.slot_idx);
-        let new_slot = Arc::clone(&self.slots[new_idx]);
-        let min_next = old.next_seq.load(Ordering::Acquire);
-        {
-            let mut nq = new_slot
-                .queue
-                .lock()
-                .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
-            nq.retired = false;
-            if let Ok(mut nio) = new_slot.io.lock() {
-                nio.set_min_next_seq(min_next);
-                new_slot.next_seq.store(nio.next_seq(), Ordering::Release);
-            }
-        }
-        self.active.store(new_slot);
-
-        let pending = {
-            let mut oq = old
-                .queue
-                .lock()
-                .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
-            oq.retired = true;
-            while oq.flushing || oq.in_flight > 0 {
-                oq = old
-                    .cv
-                    .wait(oq)
-                    .map_err(|_| EngineError::Codec("wal cv lock".into()))?;
-            }
-            std::mem::take(&mut oq.pending)
-        };
-        if !pending.is_empty() {
-            let _ = self.write_slot_batch(&old, &pending, false)?;
-        }
-        let max_seq = old.next_seq.load(Ordering::Acquire).saturating_sub(1);
-        Ok((old.slot_idx, max_seq))
-    }
-
-    pub fn finish_ping_pong_checkpoint(
-        &self,
-        slot_idx: usize,
-        checkpointed_seq: u64,
-    ) -> EpistemicResult<u64> {
-        let slot = &self.slots[slot_idx];
-        let reclaimed = {
-            let mut io = slot
-                .io
-                .lock()
-                .map_err(|_| EngineError::Codec("wal io lock".into()))?;
-            let bytes = io.current_bytes();
-            io.reset_after_checkpoint(checkpointed_seq)?;
-            slot.current_bytes.store(0, Ordering::Release);
-            slot.next_seq.store(io.next_seq(), Ordering::Release);
-            bytes
-        };
-        let mut q = slot
-            .queue
-            .lock()
-            .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
-        q.retired = false;
-        Ok(reclaimed)
-    }
-
-    pub fn reset_all_after_checkpoint(&self, checkpointed_seq: u64) -> EpistemicResult<u64> {
-        let mut reclaimed = 0u64;
-        for slot in &self.slots {
-            let mut q = slot
-                .queue
-                .lock()
-                .map_err(|_| EngineError::Codec("wal queue lock".into()))?;
-            while q.flushing || q.in_flight > 0 {
-                q = slot
-                    .cv
-                    .wait(q)
-                    .map_err(|_| EngineError::Codec("wal cv lock".into()))?;
-            }
-            q.pending.clear();
-            let mut io = slot
-                .io
-                .lock()
-                .map_err(|_| EngineError::Codec("wal io lock".into()))?;
-            reclaimed = reclaimed.saturating_add(io.current_bytes());
-            io.reset_after_checkpoint(checkpointed_seq)?;
-            slot.current_bytes.store(0, Ordering::Release);
-            slot.next_seq.store(io.next_seq(), Ordering::Release);
-            q.retired = false;
-        }
-        Ok(reclaimed)
     }
 }

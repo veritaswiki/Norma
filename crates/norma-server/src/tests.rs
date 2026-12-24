@@ -18,7 +18,7 @@ use crate::firewall::ServerMetrics;
 use crate::mcp_dispatch::args::parse_compile_args;
 use crate::mcp_dispatch::{MAX_JSONRPC_BATCH_SIZE, McpDispatcher};
 use crate::service::NormaService;
-use crate::service::batch::MAX_ASSERT_BATCH_ITEMS;
+use crate::service::batch::MAX_UDS_ASSERT_BATCH_ITEMS;
 use crate::service::uds_ops::{run_assert_batch_op, run_status_op};
 use crate::stdio::{StdioConfig, run_stdio_io};
 use crate::sync_delta::SyncDeltaQuery;
@@ -789,8 +789,8 @@ fn chaos_metrics_batch_cap_and_space_guidance() {
     let (_dir, store) = open_test_store();
     let metrics = Arc::new(ServerMetrics::new());
     let disp = McpDispatcher::new(Arc::clone(&store));
-    let mut too_many = Vec::with_capacity(MAX_ASSERT_BATCH_ITEMS + 1);
-    for i in 0..=MAX_ASSERT_BATCH_ITEMS {
+    let mut too_many = Vec::with_capacity(MAX_UDS_ASSERT_BATCH_ITEMS + 1);
+    for i in 0..=MAX_UDS_ASSERT_BATCH_ITEMS {
         too_many.push(json_obj!({
             "kind": "state",
             "subject": (format!("s_{i}")),

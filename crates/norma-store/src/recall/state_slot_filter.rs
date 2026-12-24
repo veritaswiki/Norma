@@ -90,19 +90,20 @@ fn dl_le_1_ascii_icase(raw: &[u8], lower: &[u8]) -> bool {
     if i == al && i == bl {
         return true;
     }
+    let eq_tail = |a: Option<&[u8]>, b: Option<&[u8]>| matches!((a, b), (Some(x), Some(y)) if x.eq_ignore_ascii_case(y));
     if al == bl {
-        if raw[i + 1..].eq_ignore_ascii_case(&lower[i + 1..]) {
+        if eq_tail(raw.get(i + 1..), lower.get(i + 1..)) {
             return true;
         }
         return i + 1 < al
             && raw[i].to_ascii_lowercase() == lower[i + 1]
             && raw[i + 1].to_ascii_lowercase() == lower[i]
-            && raw[i + 2..].eq_ignore_ascii_case(&lower[i + 2..]);
+            && eq_tail(raw.get(i + 2..), lower.get(i + 2..));
     }
     if al > bl {
-        raw[i + 1..].eq_ignore_ascii_case(&lower[i..])
+        eq_tail(raw.get(i + 1..), lower.get(i..))
     } else {
-        raw[i..].eq_ignore_ascii_case(&lower[i + 1..])
+        eq_tail(raw.get(i..), lower.get(i + 1..))
     }
 }
 
@@ -191,7 +192,9 @@ fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
         pos -= 1;
         buf[pos] = b'-';
     }
-    std::str::from_utf8(&buf[pos..]).unwrap_or("")
+    buf.get(pos..)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .unwrap_or("")
 }
 
 fn is_scalar_state_value(value: &AtomValue) -> bool {

@@ -98,6 +98,8 @@ pub(super) fn parse_compile(cur: &mut ArgStream) -> Result<Command, CliError> {
         prev_frame: None,
         known_prefix_hash: None,
         include_quarantine: false,
+        question_date: None,
+        reference_timestamp_ms: None,
         format: CompileFormat::Text,
     };
     while let Some(arg) = cur.next_flag()? {
@@ -114,6 +116,10 @@ pub(super) fn parse_compile(cur: &mut ArgStream) -> Result<Command, CliError> {
                 a.known_prefix_hash = Some(cur.next_str("--known-prefix-hash")?);
             }
             "--include-quarantine" => a.include_quarantine = true,
+            "--question-date" => a.question_date = Some(cur.next_str("--question-date")?),
+            "--reference-timestamp-ms" => {
+                a.reference_timestamp_ms = Some(cur.next_parse("--reference-timestamp-ms")?);
+            }
             "--format" => {
                 let raw = cur.next_str("--format")?;
                 a.format = match raw.to_ascii_lowercase().as_str() {
@@ -144,6 +150,8 @@ pub(super) fn parse_recall_or_explain(
         limit: 12,
         include_quarantine: false,
         explain: explain_cmd,
+        question_date: None,
+        reference_timestamp_ms: None,
         db: None,
         json: false,
     };
@@ -169,6 +177,10 @@ pub(super) fn parse_recall_or_explain(
             "--limit" => a.limit = cur.next_parse("--limit")?,
             "--include-quarantine" => a.include_quarantine = true,
             "--explain" => a.explain = true,
+            "--question-date" => a.question_date = Some(cur.next_str("--question-date")?),
+            "--reference-timestamp-ms" => {
+                a.reference_timestamp_ms = Some(cur.next_parse("--reference-timestamp-ms")?);
+            }
             "--db" => a.db = Some(PathBuf::from(cur.next_str("--db")?)),
             "--json" => a.json = true,
             _ => return Err(err_arg(format!("unknown argument: {tok}"))),

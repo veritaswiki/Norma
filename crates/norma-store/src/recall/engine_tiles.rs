@@ -429,10 +429,11 @@ pub(super) fn propagate_sibling_tile_scores(
         initial_totals.push((doc_id, sc.total_score_milli_bonus(0)));
     });
 
+    const MAX_SIBLING_PROPAGATION_TILES: usize = 128;
     let mut sibs: Vec<(DocId, bool)> = Vec::new();
     for (subject, base_slot, seed_lex) in groups {
         collect_sibling_tile_docs(soa, ep, &subject, &base_slot, &mut sibs);
-        if sibs.len() <= 1 {
+        if sibs.len() <= 1 || sibs.len() > MAX_SIBLING_PROPAGATION_TILES {
             continue;
         }
         let lead_doc = sibs.iter().find(|&&(_, is_lead)| is_lead).map(|&(d, _)| d);

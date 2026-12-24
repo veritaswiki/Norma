@@ -195,8 +195,11 @@ fn pluralize_noun(w: &str) -> Vec<String> {
         || w.ends_with('z')
     {
         out.push(format!("{w}es"));
-    } else if w.ends_with('y') && !ends_with_vowel_before_last(w) {
-        out.push(format!("{}ies", &w[..w.len() - 1]));
+    } else if let Some(stem) = w
+        .strip_suffix('y')
+        .filter(|_| !ends_with_vowel_before_last(w))
+    {
+        out.push(format!("{stem}ies"));
     } else {
         out.push(format!("{w}s"));
     }
@@ -205,12 +208,14 @@ fn pluralize_noun(w: &str) -> Vec<String> {
 
 fn inflect_verb(w: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(4);
-    if w.ends_with('e') && !w.ends_with("ee") {
+    if let Some(stem) = w.strip_suffix('e').filter(|_| !w.ends_with("ee")) {
         out.push(format!("{w}s"));
         out.push(format!("{w}d"));
-        out.push(format!("{}ing", &w[..w.len() - 1]));
-    } else if w.ends_with('y') && !ends_with_vowel_before_last(w) {
-        let stem = &w[..w.len() - 1];
+        out.push(format!("{stem}ing"));
+    } else if let Some(stem) = w
+        .strip_suffix('y')
+        .filter(|_| !ends_with_vowel_before_last(w))
+    {
         out.push(format!("{stem}ies"));
         out.push(format!("{stem}ied"));
         out.push(format!("{w}ing"));
@@ -243,8 +248,10 @@ fn inflect_adj(w: &str) -> Vec<String> {
     if w.ends_with('e') {
         out.push(format!("{w}r"));
         out.push(format!("{w}st"));
-    } else if w.ends_with('y') && !ends_with_vowel_before_last(w) {
-        let stem = &w[..w.len() - 1];
+    } else if let Some(stem) = w
+        .strip_suffix('y')
+        .filter(|_| !ends_with_vowel_before_last(w))
+    {
         out.push(format!("{stem}ier"));
         out.push(format!("{stem}iest"));
     } else {

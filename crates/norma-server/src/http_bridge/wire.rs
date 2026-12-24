@@ -128,7 +128,10 @@ fn read_bounded_line<R: BufRead>(
             if total.saturating_add(take) > max_bytes {
                 return Err(ParseError::BadRequest("header line too long"));
             }
-            buf.extend_from_slice(&avail[..take]);
+            let Some(chunk) = avail.get(..take) else {
+                return Err(ParseError::Io);
+            };
+            buf.extend_from_slice(chunk);
             reader.consume(take);
             total = total.saturating_add(take);
             break;
@@ -166,9 +169,10 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, ParseError> 
         }
         let start = out.len();
         out.resize(start + chunk_len, 0);
-        reader
-            .read_exact(&mut out[start..])
-            .map_err(|_| ParseError::Io)?;
+        let Some(dest) = out.get_mut(start..) else {
+            return Err(ParseError::Io);
+        };
+        reader.read_exact(dest).map_err(|_| ParseError::Io)?;
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).map_err(|_| ParseError::Io)?;
         if crlf != *b"\r\n" {

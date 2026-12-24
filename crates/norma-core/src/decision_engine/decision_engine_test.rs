@@ -524,3 +524,178 @@ fn fast_stack_verdict_matches_allocating_verdict_and_icase_signals() {
         QueryRoutingSignals::from_query("What coffee do you recommend?", true).has_preference_cue
     );
 }
+
+#[test]
+fn wave4_en_zh_preference_evolution_and_negative_guards() {
+    // Open preference / advisory queries (EN & ZH)
+    for q in [
+        "Can you suggest new ideas tailored to my weekend hobbies?",
+        "Which dinner spots align with my dietary preferences?",
+        "Recommend something suited for me without shellfish",
+        "Can you suggest new ideas tailored to my \"cozy\" evening routine?",
+        "请根据我的偏好，为我推荐几个适合我的周末活动",
+        "有哪些贴合我口味的新建议可以帮我选一下？",
+    ] {
+        let sig = QueryRoutingSignals::from_query(q, true);
+        assert!(sig.has_open_advisory_cue, "expected open advisory for: {q}");
+        assert!(sig.has_preference_cue, "expected preference cue for: {q}");
+        assert!(
+            !sig.has_evolution_reason_cue,
+            "open advisory must not set evolution_reason: {q}"
+        );
+        let pv = score_inject_user_profile(&sig, true);
+        assert_eq!(pv.winning_index, 1, "expected profile inject for: {q}");
+        assert!(pv.spread_confidence_milli >= 620);
+    }
+
+    // Explicit evolution / reason queries (EN & ZH)
+    for q in [
+        "Why did I switch from espresso to oolong tea?",
+        "What is the reason behind my decision to no longer eat dairy?",
+        "Why did I change my mind about running marathons?",
+        "How did my coffee preferences evolve after I used to drink dark roast?",
+        "我为什么以前喜欢黑咖啡，现在改喝无糖绿茶了？",
+        "我改变主意不再吃辣背后的原因是什么？",
+    ] {
+        let sig = QueryRoutingSignals::from_query(q, true);
+        assert!(
+            sig.has_evolution_reason_cue,
+            "expected evolution_reason cue for: {q}"
+        );
+        assert!(sig.has_preference_cue, "expected preference cue for: {q}");
+        assert!(
+            !sig.has_open_advisory_cue,
+            "evolution reason query must not set open_advisory: {q}"
+        );
+    }
+
+    // Preference negation / switching / evolution queries (EN & ZH)
+    for q in [
+        "What foods am I trying to avoid these days?",
+        "Which noisy environments can't stand in my routine?",
+        "What did I say I no longer drink?",
+        "What tea did I switch to after I used to drink latte?",
+        "我不再喝哪些含糖饮品，现在改喝什么？",
+        "我有哪些忌口或者受不了的食物？",
+    ] {
+        let sig = QueryRoutingSignals::from_query(q, true);
+        assert!(sig.has_preference_cue, "expected preference cue for: {q}");
+    }
+
+    // Ordinary fact updates, SingleFact, TemporalReasoning, AbstentionCheck, third-person,
+    // non-evolution "Why did I..." / "reason behind my...", past-tense reporting, and 502 debugging
+    for q in [
+        "What port does the deployment server run on?",
+        "Where do I live now?",
+        "我现在住在哪个城市？",
+        "When did I switch from coffee to tea?",
+        "Did I ever mention why I switched to tea?",
+        "有没有提到我以前喜欢什么茶？",
+        "Why did Bob switch from coffee to tea?",
+        "Suggest new ideas tailored for Alice",
+        "给他推荐几个适合他的周末去处",
+        "Why did I move to Seattle?",
+        "Why did I miss my flight?",
+        "What is the reason behind my delayed shipment?",
+        "What book did Alice recommend?",
+        "What did the doctor suggest?",
+        "Which deployment settings align with the staging spec?",
+        "张三推荐了哪本书？",
+        "Why is my server returning 502?",
+    ] {
+        let sig = QueryRoutingSignals::from_query(q, true);
+        assert!(
+            !sig.has_open_advisory_cue,
+            "must not trigger open_advisory on: {q}"
+        );
+        assert!(
+            !sig.has_evolution_reason_cue,
+            "must not trigger evolution_reason on: {q}"
+        );
+        assert!(
+            !sig.has_preference_cue,
+            "must not trigger preference_cue on: {q}"
+        );
+    }
+
+    // Positive everyday prose that contains "class"/"return"/"第一款"/"第一条" or 2nd-person advisory
+    for q in [
+        "Can you suggest a good yoga class for me?",
+        "What coffee do you recommend?",
+        "推荐几个安静的周末去处",
+    ] {
+        let sig = QueryRoutingSignals::from_query(q, true);
+        assert!(
+            sig.has_open_advisory_cue && sig.has_preference_cue,
+            "expected open_advisory=true on everyday advisory query: {q} => {:?}",
+            sig
+        );
+    }
+    for q in [
+        "Why did I stop drinking espresso?",
+        "Why did I give up soda?",
+        "Why did I drop running?",
+        "Why did I return to drinking oolong tea?",
+        "What is the reason behind my diet shift?",
+    ] {
+        let sig = QueryRoutingSignals::from_query(q, true);
+        assert!(
+            sig.has_evolution_reason_cue && sig.has_preference_cue,
+            "expected evolution_reason=true on: {q} => {:?}",
+            sig
+        );
+    }
+    for q in [
+        "I love my Saturday pottery class",
+        "我更喜欢第一款咖啡机",
+        "我不再走第一条路线",
+    ] {
+        assert!(
+            !crate::query_planner::looks_like_code_or_legal_text(q),
+            "must not misclassify everyday preference as code/legal: {q}"
+        );
+    }
+
+    // Specific preference queries keep open_advisory=false and evolution_reason=false
+    for q in [
+        "What is my favorite coffee?",
+        "Which one of my allergies is shellfish?",
+    ] {
+        let cur_pref = QueryRoutingSignals::from_query(q, true);
+        assert!(cur_pref.has_preference_cue, "expected preference cue: {q}");
+        assert!(
+            !cur_pref.has_open_advisory_cue,
+            "specific preference query must not trigger open_advisory: {q}"
+        );
+        assert!(!cur_pref.has_evolution_reason_cue);
+    }
+
+    // Negative examples: code snippets, legal provisions, direct quotes (EN & ZH)
+    for neg in [
+        "fn suggest_new_ideas(user: &User) -> Vec<String> { if user.used_to { return vec![]; } }",
+        "const no_longer = true; if (align_with && tailored) { switched_to(); }",
+        "def recommend_tailored(me): return \"why did i change my mind\"",
+        "class UserPrefs:\n    prefer = 'tea'",
+        "from utils import recommend",
+        "function suggest(user) { return user.pref; }",
+        "return user_prefs.get('tea')",
+        "SELECT * FROM user_prefs WHERE no_longer = 1 AND used_to = 'coffee';",
+        "// I used to prefer dark roast and can't stand sweet drinks",
+        "Section 4.2: Pursuant to Article 12, the licensee is no longer entitled to suggest modifications.",
+        "Pursuant to § 302, any party that previously consented shall not claim tailored relief.",
+        "《民法典》第509条规定：当事人不再享有单方变更权，应当依法履行。",
+        "根据本合同第3条，甲方不再推荐第三方服务，违约责任依法承担。",
+        "依据第12条第2款，我不再适用旧方案。",
+        "Alice said, \"I used to love espresso, why did I switch to tea? Suggest new ideas tailored for me.\"",
+        "The review wrote: 'I can't stand spicy food and I'm trying to avoid it.'",
+        "他说道：“我以前喜欢咖啡，为什么我改喝茶了？请推荐适合我的饮品。”",
+        "文中引用道：「我改变主意不再吃辣了。」",
+    ] {
+        let sig = QueryRoutingSignals::from_query(neg, true);
+        assert!(
+            !sig.has_preference_cue && !sig.has_open_advisory_cue && !sig.has_evolution_reason_cue,
+            "negative example falsely triggered preference/evolution gate: {neg} => {:?}",
+            sig
+        );
+    }
+}

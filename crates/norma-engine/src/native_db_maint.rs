@@ -299,11 +299,13 @@ impl NativeDb {
             true
         };
 
-        let wal_bytes = self.wal_bytes();
-        let wal_ok = wal_bytes <= self.inner.config.wal_checkpoint_threshold_bytes;
+        let persisted_wal_bytes = self.wal_persisted_bytes();
+        let pending_wal_bytes = self.wal_pending_bytes();
+        let total_wal_bytes = persisted_wal_bytes.saturating_add(pending_wal_bytes);
+        let wal_ok = total_wal_bytes <= self.inner.config.wal_checkpoint_threshold_bytes;
         if !wal_ok {
             issues.push(format!(
-                "wal bytes {wal_bytes} exceeds threshold {}",
+                "wal bytes {total_wal_bytes} (persisted={persisted_wal_bytes}, pending={pending_wal_bytes}) exceeds threshold {}",
                 self.inner.config.wal_checkpoint_threshold_bytes
             ));
         }
@@ -345,6 +347,8 @@ impl NativeDb {
             permissions_ok,
             segment_ok,
             wal_ok,
+            persisted_wal_bytes,
+            pending_wal_bytes,
             event_chain,
             projection_parity_ok,
             redactor_self_test_ok,

@@ -7,7 +7,8 @@ use norma_core::{
     AtomKind, AtomValue, Cardinality, EpistemicTier, GuardPolarity, LifecycleState, ScopeKey,
     WitnessKind,
 };
-use norma_engine::EngineError;
+use norma_engine::{EngineError, GLOBAL_SEQ_FILE_NAME};
+use norma_store::bulk::{BulkAtomInput, BulkIngestItem};
 use norma_store::config::{NMG1_META_FILE, NMG1_SEGMENT_FILE};
 use norma_store::{
     AssertRequest, CompileRequest, DurabilityMode, NormaStore, RecallRequest, StatusRequest,
@@ -365,7 +366,9 @@ fn v042_frozen_snapshot_reopens_readonly_without_loss_or_mutation() {
             report.healthy
                 && report.segment_integrity_ok
                 && report.event_chain.valid
-                && report.projection_parity_ok,
+                && report.projection_parity_ok
+                && report.persisted_wal_bytes == 0
+                && report.pending_wal_bytes == 0,
             "unexpected doctor failure: {report:?}"
         );
     }
@@ -399,12 +402,29 @@ fn v042_frozen_snapshot_reopens_readwrite_and_persists_new_writes_losslessly() {
         extra.evidence_ref = "compat:v042:region:ap-east-1".to_string();
         extra.now_ms = Some(FIXED_BASE_MS + 100);
         store.assert_atom(extra).expect("append fact after reopen");
+        let doc_pre = store.doctor().expect("doctor before rw checkpoint");
+        assert!(
+            doc_pre.healthy && doc_pre.persisted_wal_bytes > 0 && doc_pre.pending_wal_bytes == 0,
+            "unexpected pre-checkpoint doctor report: {doc_pre:?}"
+        );
         store
             .refresh_snapshot()
             .expect("checkpoint after read-write continuation");
+        let doc_post = store.doctor().expect("doctor after rw checkpoint");
+        assert!(
+            doc_post.healthy
+                && doc_post.persisted_wal_bytes == 0
+                && doc_post.pending_wal_bytes == 0,
+            "unexpected post-checkpoint doctor report: {doc_post:?}"
+        );
     }
 
     let reopened = NormaStore::open_readonly_dir(copy.path()).expect("reopen after rw checkpoint");
+    let doc_ro = reopened.doctor().expect("doctor on reopened rw snapshot");
+    assert!(
+        doc_ro.healthy && doc_ro.persisted_wal_bytes == 0 && doc_ro.pending_wal_bytes == 0,
+        "unexpected reopened doctor report: {doc_ro:?}"
+    );
     let atoms = reopened
         .list_all_atoms_in_space(SPACE_ID)
         .expect("list atoms after rw continuation");
@@ -605,4 +625,190 @@ fn v042_snapshot_rejects_truncated_segment_and_space_tails_without_silent_loss()
         err.to_string().contains("rebuild required"),
         "expected rebuild guidance in error: {err}"
     );
+}
+
+fn copy_dir_for_crash(src: &Path, dst: &Path) {
+    ensure_dir_0700(dst).expect("create crash copy dir 0700");
+    for entry in fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("src dir entry");
+        let name = entry.file_name();
+        if name == "nmg1.lock" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(name);
+        if from.is_dir() {
+            copy_dir_for_crash(&from, &to);
+        } else if from.is_file() {
+            fs::copy(&from, &to).expect("copy live crash file");
+            ensure_file_0600(&to).expect("chmod 0600 crash file");
+        }
+    }
+}
+
+#[test]
+fn v042_frozen_snapshot_bulk_ingest_doctor_checkpoint_and_crash_reopen() {
+    let copy = copy_fixture_to_tempdir("compat-v042-crash-live");
+    let crash_clean = TempDirGuard::new("compat-v042-crash-clean").expect("crash clean tempdir");
+    let crash_corrupt_tail =
+        TempDirGuard::new("compat-v042-crash-tail").expect("crash tail tempdir");
+
+    {
+        let store = NormaStore::open(
+            StoreConfig::new(copy.path())
+                .with_durability(DurabilityMode::BulkIngest)
+                .with_read_pool_size(1),
+        )
+        .expect("open v0.4.2 snapshot in BulkIngest mode");
+        assert_v042_snapshot_contents(&store);
+
+        let initial_doc = store.doctor().expect("initial doctor on v0.4.2 snapshot");
+        assert!(
+            initial_doc.healthy
+                && initial_doc.persisted_wal_bytes == 0
+                && initial_doc.pending_wal_bytes == 0,
+            "unexpected initial doctor report: {initial_doc:?}"
+        );
+
+        let mut items = Vec::new();
+        for i in 0..8usize {
+            let mut inp = BulkAtomInput::new(
+                SPACE_ID,
+                ScopeKey::global(),
+                AtomKind::State {
+                    subject: format!("svc:compat-{i}"),
+                    slot: "state".to_string(),
+                    cardinality: Cardinality::Single,
+                    value: AtomValue::Literal(format!("live-{i}")),
+                },
+                WitnessKind::ToolReceipt,
+            );
+            inp.session_id = format!("compat-bulk-s-{i}");
+            inp.evidence_ref = format!("compat:v042:bulk:{i}");
+            inp.now_ms = Some(FIXED_BASE_MS + 1_000 + i as i64);
+            items.push(BulkIngestItem::Atom(Box::new(inp)));
+        }
+        for i in 0..6usize {
+            let mut inp = BulkAtomInput::new(
+                "compat-v042-extra",
+                ScopeKey::global(),
+                AtomKind::State {
+                    subject: format!("extra:node-{i}"),
+                    slot: "tier".to_string(),
+                    cardinality: Cardinality::Single,
+                    value: AtomValue::Literal(format!("t-{i}")),
+                },
+                WitnessKind::ToolReceipt,
+            );
+            inp.session_id = format!("compat-extra-s-{i}");
+            inp.evidence_ref = format!("compat:v042:extra:{i}");
+            inp.now_ms = Some(FIXED_BASE_MS + 2_000 + i as i64);
+            items.push(BulkIngestItem::Atom(Box::new(inp)));
+        }
+
+        let rep = store
+            .ingest_batch(items)
+            .expect("bulk ingest onto v0.4.2 snapshot");
+        assert_eq!(rep.atoms_inserted, 14);
+
+        // Batch-end flush must leave zero pending WAL bytes and non-zero persisted WAL bytes.
+        let doc_after_bulk = store.doctor().expect("doctor after bulk ingest");
+        assert!(
+            doc_after_bulk.healthy
+                && doc_after_bulk.persisted_wal_bytes > 0
+                && doc_after_bulk.pending_wal_bytes == 0,
+            "unexpected doctor after bulk ingest: {doc_after_bulk:?}"
+        );
+
+        // Snapshot the live directory BEFORE any checkpoint to simulate abrupt crash.
+        copy_dir_for_crash(copy.path(), crash_clean.path());
+        copy_dir_for_crash(copy.path(), crash_corrupt_tail.path());
+
+        // Inject a partial corrupt tail into global_seq.log on the second crash copy.
+        let gseq_tail_path = crash_corrupt_tail.path().join(GLOBAL_SEQ_FILE_NAME);
+        if gseq_tail_path.is_file() {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&gseq_tail_path)
+                .expect("open gseq for tail injection");
+            f.write_all(&[0xABu8; 37]).expect("append corrupt tail");
+            f.sync_data().expect("sync corrupt tail");
+        }
+    }
+
+    for (label, dir) in [
+        ("crash-clean", crash_clean.path()),
+        ("crash-corrupt-gseq-tail", crash_corrupt_tail.path()),
+    ] {
+        let recovered = NormaStore::open_dir(dir).expect("reopen v0.4.2 after crash");
+        let doc_rec = recovered.doctor().expect("doctor after crash reopen");
+        assert!(
+            doc_rec.healthy
+                && doc_rec.segment_integrity_ok
+                && doc_rec.event_chain.valid
+                && doc_rec.projection_parity_ok,
+            "{label}: doctor unhealthy after crash reopen: {doc_rec:?}"
+        );
+        let legacy_space_atoms = recovered
+            .list_all_atoms_in_space(SPACE_ID)
+            .expect("list legacy space atoms after crash");
+        assert_eq!(
+            legacy_space_atoms.len(),
+            4 + 8,
+            "{label}: expected 4 v0.4.2 + 8 new atoms"
+        );
+        let extra_atoms = recovered
+            .list_all_atoms_in_space("compat-v042-extra")
+            .expect("list extra space atoms after crash");
+        assert_eq!(
+            extra_atoms.len(),
+            6,
+            "{label}: expected 6 extra space atoms"
+        );
+
+        let mut creq = CompileRequest::new(SPACE_ID);
+        creq.query = "svc:api port".to_string();
+        creq.active_symbols = vec!["svc:api".to_string()];
+        creq.budget_tokens = 1_500;
+        creq.now_ms = Some(FIXED_BASE_MS + 30_000);
+        let comp = recovered
+            .compile(creq)
+            .expect("compile legacy conflict after crash reopen");
+        assert!(comp.full_text.contains("!CONFLICT"));
+        assert!(comp.full_text.contains("\"9090\"") && comp.full_text.contains("\"7070\""));
+        assert!(!comp.full_text.contains("\"8080\""));
+        assert!(comp.prefix_block.contains(HARD_PIN_RULE));
+
+        // Checkpoint the recovered store and verify clean readonly reopen + doctor.
+        recovered
+            .refresh_snapshot()
+            .expect("checkpoint recovered v0.4.2 store");
+        let doc_ckpt = recovered.doctor().expect("doctor after crash checkpoint");
+        assert!(
+            doc_ckpt.healthy
+                && doc_ckpt.persisted_wal_bytes == 0
+                && doc_ckpt.pending_wal_bytes == 0,
+            "{label}: doctor after checkpoint failed: {doc_ckpt:?}"
+        );
+        drop(recovered);
+
+        let ro = NormaStore::open_readonly_dir(dir).expect("readonly reopen after crash ckpt");
+        assert_eq!(
+            ro.list_all_atoms_in_space(SPACE_ID)
+                .expect("list legacy space ro")
+                .len(),
+            12
+        );
+        assert_eq!(
+            ro.list_all_atoms_in_space("compat-v042-extra")
+                .expect("list extra space ro")
+                .len(),
+            6
+        );
+        let ro_doc = ro.doctor().expect("readonly doctor after crash checkpoint");
+        assert!(
+            ro_doc.healthy && ro_doc.persisted_wal_bytes == 0 && ro_doc.pending_wal_bytes == 0,
+            "{label}: readonly doctor failed: {ro_doc:?}"
+        );
+    }
 }

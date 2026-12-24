@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use norma_core::{
     AtomKind, AtomValue, Cardinality, CompactStep, GuardPolarity, MAX_OPERATOR_STEPS,
-    MAX_PREFIX_RATIO_MILLI, RedactMode, ScopeKey, WitnessKind,
+    MAX_PREFIX_RATIO_MILLI, RedactMode, ScopeKey, WitnessKind, days_from_civil, format_iso_date,
+    parse_iso_date,
 };
 use norma_store::{DurabilityMode, StoreConfig};
 
@@ -22,6 +23,7 @@ pub struct Cli {
 pub enum CliDurability {
     Normal,
     Full,
+    BulkIngest,
 }
 
 impl From<CliDurability> for DurabilityMode {
@@ -29,6 +31,7 @@ impl From<CliDurability> for DurabilityMode {
         match v {
             CliDurability::Normal => Self::Normal,
             CliDurability::Full => Self::Full,
+            CliDurability::BulkIngest => Self::BulkIngest,
         }
     }
 }
@@ -200,6 +203,8 @@ pub struct CompileArgs {
     pub prev_frame: Option<String>,
     pub known_prefix_hash: Option<String>,
     pub include_quarantine: bool,
+    pub question_date: Option<String>,
+    pub reference_timestamp_ms: Option<i64>,
     pub format: CompileFormat,
 }
 
@@ -216,6 +221,8 @@ pub struct RecallArgs {
     pub limit: usize,
     pub include_quarantine: bool,
     pub explain: bool,
+    pub question_date: Option<String>,
+    pub reference_timestamp_ms: Option<i64>,
     pub db: Option<PathBuf>,
     pub json: bool,
 }
@@ -574,6 +581,39 @@ pub fn build_atom_kind(args: &AssertArgs) -> Result<AtomKind, CliError> {
     };
     kind.validate()?;
     Ok(kind)
+}
+
+pub fn parse_question_date_ms(raw: &str) -> Result<(String, i64), CliError> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err(err_arg("--question-date must not be empty"));
+    }
+    if t.len() > 10 && !matches!(t.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
+        return Err(err_arg(format!(
+            "invalid --question-date '{raw}' (expected ISO date YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS)"
+        )));
+    }
+    let Some((y, m, d)) = parse_iso_date(t) else {
+        return Err(err_arg(format!(
+            "invalid --question-date '{raw}' (expected ISO date YYYY-MM-DD)"
+        )));
+    };
+    let ms = days_from_civil(y, m, d)
+        .checked_mul(86_400_000)
+        .ok_or_else(|| err_arg(format!("--question-date '{raw}' timestamp out of range")))?;
+    Ok((format_iso_date(y, m, d), ms))
+}
+
+pub fn resolve_temporal_anchor(
+    question_date: Option<&str>,
+    reference_timestamp_ms: Option<i64>,
+) -> Result<(Option<String>, Option<i64>), CliError> {
+    if let Some(raw) = question_date {
+        let (iso, derived_ms) = parse_question_date_ms(raw)?;
+        Ok((Some(iso), reference_timestamp_ms.or(Some(derived_ms))))
+    } else {
+        Ok((None, reference_timestamp_ms))
+    }
 }
 
 pub fn parse_witness_kind(raw: &str) -> Result<WitnessKind, CliError> {

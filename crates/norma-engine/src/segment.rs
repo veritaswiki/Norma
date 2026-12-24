@@ -16,7 +16,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::format::{
     PAGE_SIZE, align_up, pad_to_align, read_array32, read_u16_le, read_u32_le, read_u64_le,
 };
-use crate::fs_perm::{atomic_write_0600_opts, pread_exact};
+use crate::fs_perm::{atomic_write_file_0600_opts, pread_exact};
 
 pub const SEGMENT_MAGIC: [u8; 4] = *b"NMGS";
 pub const SEGMENT_VERSION_V1: u16 = 1;
@@ -190,11 +190,15 @@ impl Nmg1SegmentWriter {
     }
 
     pub fn put_space(&mut self, space_id: &str, payload: &[u8]) -> EngineResult<()> {
+        self.put_space_owned(space_id, payload.to_vec())
+    }
+
+    pub fn put_space_owned(&mut self, space_id: &str, payload: Vec<u8>) -> EngineResult<()> {
         if space_id.is_empty() || space_id.len() > MAX_SPACE_ID_LEN {
             return Err(EngineError::Codec("invalid space_id length".into()));
         }
         let _ = to_u32(payload.len())?;
-        self.spaces.insert(space_id.to_owned(), payload.to_vec());
+        self.spaces.insert(space_id.to_owned(), payload);
         Ok(())
     }
 
@@ -277,9 +281,76 @@ impl Nmg1SegmentWriter {
     }
 
     pub fn write_to_path_opts(&self, path: &Path, sync: bool) -> EngineResult<Nmg1SegmentHeader> {
-        let (bytes, header) = self.encode_to_bytes()?;
-        atomic_write_0600_opts(path, &bytes, sync)?;
-        Ok(header)
+        use std::io::{Seek, SeekFrom, Write};
+
+        let mut ordered: Vec<(u64, &str, &[u8])> = self
+            .spaces
+            .iter()
+            .map(|(k, v)| (space_id_hash(k), k.as_str(), v.as_slice()))
+            .collect();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+        let rec_len = ordered
+            .len()
+            .checked_mul(DIR_RECORD_SIZE)
+            .ok_or(EngineError::CapacityOverflow("dir_records"))?;
+        let names_bytes: usize = ordered.iter().map(|(_, sid, _)| sid.len()).sum();
+        let dir_byte_len = add_usize(rec_len, names_bytes)?;
+        let data_start = align_up(add_usize(SEGMENT_HEADER_SIZE, dir_byte_len)?, PAGE_SIZE)?;
+        let merkle_root = self.merkle_root();
+
+        atomic_write_file_0600_opts(path, sync, |file| {
+            let zero_page = [0u8; PAGE_SIZE];
+            file.seek(SeekFrom::Start(data_start as u64))?;
+            let mut dir_bytes = Vec::with_capacity(dir_byte_len);
+            let mut names_pool = Vec::with_capacity(names_bytes);
+            let mut cursor = data_start;
+
+            for &(id_hash, sid, raw) in &ordered {
+                let compressed = compress_frame(raw);
+                let padded = align_up(compressed.len(), PAGE_SIZE)?.max(PAGE_SIZE);
+                dir_bytes.extend_from_slice(&id_hash.to_le_bytes());
+                dir_bytes.extend_from_slice(&to_u64(cursor)?.to_le_bytes());
+                dir_bytes.extend_from_slice(&to_u32(compressed.len())?.to_le_bytes());
+                dir_bytes.extend_from_slice(&to_u32(raw.len())?.to_le_bytes());
+                dir_bytes.extend_from_slice(&to_u32(names_pool.len())?.to_le_bytes());
+                dir_bytes.extend_from_slice(&to_u32(sid.len())?.to_le_bytes());
+                dir_bytes.extend_from_slice(blake3::hash(&compressed).as_bytes());
+                names_pool.extend_from_slice(sid.as_bytes());
+                file.write_all(&compressed)?;
+                let pad_rem = padded.saturating_sub(compressed.len());
+                if let Some(pad) = zero_page.get(..pad_rem)
+                    && !pad.is_empty()
+                {
+                    file.write_all(pad)?;
+                }
+                cursor = add_usize(cursor, padded)?;
+            }
+            dir_bytes.extend_from_slice(&names_pool);
+
+            let mut header = Nmg1SegmentHeader {
+                version: SEGMENT_VERSION_V2,
+                flags: NMGS_FLAG_ALIGN64,
+                space_count: to_u32(ordered.len())?,
+                page_count: to_u32(cursor / PAGE_SIZE)?,
+                checkpoint_seq: self.checkpoint_seq,
+                dir_byte_len: to_u64(dir_byte_len)?,
+                merkle_root,
+                dir_blake3: *blake3::hash(&dir_bytes).as_bytes(),
+                header_blake3: [0u8; 32],
+            };
+            let header_bytes = header.encode();
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&header_bytes)?;
+            file.write_all(&dir_bytes)?;
+            let hdr_pad = data_start.saturating_sub(SEGMENT_HEADER_SIZE + dir_bytes.len());
+            if let Some(pad) = zero_page.get(..hdr_pad)
+                && !pad.is_empty()
+            {
+                file.write_all(pad)?;
+            }
+            Ok(header)
+        })
     }
 }
 

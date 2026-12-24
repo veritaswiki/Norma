@@ -1018,4 +1018,143 @@ mod tests {
         }
         Ok(())
     }
+
+    fn build_strong_intersect_fixture() -> EngineResult<(PostingsIndex, Vec<u32>, u32)> {
+        // 320 docs so production-like alpha_q16 (45_875 ~= 0.70) triggers TAAT BMP
+        // (min_df = 3 <= 128) and term 1 has df = 40 > 24 with touched.len() * 2 < 40.
+        let num_docs = 320usize;
+        let mut index = PostingsIndex::new();
+        let mut doc_lengths = vec![20u32; num_docs];
+        // Term 0 (rare, df = 3): doc 0 has high score (>= 800), docs 1 & 2 are long/low-score.
+        doc_lengths[0] = 6;
+        doc_lengths[1] = 160;
+        doc_lengths[2] = 160;
+        index.add_posting(SymId(0), 0, 8, 1)?;
+        index.add_posting(SymId(0), 1, 1, 1)?;
+        index.add_posting(SymId(0), 2, 1, 1)?;
+
+        // Term 1 (broader, df = 40): disjoint docs 10..50; doc 49 is a strong gold match.
+        for doc_id in 10..50u32 {
+            let tf = if doc_id == 49 { 10 } else { 1 };
+            if doc_id == 49 {
+                doc_lengths[doc_id as usize] = 6;
+            }
+            index.add_posting(SymId(1), doc_id, tf, 1)?;
+        }
+        // Term 2 (low-weight filler term) to ensure multi-doc corpus IDF is realistic.
+        for doc_id in 50..300u32 {
+            index.add_posting(SymId(2), doc_id, 1, 1)?;
+        }
+        index.finalize()?;
+        let avg_q8 = 256 * 20;
+        index.recompute_block_max_scores(&doc_lengths, avg_q8);
+        Ok((index, doc_lengths, avg_q8))
+    }
+
+    #[test]
+    fn taat_bmp_a1_does_not_drop_later_term_under_strong_intersect_trigger() -> EngineResult<()> {
+        let (index, doc_lengths, avg_q8) = build_strong_intersect_fixture()?;
+        let ctx = BmpQueryContext {
+            doc_lengths: &doc_lengths,
+            avg_doc_len_q8: avg_q8,
+            ..BmpQueryContext::default()
+        };
+        let q = [(SymId(0), 256u16), (SymId(1), 256u16)];
+        let mut scratch = BmpScratch::with_capacity(8, 32);
+        let mut bmp_out = Vec::new();
+        let mut ref_out = Vec::new();
+
+        // Production approximate alpha_q16 = 45_875 (< Q16_ONE) previously activated
+        // `strong_intersect` and skipped all new docs from Term 1.
+        daat_bmp_top_k(&index, &q, &ctx, 45_875, 8, &mut scratch, &mut bmp_out);
+        daat_exhaustive_top_k(&index, &q, &ctx, 8, &mut ref_out);
+
+        assert!(
+            bmp_out.iter().any(|&(doc_id, _)| doc_id == 49),
+            "gold doc 49 from later term must not be dropped by premature strong_intersect: bmp={bmp_out:?}, ref={ref_out:?}"
+        );
+        assert_eq!(
+            bmp_out.len(),
+            8,
+            "top_k=8 must fill all 8 slots: {bmp_out:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn taat_bmp_a1_never_skips_new_docs_when_top_k_unfilled() -> EngineResult<()> {
+        let (index, doc_lengths, avg_q8) = build_strong_intersect_fixture()?;
+        let ctx = BmpQueryContext {
+            doc_lengths: &doc_lengths,
+            avg_doc_len_q8: avg_q8,
+            ..BmpQueryContext::default()
+        };
+        let q = [(SymId(0), 256u16), (SymId(1), 256u16)];
+        let mut scratch = BmpScratch::with_capacity(8, 32);
+        let mut bmp_out = Vec::new();
+
+        // Term 0 only touches 3 docs while top_k = 12. Even with aggressive alpha_q16,
+        // no new docs from Term 1 may be skipped before top_k is actually filled.
+        daat_bmp_top_k(&index, &q, &ctx, 20_000, 12, &mut scratch, &mut bmp_out);
+        assert_eq!(
+            bmp_out.len(),
+            12,
+            "unfilled top_k must admit later-term candidates until top_k is full: {bmp_out:?}"
+        );
+        assert!(
+            bmp_out.iter().any(|&(doc_id, _)| doc_id == 49),
+            "gold doc 49 must enter when top_k is unfilled: {bmp_out:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn taat_bmp_a1_top_k_full_admits_beating_candidate_and_preserves_ub_pruning() -> EngineResult<()>
+    {
+        let (index, doc_lengths, avg_q8) = build_strong_intersect_fixture()?;
+        let ctx = BmpQueryContext {
+            doc_lengths: &doc_lengths,
+            avg_doc_len_q8: avg_q8,
+            ..BmpQueryContext::default()
+        };
+        let q = [(SymId(0), 256u16), (SymId(1), 256u16)];
+        let mut scratch = BmpScratch::with_capacity(8, 32);
+        let mut bmp_out = Vec::new();
+        let mut ref_out = Vec::new();
+
+        // top_k = 3 is filled by Term 0 (docs 0, 1, 2), with weak kth (docs 1, 2).
+        // Term 1's gold doc 49 beats docs 1 & 2 even after alpha scaling and must win top-3.
+        daat_bmp_top_k(&index, &q, &ctx, 45_875, 3, &mut scratch, &mut bmp_out);
+        daat_exhaustive_top_k(&index, &q, &ctx, 3, &mut ref_out);
+        assert_eq!(bmp_out.len(), 3);
+        assert!(
+            bmp_out.iter().any(|&(doc_id, _)| doc_id == 49),
+            "top_k full must admit Term 1 doc 49 when upper bound beats kth: bmp={bmp_out:?}, ref={ref_out:?}"
+        );
+        assert_eq!(
+            bmp_out[0].0, 0,
+            "doc 0 (highest IDF rare term + tf=8) remains top-1"
+        );
+        assert_eq!(
+            bmp_out[1].0, 49,
+            "doc 49 must displace weak Term 0 docs (1, 2) into top-2: {bmp_out:?}"
+        );
+
+        // When Term 1's scaled upper bound genuinely cannot beat a high kth (top_k = 1,
+        // kth = doc 0's high score, low weight on Term 1), normal UB pruning skips safely.
+        let q_low_t1 = [(SymId(0), 256u16), (SymId(1), 16u16)];
+        daat_bmp_top_k(
+            &index,
+            &q_low_t1,
+            &ctx,
+            Q16_ONE,
+            1,
+            &mut scratch,
+            &mut bmp_out,
+        );
+        daat_exhaustive_top_k(&index, &q_low_t1, &ctx, 1, &mut ref_out);
+        assert_eq!(bmp_out, ref_out);
+        assert_eq!(bmp_out[0].0, 0);
+        Ok(())
+    }
 }

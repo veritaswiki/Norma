@@ -165,6 +165,28 @@ pub fn compute_ring_frame_hash(
     *hasher.finalize().as_bytes()
 }
 
+pub fn encoded_frame_bytes(payload_len: usize) -> EngineResult<u64> {
+    if payload_len > MAX_WAL_FRAME_PAYLOAD {
+        return Err(EngineError::CapacityOverflow("wal frame payload"));
+    }
+    let _ =
+        u32::try_from(payload_len).map_err(|_| EngineError::CapacityOverflow("wal frame len"))?;
+    (WAL_RING_FRAME_HEADER_SIZE as u64)
+        .checked_add(payload_len as u64)
+        .ok_or(EngineError::CapacityOverflow("wal frame total"))
+}
+
+pub fn encoded_batch_bytes(items: &[(u16, u16, &[u8])]) -> EngineResult<u64> {
+    let mut total = 0u64;
+    for &(_, _, payload) in items {
+        let fb = encoded_frame_bytes(payload.len())?;
+        total = total
+            .checked_add(fb)
+            .ok_or(EngineError::CapacityOverflow("wal batch total"))?;
+    }
+    Ok(total)
+}
+
 pub(super) fn encode_ring_frame(
     ring_gen: u64,
     seq: u64,
@@ -469,17 +491,27 @@ impl RingWal {
             .last_seq
             .max(header.checkpointed_seq)
             .saturating_add(1);
+        let safe_cap = header.ring_capacity.max(1);
+        let effective_threshold = checkpoint_threshold.clamp(1, safe_cap);
         let wal = Self {
             path: path_buf,
             file,
             header,
             next_seq,
-            checkpoint_threshold: checkpoint_threshold.max(1),
+            checkpoint_threshold: effective_threshold,
             sync_on_commit,
             preallocate,
             scratch: Vec::with_capacity(512),
         };
         Ok((wal, recovery))
+    }
+
+    #[must_use]
+    pub fn safe_write_capacity_for_ring(ring_file_bytes: u64) -> u64 {
+        ring_file_bytes
+            .clamp(WAL_RING_MIN_FILE_BYTES, WAL_RING_MAX_FILE_BYTES)
+            .saturating_sub(WAL_RING_HEADER_SIZE)
+            .max(1)
     }
 
     pub fn path(&self) -> &Path {
@@ -488,6 +520,20 @@ impl RingWal {
 
     pub fn ring_data_cap(&self) -> u64 {
         self.header.ring_capacity
+    }
+
+    pub fn safe_write_capacity(&self) -> u64 {
+        self.header.ring_capacity
+    }
+
+    pub fn checkpoint_threshold(&self) -> u64 {
+        self.checkpoint_threshold
+    }
+
+    pub fn remaining_ring_capacity(&self) -> u64 {
+        self.header
+            .ring_capacity
+            .saturating_sub(self.header.active_len)
     }
 
     pub fn header(&self) -> RingWalHeader {
@@ -521,9 +567,35 @@ impl RingWal {
             || self.header.active_len >= self.header.ring_capacity
     }
 
+    pub fn would_overflow_bytes(&self, encoded_bytes: u64) -> bool {
+        self.header
+            .active_len
+            .checked_add(encoded_bytes)
+            .is_none_or(|total| total > self.header.ring_capacity)
+    }
+
     pub fn would_overflow(&self, payload_len: usize) -> bool {
-        let frame_bytes = (WAL_RING_FRAME_HEADER_SIZE as u64).saturating_add(payload_len as u64);
-        self.header.active_len.saturating_add(frame_bytes) > self.header.ring_capacity
+        match encoded_frame_bytes(payload_len) {
+            Ok(frame_bytes) => self.would_overflow_bytes(frame_bytes),
+            Err(_) => true,
+        }
+    }
+
+    pub fn would_overflow_batch(&self, items: &[(u16, u16, &[u8])]) -> bool {
+        match encoded_batch_bytes(items) {
+            Ok(batch_bytes) => self.would_overflow_bytes(batch_bytes),
+            Err(_) => true,
+        }
+    }
+
+    pub fn can_append_bytes(&self, encoded_bytes: u64) -> bool {
+        let Some(total_active) = self.header.active_len.checked_add(encoded_bytes) else {
+            return false;
+        };
+        if total_active <= self.header.ring_capacity {
+            return true;
+        }
+        self.header.active_start_off == WAL_RING_HEADER_SIZE || self.header.active_len == 0
     }
 
     pub fn set_sync_on_commit(&mut self, enabled: bool) {
@@ -561,6 +633,31 @@ impl RingWal {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        let batch_bytes = encoded_batch_bytes(items)?;
+        let item_count = u64::try_from(items.len())
+            .map_err(|_| EngineError::CapacityOverflow("wal sequence overflow"))?;
+        let _ = self
+            .next_seq
+            .checked_add(item_count)
+            .ok_or(EngineError::CapacityOverflow("wal sequence overflow"))?;
+        let data_cap = self.header.ring_capacity;
+        let total_active = self
+            .header
+            .active_len
+            .checked_add(batch_bytes)
+            .ok_or(EngineError::CapacityOverflow("wal current_bytes"))?;
+        let rebase_empty_for_ext = if total_active > data_cap {
+            if self.header.active_start_off == WAL_RING_HEADER_SIZE {
+                false
+            } else if self.header.active_len == 0 {
+                true
+            } else {
+                return Err(EngineError::CapacityOverflow("wal ring full"));
+            }
+        } else {
+            false
+        };
+
         self.scratch.clear();
         let mut seqs = Vec::with_capacity(items.len());
         let mut seq = self.next_seq;
@@ -581,7 +678,11 @@ impl RingWal {
         }
         let written = u64::try_from(self.scratch.len())
             .map_err(|_| EngineError::CapacityOverflow("wal written bytes"))?;
-        let data_cap = self.header.ring_capacity;
+        if written != batch_bytes {
+            return Err(EngineError::Codec(
+                "wal batch encoded length mismatch".into(),
+            ));
+        }
         if sync_now && !self.preallocate {
             let target = WAL_RING_HEADER_SIZE.saturating_add(data_cap);
             let mut pos = self.file.metadata()?.len();
@@ -601,18 +702,20 @@ impl RingWal {
             }
             self.preallocate = true;
         }
+        let write_start_off = if rebase_empty_for_ext {
+            WAL_RING_HEADER_SIZE
+        } else {
+            self.header.active_start_off
+        };
         ring_write_bytes(
             &self.file,
-            self.header.active_start_off,
+            write_start_off,
             self.header.active_len,
             data_cap,
             &self.scratch,
         )?;
-        self.header.active_len = self
-            .header
-            .active_len
-            .checked_add(written)
-            .ok_or(EngineError::CapacityOverflow("wal current_bytes"))?;
+        self.header.active_start_off = write_start_off;
+        self.header.active_len = total_active;
         let hdr_bytes = self.header.encode();
         pwrite_all_at(&self.file, &hdr_bytes, 0)?;
         if sync_now {

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use norma_core::fxhash::FxHashMap;
 use norma_core::{
     Anchor, Atom, AtomKind, AtomValue, LifecycleState, QueryTokenScratch, ScopeKey,
@@ -15,6 +17,12 @@ use crate::native_db::soa_meta_codec::{
     append_value_text, build_alias_graph, build_trigger_entry, decode_meta_index,
     encode_meta_index, extract_alias_edges_from_atom, index_trigger_tokens,
 };
+
+static SOA_META_REBUILD_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn soa_meta_rebuild_count() -> u64 {
+    SOA_META_REBUILD_COUNT.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SoaTriggerEntry {
@@ -405,6 +413,7 @@ impl SoaMetaIndex {
     ) where
         F: Fn(&Atom) -> bool,
     {
+        SOA_META_REBUILD_COUNT.fetch_add(1, Ordering::Relaxed);
         self.clear();
         let mut triggers_by_tok: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
         let mut alias_edges = Vec::new();

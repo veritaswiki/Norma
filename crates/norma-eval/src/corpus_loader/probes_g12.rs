@@ -496,14 +496,14 @@ pub(super) fn extract_cjk_phrase_slice(
         } else {
             if run.len() >= min_chars {
                 let take = run.len().min(max_chars);
-                return Some(run[..take].iter().collect());
+                return Some(run.iter().take(take).collect());
             }
             run.clear();
         }
     }
     if run.len() >= min_chars {
         let take = run.len().min(max_chars);
-        return Some(run[..take].iter().collect());
+        return Some(run.iter().take(take).collect());
     }
     None
 }
@@ -520,8 +520,8 @@ pub(super) fn extract_mixed_cjk_ascii(text: &str) -> Option<(String, String, Str
             while r < chars.len() && is_cjk_char(chars[r]) && (r - (i + 1)) < 3 {
                 r += 1;
             }
-            let ascii_part: String = chars[l..=i].iter().collect();
-            let cjk_part: String = chars[(i + 1)..r].iter().collect();
+            let ascii_part: String = chars.get(l..=i).unwrap_or(&[]).iter().collect();
+            let cjk_part: String = chars.get((i + 1)..r).unwrap_or(&[]).iter().collect();
             if ascii_part.len() >= 3 && cjk_part.chars().count() >= 2 {
                 let merged = format!("{ascii_part}{cjk_part}");
                 return Some((merged, ascii_part, cjk_part));

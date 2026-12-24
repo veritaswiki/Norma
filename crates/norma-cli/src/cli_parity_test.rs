@@ -164,6 +164,8 @@ fn auto_blob_cli_recall_compile_and_deref_parity() {
             limit: 5,
             include_quarantine: false,
             explain: false,
+            question_date: None,
+            reference_timestamp_ms: None,
             db: None,
             json: true,
         },
@@ -187,6 +189,8 @@ fn auto_blob_cli_recall_compile_and_deref_parity() {
         prev_frame: None,
         known_prefix_hash: None,
         include_quarantine: false,
+        question_date: None,
+        reference_timestamp_ms: None,
         format: CompileFormat::Json,
     };
     run_compile_cmd(&store, &compile_args).expect("run_compile_cmd");
@@ -273,6 +277,8 @@ fn auto_blob_cli_recall_compile_and_deref_parity() {
             limit: 5,
             include_quarantine: false,
             explain: false,
+            question_date: None,
+            reference_timestamp_ms: None,
             db: None,
             json: true,
         },
@@ -283,4 +289,124 @@ fn auto_blob_cli_recall_compile_and_deref_parity() {
         .iter()
         .find(|h| h.blob_refs.contains(&blob_id));
     assert!(matched.is_some());
+}
+
+#[test]
+fn cli_compile_recall_explain_temporal_anchor_parity() {
+    let dir = IsolatedTempDir::create("norma-cli-parity-temporal").expect("create temp dir");
+    let store = NormaStore::open(StoreConfig::new(dir.path())).expect("open store");
+    let space = "cli-temporal-parity";
+
+    let target_cli = Cli::try_parse_from([
+        "norma",
+        "assert",
+        "--space",
+        space,
+        "--kind",
+        "state",
+        "--subject",
+        "session:s1:user",
+        "--slot",
+        "content",
+        "--value",
+        "[2023-03-25 | s1 | user] I bought a vintage Leica rangefinder camera at the market.",
+        "--witness",
+        "tool_receipt",
+    ])
+    .expect("parse target assert");
+    if let Command::Assert(ref args) = target_cli.command {
+        run_assert_cmd(&store, args).expect("assert target");
+    }
+
+    for i in 0..16usize {
+        let sess = format!("pad_{i:02}");
+        let subject = format!("session:{sess}:user");
+        let val = format!(
+            "[2023-01-{:02} | {sess} | user] Note {i:02}: I bought standard studio notebook item_{i:02}.",
+            (i % 28) + 1
+        );
+        let pad_cli = Cli::try_parse_from([
+            "norma",
+            "assert",
+            "--space",
+            space,
+            "--kind",
+            "state",
+            "--subject",
+            &subject,
+            "--slot",
+            "content",
+            "--value",
+            &val,
+            "--witness",
+            "tool_receipt",
+        ])
+        .expect("parse pad assert");
+        if let Command::Assert(ref args) = pad_cli.command {
+            run_assert_cmd(&store, args).expect("assert pad");
+        }
+    }
+
+    let recall_cli = Cli::try_parse_from([
+        "norma",
+        "recall",
+        "What did I buy two months ago?",
+        "--space",
+        space,
+        "--question-date",
+        "2023-05-25",
+        "--limit",
+        "5",
+        "--json",
+    ])
+    .expect("parse recall with question-date");
+    if let Command::Recall(ref args) = recall_cli.command {
+        let out = build_recall_output(&store, args).expect("recall with question-date");
+        assert!(!out.hits.is_empty());
+        assert!(
+            format!("{:?}", out.hits[0].atom).contains("vintage Leica"),
+            "question-date should rank 2023-03-25 hit first: {:?}",
+            out.hits[0].atom
+        );
+    } else {
+        panic!("expected Recall command");
+    }
+
+    let explain_cli = Cli::try_parse_from([
+        "norma",
+        "--data-dir",
+        dir.path().to_str().expect("dir str"),
+        "explain",
+        "What did I buy two months ago?",
+        "--space",
+        space,
+        "--reference-timestamp-ms",
+        "1684972800000",
+        "--limit",
+        "5",
+        "--json",
+    ])
+    .expect("parse explain with reference-timestamp-ms");
+    dispatch(explain_cli).expect("dispatch explain with reference-timestamp-ms");
+
+    let compile_cli = Cli::try_parse_from([
+        "norma",
+        "--data-dir",
+        dir.path().to_str().expect("dir str"),
+        "compile",
+        "--space",
+        space,
+        "--query",
+        "What did I buy two months ago?",
+        "--question-date",
+        "2023-05-25",
+        "--max-tokens",
+        "350",
+        "--prefix-ratio",
+        "0.0",
+        "--format",
+        "json",
+    ])
+    .expect("parse compile with question-date");
+    dispatch(compile_cli).expect("dispatch compile with question-date");
 }

@@ -6,6 +6,7 @@ use norma_core::{
 };
 use norma_store::bulk::{BulkAtomInput, BulkAtomStatus, BulkIngestItem};
 
+#[cfg(test)]
 use super::MAX_ASSERT_BATCH_ITEMS;
 use crate::mcp_dispatch::{current_unix_ms, non_empty_owned, opt_non_empty};
 
@@ -320,20 +321,31 @@ fn parse_kind(item: &mut RawBatchAtomItem, idx: usize) -> Result<AtomKind, Strin
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_assert_batch_items(
     v: JsonValue,
     harness: &str,
     agent: &str,
     session_id: &str,
 ) -> Result<(Vec<BulkIngestItem>, Vec<String>), String> {
+    parse_assert_batch_items_with_limit(v, harness, agent, session_id, MAX_ASSERT_BATCH_ITEMS)
+}
+
+pub(crate) fn parse_assert_batch_items_with_limit(
+    v: JsonValue,
+    harness: &str,
+    agent: &str,
+    session_id: &str,
+    max_items: usize,
+) -> Result<(Vec<BulkIngestItem>, Vec<String>), String> {
     let raw =
         RawBatchRequest::from_json(&v).map_err(|e| format!("invalid batch ingest args: {e}"))?;
     if raw.items.is_empty() {
         return Err("invalid batch ingest args: 'items' must contain at least 1 entry".into());
     }
-    if raw.items.len() > MAX_ASSERT_BATCH_ITEMS {
+    if raw.items.len() > max_items {
         return Err(format!(
-            "invalid batch ingest args: items count {} exceeds maximum {MAX_ASSERT_BATCH_ITEMS}",
+            "invalid batch ingest args: items count {} exceeds maximum {max_items}",
             raw.items.len()
         ));
     }

@@ -18,11 +18,11 @@ USAGE:
   norma [GLOBAL FLAGS] <SUBCOMMAND> [ARGS]
 
 GLOBAL FLAGS:
-  --data-dir <PATH>          Storage directory [env: NORMA_DATA_DIR]
-  --durability <normal|full> Durability mode [env: NORMA_DURABILITY]
-  --strict-reject-secrets    Fail closed on detected secrets [env: NORMA_STRICT_REJECT_SECRETS]
-  -h, --help                 Print help
-  -V, --version              Print version
+  --data-dir <PATH>                      Storage directory [env: NORMA_DATA_DIR]
+  --durability <normal|full|bulk-ingest> Durability mode [env: NORMA_DURABILITY]
+  --strict-reject-secrets                Fail closed on detected secrets [env: NORMA_STRICT_REJECT_SECRETS]
+  -h, --help                             Print help
+  -V, --version                          Print version
 
 SUBCOMMANDS:
   serve           Start UDS NORM/1-BIN server
@@ -97,8 +97,9 @@ fn parse_durability(raw: &str) -> Result<CliDurability, CliError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "normal" => Ok(CliDurability::Normal),
         "full" => Ok(CliDurability::Full),
+        "bulk-ingest" | "bulk_ingest" => Ok(CliDurability::BulkIngest),
         _ => Err(err_arg(format!(
-            "invalid durability '{raw}' (expected normal|full)"
+            "invalid durability '{raw}' (expected normal|full|bulk-ingest)"
         ))),
     }
 }

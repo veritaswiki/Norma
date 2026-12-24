@@ -322,7 +322,7 @@ pub(super) fn write_payload_v4(
     w: &mut BinaryWriter,
     ev: &EventRecord,
     space: &SpaceState,
-    atom_idx_map: &FxHashMap<String, u32>,
+    atom_idx_map: &FxHashMap<&str, u32>,
     base_ts: i64,
     pool: &mut StrPool,
 ) -> EngineResult<()> {
@@ -338,7 +338,7 @@ pub(super) fn write_payload_v4(
                 status,
                 blob_ids,
             } => {
-                if let Some(&aidx) = atom_idx_map.get(atom_id)
+                if let Some(&aidx) = atom_idx_map.get(atom_id.as_str())
                     && space_id == &ev.space_id
                     && space
                         .epistemic
@@ -367,7 +367,7 @@ pub(super) fn write_payload_v4(
                 }
             }
             LedgerOp::UpsertAtom { atom } => {
-                if let Some(&aidx) = atom_idx_map.get(&atom.atom_id)
+                if let Some(&aidx) = atom_idx_map.get(atom.atom_id.as_str())
                     && space
                         .epistemic
                         .get_atom(&atom.atom_id)

@@ -170,13 +170,25 @@ impl NativeDb {
                             .cloned()
                             .collect());
                     }
-                    if after_seq >= space.persisted_event_count {
-                        return Ok(Vec::new());
+                    let mut out = Vec::new();
+                    if after_seq < space.persisted_event_count
+                        && let Some(raw) = self.inner.read_persisted_space(sp)?
+                    {
+                        out = decode_space_events_slice(&raw, &space.epistemic, after_seq, limit)?;
                     }
-                    if let Some(raw) = self.inner.read_persisted_space(sp)? {
-                        return decode_space_events_slice(&raw, &space.epistemic, after_seq, limit);
+                    if out.len() < limit && space.epistemic.ledger().base_seq() > 0 {
+                        let rem = limit.saturating_sub(out.len());
+                        let tail_after = out.last().map_or(after_seq, |ev| ev.event_seq);
+                        out.extend(
+                            space
+                                .epistemic
+                                .ledger()
+                                .events_after(Some(sp), tail_after, rem)
+                                .into_iter()
+                                .cloned(),
+                        );
                     }
-                    return Ok(Vec::new());
+                    return Ok(out);
                 }
             }
             let mut shard = shard_arc.write_exclusive()?;

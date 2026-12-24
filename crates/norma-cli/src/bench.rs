@@ -210,7 +210,7 @@ pub fn run_bench(args: &BenchArgs, durability: DurabilityMode) -> Result<BenchRe
         }
     }
     let raw_t = if args.threads.is_empty() {
-        &DEFAULT_SCALING_THREADS[..]
+        DEFAULT_SCALING_THREADS.as_slice()
     } else {
         &args.threads
     };

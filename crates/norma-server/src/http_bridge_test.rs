@@ -678,3 +678,39 @@ fn config_validate_enforces_local_admin_boundary_and_rejects_downgrades() {
             .is_err()
     );
 }
+
+#[test]
+fn http_bridge_config_and_scoped_key_debug_redact_secrets() {
+    use crate::{AuthPolicyTable, ScopedKeyRecord, SpacePermission};
+    let raw_token = "tok-bridge-synthetic-a1b2c3d4";
+    let raw_scoped = "tok-scoped-synthetic-e5f6a7b8";
+    let rec = ScopedKeyRecord::from_plaintext_token(
+        "k-debug-test",
+        raw_scoped,
+        vec!["*".to_string()],
+        vec![SpacePermission::Read],
+        false,
+    );
+    let rec_dbg = format!("{rec:?}");
+    assert!(!rec_dbg.contains(raw_scoped), "plaintext token leaked");
+    assert!(
+        !rec_dbg.contains(&rec.token_blake3_hex),
+        "token_blake3_hex leaked in Debug: {rec_dbg}"
+    );
+    assert!(rec_dbg.contains("[BLAKE3_DIGEST]"));
+
+    let cfg = HttpBridgeConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        std::path::PathBuf::from("/tmp/norma-debug-test.sock"),
+    )
+    .with_auth_token(Some(raw_token.to_string()))
+    .with_auth_policy(Some(Arc::new(AuthPolicyTable {
+        keys: vec![rec],
+        allow_loopback_unauthenticated: false,
+        strict_ingress_reject_default: false,
+    })));
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(!cfg_dbg.contains(raw_token), "auth_token leaked: {cfg_dbg}");
+    assert!(cfg_dbg.contains("[REDACTED]"));
+    assert!(cfg_dbg.contains("auth_policy_key_count: 1"));
+}

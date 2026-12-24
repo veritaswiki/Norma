@@ -1331,3 +1331,16 @@ fn consolidator_routes_preferences_to_stratum0_doctree_arc_anchors_and_rare_enti
         "Stratum 0 prefix with UserProfilePreference must stay KV-cache stable"
     );
 }
+
+#[test]
+fn distill_worker_config_debug_redacts_bearers() {
+    let distill_val = "distill-header-value-alpha";
+    let decision_val = "decision-header-value-beta";
+    let mut cfg = DistillWorkerConfig::new("http://127.0.0.1:18080/v1/chat", "mock-model");
+    cfg.distill_bearer = Some(distill_val.to_string());
+    cfg.decision_bearer = Some(decision_val.to_string());
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains(distill_val), "distill_bearer leaked: {dbg}");
+    assert!(!dbg.contains(decision_val), "decision_bearer leaked: {dbg}");
+    assert!(dbg.contains("[REDACTED]"), "missing [REDACTED]: {dbg}");
+}
