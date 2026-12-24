@@ -1,12 +1,12 @@
 # Linux preview release gates · 发布前检查
 
-Maintainer checklist. [0.4.2](https://github.com/veritaswiki/Norma/releases/tag/v0.4.2) is live. See [installation instructions](linux-preview.md). 0.4.2 已发布。以下为维护者验收清单。
+Maintainer checklist. [0.4.3](https://github.com/veritaswiki/Norma/releases/tag/v0.4.3) Linux x86-64 preview bundle is prepared locally (macOS Apple Silicon `darwin-arm64` `.pyz` SHA-256 pending macOS CI/host release build). See [installation instructions](linux-preview.md). 0.4.3 Linux x86-64 预览包已完成本地构建准备（macOS Apple Silicon `darwin-arm64` `.pyz` SHA-256 待 macOS 真机/CI 构建补齐）。以下为维护者验收清单。
 
 1. Confirm the public source revision and version. Rebuild in two clean directories, compare digests and inspect notices. Check the executable's glibc symbols, architecture and dynamic dependencies. Run the preview tests with Codex in PATH. Test offline as a non-root user without Cargo or a C compiler and with `/proc` mounted. Confirm a broken upgrade preserves the old executable and uninstall preserves real test data.
 2. With separate approval, attach the exact `.pyz`, its `.sha256` and the recording to the fixed GitHub Release. Publish the digest separately. Verify anonymously from a fresh machine **before** offering this command to users. If any bytes change, regenerate the digest and repeat verification. Never reuse a released tag for changed bytes.
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.2-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.2/$f" -o "$f"; echo "94abbc00ccd81f418d01781a56b980bcc0e49561cbe22973bc3a5ed2934b9961  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")
 ```
 
 先确认版本、复构摘要、运行库和许可，再用无编译器环境验证失败回退与保留数据。获得发布授权后上传固定版本和实拍，独立公布摘要，匿名验收通过才将上面命令移至用户入口。不要覆盖已发版本。

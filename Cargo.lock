@@ -99,7 +99,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "norma-cli"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "norma-core",
  "norma-server",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "norma-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "blake3",
  "regex",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "norma-engine"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "norma-eval"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "blake3",
  "norma-core",
@@ -140,14 +140,14 @@ dependencies = [
 
 [[package]]
 name = "norma-ingest"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "norma-core",
 ]
 
 [[package]]
 name = "norma-lexicon"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "norma-lexicon-gen"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "blake3",
  "fst",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "norma-server"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "blake3",
  "norma-core",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "norma-store"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "norma-sys"
-version = "0.4.2"
+version = "0.4.3"
 
 [[package]]
 name = "regex"

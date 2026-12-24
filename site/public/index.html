@@ -441,16 +441,115 @@
       .stats {
         display: grid;
         grid-template-columns: 1fr 1fr;
-        gap: 22px;
+        gap: 20px;
+      }
+      .stat-card {
+        border-top: 1px solid var(--line);
+        padding-top: 14px;
+        min-width: 0;
+      }
+      .stat-card small {
+        display: block;
+        color: var(--muted);
+        font-weight: 600;
       }
       .stats b {
         display: block;
-        font: normal 46px Georgia;
+        font: normal 42px Georgia;
         color: var(--accent);
-        margin: 12px 0;
+        margin: 8px 0 6px;
+        line-height: 1.05;
       }
-      .stats p {
-        grid-column: 1/-1;
+      .stat-card.weak b {
+        color: var(--ink);
+      }
+      .stat-meta {
+        display: block;
+        font: 12px/1.5 var(--mono);
+        color: var(--ink);
+        margin-bottom: 6px;
+      }
+      .stat-card.weak .stat-meta {
+        color: var(--accent);
+      }
+      .stat-desc {
+        display: block;
+        font-size: 14px;
+        color: var(--muted);
+        line-height: 1.45;
+      }
+      .bench-details {
+        grid-column: 1 / -1;
+        margin-top: 28px;
+        display: grid;
+        gap: 24px;
+        min-width: 0;
+      }
+      .bench-block {
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: #fdfdf8;
+        padding: 18px 20px;
+        min-width: 0;
+      }
+      .bench-block h3 {
+        font-size: 16px;
+        margin: 0 0 6px;
+      }
+      #evidence .bench-sub {
+        font-size: 13px;
+        color: var(--muted);
+        margin: 0 0 14px;
+        max-width: none;
+      }
+      .bench-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14px;
+      }
+      .bench-table th,
+      .bench-table td {
+        text-align: left;
+        vertical-align: top;
+        padding: 10px 14px 10px 0;
+        border-top: 1px solid var(--line);
+        overflow-wrap: break-word;
+      }
+      .bench-table td:first-child,
+      .bench-table td:nth-child(2) {
+        white-space: nowrap;
+      }
+      .bench-table td:last-child {
+        padding-right: 0;
+      }
+      .bench-table th {
+        border-top: 0;
+        font: 600 11px/1.4 var(--mono);
+        letter-spacing: 0.8px;
+        text-transform: uppercase;
+        color: var(--muted);
+        padding-top: 0;
+      }
+      .bench-table .num {
+        font-family: var(--mono);
+        white-space: nowrap;
+      }
+      .delta-pos {
+        color: #176344;
+        font-weight: bold;
+      }
+      .delta-neg {
+        color: var(--accent);
+        font-weight: bold;
+      }
+      #evidence .bench-footnote {
+        font-size: 13px;
+        color: var(--muted);
+        max-width: none;
+        line-height: 1.55;
+      }
+      .bench-cell-label {
+        display: none;
       }
       footer {
         border-top: 1px solid var(--line);
@@ -511,8 +610,10 @@
         .brand svg {
           width: 29px;
         }
-        nav a:first-child,
-        nav a:nth-child(2) {
+        nav {
+          gap: 14px;
+        }
+        nav .hide-sm {
           display: none;
         }
         nav button {
@@ -576,10 +677,50 @@
           padding: 10px;
         }
         .stats {
-          gap: 14px;
+          grid-template-columns: 1fr;
+          gap: 16px;
         }
         .stats b {
           font-size: 34px;
+        }
+        .bench-block {
+          padding: 14px;
+        }
+        .bench-table thead {
+          display: none;
+        }
+        .bench-table,
+        .bench-table tbody,
+        .bench-table tr,
+        .bench-table td {
+          display: block;
+          width: 100%;
+        }
+        .bench-table tr {
+          border-top: 1px solid var(--line);
+          padding: 12px 0;
+        }
+        .bench-table tr:first-child {
+          border-top: 0;
+          padding-top: 4px;
+        }
+        .bench-table td {
+          border-top: 0;
+          padding: 3px 0;
+          font-size: 13px;
+          overflow-wrap: anywhere;
+        }
+        .bench-table td:first-child,
+        .bench-table td:nth-child(2),
+        .bench-table .num {
+          white-space: normal;
+        }
+        .bench-cell-label {
+          display: inline;
+          font: 600 11px/1.4 var(--mono);
+          text-transform: uppercase;
+          color: var(--muted);
+          margin-right: 6px;
         }
         article {
           padding: 16px;
@@ -614,8 +755,9 @@
           >Norma</a
         >
         <nav>
-          <a href="#install" data-zh="安装">Install</a
-          ><a href="#codex">Codex MCP</a><button id="lang">中文</button
+          <a class="hide-sm" href="#install" data-zh="安装">Install</a
+          ><a href="#evidence" data-zh="评测">Benchmarks</a
+          ><a class="hide-sm" href="#codex">Codex MCP</a><button id="lang">中文</button
           ><a href="https://github.com/veritaswiki/Norma">GitHub ↗</a>
         </nav>
       </header>
@@ -623,9 +765,9 @@
         <div class="intro">
           <a
             class="eyebrow"
-            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.2"
-            data-zh="Linux 预览版 · v0.4.2"
-            >Linux preview · v0.4.2</a
+            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
+            data-zh="Linux 预览版 · v0.4.3"
+            >Linux preview · v0.4.3</a
           >
           <h1>
             <span data-zh="让智能体记住">Agent memory</span><br /><span
@@ -745,21 +887,22 @@
         <div>
           <article>
             <div class="row">
-              <small>Bash · v0.4.2</small
+              <small>Bash · v0.4.3</small
               ><button class="copy" data-zh="复制命令">Copy command</button>
             </div>
             <pre>
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.2-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.2/$f" -o "$f"; echo "94abbc00ccd81f418d01781a56b980bcc0e49561cbe22973bc3a5ed2934b9961  $f" | sha256sum -c -; python3 "$f")</pre>
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")</pre>
           </article>
           <p>
             <span
-              data-zh="仅 Linux x86-64，实测 Debian 13。需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录。请仅用模拟数据。"
+              data-zh="仅 Linux x86-64，实测 Debian 13。需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录。请仅用模拟数据。macOS ARM64 摘要待 macOS 发版构建补齐。"
               >Linux x86-64 only, tested on Debian 13. Requires Python 3.9+,
               glibc 2.39+, libgcc_s, curl, sha256sum, /proc and an executable
-              temp directory. Use synthetic data.</span
+              temp directory. Use synthetic data. macOS ARM64 SHA-256 pending
+              macOS release build.</span
             >
             <a
-              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.2"
+              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
               data-zh="下载与校验 ↗"
               >Downloads &amp; checksums ↗</a
             >
@@ -813,7 +956,7 @@
             </summary>
             <p>
               <a
-                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.2"
+                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
                 data-zh="下载 .pyz 与 .sha256"
                 >Download the .pyz and .sha256</a
               >
@@ -828,7 +971,7 @@
                 ><button class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
-sha256sum -c norma-0.4.2-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.2-linux-x86_64.pyz --install</pre>
+sha256sum -c norma-0.4.3-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.3-linux-x86_64.pyz --install</pre>
             </article>
           </details>
           <details>
@@ -848,7 +991,7 @@ sha256sum -c norma-0.4.2-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.2-
                 ><button class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
-python3 norma-0.4.2-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
+python3 norma-0.4.3-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
             </article>
           </details>
           <details>
@@ -868,14 +1011,14 @@ python3 norma-0.4.2-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-
               </div>
               <pre>
 codex mcp remove norma-preview
-python3 norma-0.4.2-linux-x86_64.pyz --uninstall</pre>
+python3 norma-0.4.3-linux-x86_64.pyz --uninstall</pre>
             </article>
           </details>
         </div>
       </section>
       <section class="band" id="clients">
         <div>
-          <small>04 / Linux x86-64 · v0.4.2</small>
+          <small>04 / Linux x86-64 · v0.4.3</small>
           <h2 data-zh="客户端实测">Client checks.</h2>
           <p
             data-zh="程序调用实测，不代表模型能自主选择工具。不同客户端默认使用独立库。"
@@ -917,35 +1060,253 @@ python3 norma-0.4.2-linux-x86_64.pyz --uninstall</pre>
       </section>
       <section class="band" id="evidence">
         <div>
-          <small data-zh="05 / 合成评测">05 / Synthetic benchmark</small>
+          <small data-zh="05 / 严公平评测 · v0.4.3"
+            >05 / Strict fair benchmarks · v0.4.3</small
+          >
           <h2 data-zh="看原始证据">Check the data.</h2>
+          <p
+            data-zh="固定公开基准上的 v0.4.3 冻结实测，对比 BM25：同时披露零 LLM 检索优势、严公平问答收益，以及开放偏好合成的已知弱项。"
+          >
+            Frozen v0.4.3 results against BM25 on fixed public suites, showing
+            zero-LLM retrieval gains, strict-fair QA accuracy, and known
+            weaknesses.
+          </p>
           <p>
             <a
               href="https://github.com/veritaswiki/Norma#reproduce-the-results"
-              data-zh="复现实验 ↗"
-              >Reproduce the results ↗</a
+              data-zh="复现实验与完整分项 ↗"
+              >Reproduce &amp; full breakdown ↗</a
             >
           </p>
         </div>
         <div class="stats">
-          <div>
-            <b>0 / 499</b
-            ><span data-zh="500 次写入、499 次明确替换后，最终召回的旧值。"
-              >Stale values recalled after 500 writes with 499 explicit
-              replacements.</span
+          <div class="stat-card">
+            <small>PrecisionMemBench · 77</small>
+            <b>92.21%</b>
+            <span class="stat-meta" data-zh="vs BM25 10.39% · +81.82 pp"
+              >vs BM25 10.39% · +81.82 pp</span
+            >
+            <span
+              class="stat-desc"
+              data-zh="零 LLM 状态更新与冲突追踪；本地合成验证 0 / 499 旧值泄露、20 / 20 冲突标记。"
+              >Zero-LLM state updates &amp; conflict tracking; local synthetic
+              check: 0 / 499 stale recalled, 20 / 20 conflicts flagged.</span
             >
           </div>
-          <div>
-            <b>20 / 20</b
-            ><span data-zh="人为构造的冲突在编译上下文中被标记。"
-              >Constructed conflicts flagged in compiled context.</span
+          <div class="stat-card">
+            <small>LongMemEval-S · 500 Open QA</small>
+            <b>72.00%</b>
+            <span class="stat-meta" data-zh="360/500 · +12.60 pp (vs 59.40%)"
+              >360/500 · +12.60 pp (vs 59.40%)</span
             >
+            <span
+              class="stat-desc"
+              data-zh="DeepSeek V4.1 Flash（raw_response=None，ctx ≤ 4,400 tok），上下文 token 少 12.0%、总 prompt 少 6.7%。"
+              >DeepSeek V4.1 Flash (raw_response=None, ctx &lt;= 4,400 tok);
+              -12.0% context tokens, -6.7% total prompt tokens.</span
+            >
+          </div>
+          <div class="stat-card">
+            <small>recall-eval · 676 (6 slices)</small>
+            <b>61.98%</b>
+            <span class="stat-meta" data-zh="419/676 · +17.01 pp (vs 44.97%)"
+              >419/676 · +17.01 pp (vs 44.97%)</span
+            >
+            <span
+              class="stat-desc"
+              data-zh="零 LLM micro found@8；LegalBench-RAG（776 题）recall@5 32.93% vs 17.15%（+15.78 pp，unplaced_chars = 0）。"
+              >Zero-LLM micro found@8; LegalBench-RAG (776 Qs) recall@5 32.93%
+              vs 17.15% (+15.78 pp, unplaced_chars = 0).</span
+            >
+          </div>
+          <div class="stat-card weak">
+            <small>PersonaMem 32k · 589 MCQ</small>
+            <b>64.86%</b>
+            <span class="stat-meta" data-zh="382/589 · -4.07 pp · 已知弱项"
+              >382/589 · -4.07 pp · Known weakness</span
+            >
+            <span
+              class="stat-desc"
+              data-zh="vs BM25 68.93%（上下文 token 少 14.9%）；零 LLM / 零向量约束下开放偏好合成偏弱。"
+              >vs BM25 68.93% (-14.9% context tokens); open-ended preference
+              synthesis remains weaker without LLM or embeddings.</span
+            >
+          </div>
+        </div>
+        <div class="bench-details">
+          <div class="bench-block">
+            <h3 data-zh="Phase 1 · 零 LLM 检索赛道（1,529 题，Norma v0.4.3 vs BM25）">
+              Phase 1 · Zero-LLM retrieval track (1,529 questions, Norma v0.4.3
+              vs BM25)
+            </h3>
+            <p
+              class="bench-sub"
+              data-zh="无 LLM、无向量嵌入服务、纯本地确定性检索。"
+            >
+              Local deterministic retrieval with no LLM and no embedding service.
+            </p>
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th data-zh="基准集">Benchmark</th>
+                  <th data-zh="指标">Metric</th>
+                  <th>Norma v0.4.3</th>
+                  <th>BM25</th>
+                  <th data-zh="差值">Delta</th>
+                  <th data-zh="分片与说明">Slices &amp; notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>PrecisionMemBench</strong> (77)</td>
+                  <td>
+                    <span class="bench-cell-label" data-zh="指标">Metric</span
+                    ><span data-zh="准确率">Accuracy</span>
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">Norma</span>92.21%
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">BM25</span>10.39%
+                  </td>
+                  <td class="num delta-pos">
+                    <span class="bench-cell-label" data-zh="差值">Delta</span
+                    >+81.82 pp
+                  </td>
+                  <td data-zh="确定性状态替换与冲突识别">
+                    Deterministic state supersession &amp; conflict detection
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <strong>recall-eval</strong>
+                    <span data-zh="（6 分片，676 题）">(6 slices, 676)</span>
+                  </td>
+                  <td>
+                    <span class="bench-cell-label" data-zh="指标">Metric</span
+                    >micro found@8
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">Norma</span>61.98% (419/676)
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">BM25</span>44.97%
+                  </td>
+                  <td class="num delta-pos">
+                    <span class="bench-cell-label" data-zh="差值">Delta</span
+                    >+17.01 pp
+                  </td>
+                  <td>
+                    sharegpt-en 100.0%, sharegpt-zh 98.0%, swe-chat-pt 72.22%,
+                    pi-sessions 47.00% (p50 248ms), funes-memory 46.67% (p50
+                    52.6ms)
+                  </td>
+                </tr>
+                <tr>
+                  <td><strong>LegalBench-RAG</strong> (776)</td>
+                  <td>
+                    <span class="bench-cell-label" data-zh="指标">Metric</span
+                    >recall@5
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">Norma</span>32.93%
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">BM25</span>17.15%
+                  </td>
+                  <td class="num delta-pos">
+                    <span class="bench-cell-label" data-zh="差值">Delta</span
+                    >+15.78 pp
+                  </td>
+                  <td>unplaced_chars = 0</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="bench-block">
+            <h3 data-zh="Phase 2 · 严公平问答赛道（DeepSeek V4.1 Flash，raw_response=None，ctx ≤ 4,400 tok）">
+              Phase 2 · Strict fair QA track (DeepSeek V4.1 Flash,
+              raw_response=None, ctx &lt;= 4,400 tok)
+            </h3>
+            <p
+              class="bench-sub"
+              data-zh="严禁透传 raw_response，所有题目均满足检索上下文 ≤ 4,400 token 预算。"
+            >
+              No raw_response passthrough; every query stays within the 4,400-token
+              retrieval context budget.
+            </p>
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th data-zh="基准集">Benchmark</th>
+                  <th data-zh="题型">Format</th>
+                  <th>Norma v0.4.3</th>
+                  <th>BM25</th>
+                  <th data-zh="差值">Delta</th>
+                  <th data-zh="关键分项与已知局限">Breakdown &amp; limits</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>LongMemEval-S</strong> (500)</td>
+                  <td>
+                    <span class="bench-cell-label" data-zh="题型">Format</span
+                    ><span data-zh="开放问答">Open QA</span>
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">Norma</span>72.00% (360/500)
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">BM25</span>59.40%
+                  </td>
+                  <td class="num delta-pos">
+                    <span class="bench-cell-label" data-zh="差值">Delta</span
+                    >+12.60 pp
+                  </td>
+                  <td
+                    data-zh="上下文 token -12.0%、总 prompt -6.7%；knowledge-update 87.18%、temporal-reasoning 72.18%、single-session-assistant 100.0%、single-session-user 98.57%（multi-session 45.11%、single-session-preference 36.67%）"
+                  >
+                    Context tokens -12.0%, total prompt -6.7%; knowledge-update
+                    87.18%, temporal-reasoning 72.18%, single-session-assistant
+                    100.0%, single-session-user 98.57% (multi-session 45.11%,
+                    single-session-preference 36.67%)
+                  </td>
+                </tr>
+                <tr>
+                  <td><strong>PersonaMem 32k</strong> (589)</td>
+                  <td>
+                    <span class="bench-cell-label" data-zh="题型">Format</span
+                    ><span data-zh="单选题">MCQ</span>
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">Norma</span>64.86% (382/589)
+                  </td>
+                  <td class="num">
+                    <span class="bench-cell-label">BM25</span>68.93%
+                  </td>
+                  <td class="num delta-neg">
+                    <span class="bench-cell-label" data-zh="差值">Delta</span
+                    >-4.07 pp
+                  </td>
+                  <td
+                    data-zh="上下文 token -14.9%；已知弱项：零 LLM / 零向量约束下的开放偏好合成（suggest_new_ideas 36.56%，recalling_the_reasons_behind_previous_updates 85.86%）"
+                  >
+                    Context tokens -14.9%; known weakness: open-ended preference
+                    synthesis without LLM/embeddings (suggest_new_ideas 36.56%,
+                    recalling_the_reasons_behind_previous_updates 85.86%)
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
           <p
-            data-zh="固定合成输入只验证状态变化，不衡量智能体回答准确率或生产性能。"
+            class="bench-footnote"
+            data-zh="局限说明：上述数字仅代表 v0.4.3 在固定公开基准、零 LLM / 零向量检索与单一作答模型（DeepSeek V4.1 Flash）下的实测结果，不保证跨模型泛化、开放偏好合成或生产负载表现。"
           >
-            Fixed synthetic inputs measure state changes, not agent accuracy or
-            production performance.
+            Limitations: these numbers reflect v0.4.3 on fixed public benchmarks
+            with zero-LLM / zero-embedding retrieval and a single reader model
+            (DeepSeek V4.1 Flash); they do not guarantee cross-model accuracy,
+            open-ended preference synthesis, or production workload performance.
           </p>
         </div>
       </section>

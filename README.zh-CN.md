@@ -13,12 +13,12 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 
 **[源码预览版](docs/source-preview.md)**：请在可信的单用户 Linux 机器上，用临时目录和模拟数据试用。存储格式与接口可能变化。导入数据前，请阅读[安全与隐私说明](SECURITY.md)。
 
-**[Linux x86-64 预览版 0.4.2](https://github.com/veritaswiki/Norma/releases/tag/v0.4.2)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)
+**[Linux x86-64 预览版 0.4.3](https://github.com/veritaswiki/Norma/releases/tag/v0.4.3)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)
 
-在 Bash 中运行，需要 Python 3.9+、glibc 2.39+、libgcc_s、curl 和 sha256sum。命令会下载并校验固定版本，在临时库试跑端口示例后清理。无需 root 或编译器，不改客户端配置。已实测 Debian 13。
+在 Bash 中运行，需要 Python 3.9+、glibc 2.39+、libgcc_s、curl 和 sha256sum。命令会下载并校验固定版本，在临时库试跑端口示例后清理。无需 root 或编译器，不改客户端配置。已实测 Debian 13。macOS Apple Silicon（`darwin-arm64`）`.pyz` 由 `.github/workflows/release-preview.yml` 构建（SHA-256 待 macOS 发版构建补齐）。
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.2-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.2/$f" -o "$f"; echo "94abbc00ccd81f418d01781a56b980bcc0e49561cbe22973bc3a5ed2934b9961  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")
 ```
 
 ## 命令行示例
@@ -79,6 +79,27 @@ context
 
 ## 复现实测结果
 
+### v0.4.3 严公平评测（Norma v0.4.3 对比 BM25）
+
+**Phase 1 — 零 LLM 检索赛道（共 1,529 题，不调用 LLM，无向量嵌入服务）：**
+
+| 基准集 | 题数 | 指标 | Norma v0.4.3 | BM25 | 差值 | 关键分片与说明 |
+| --- | ---: | --- | ---: | ---: | ---: | --- |
+| `PrecisionMemBench` | 77 | 准确率 | **92.21%** | 10.39% | **+81.82 pp** | 确定性状态替换与冲突追踪 |
+| `recall-eval`（6 分片） | 676 | micro `found@8` | **61.98%**（419/676） | 44.97% | **+17.01 pp** | `sharegpt-en` 100.0%、`sharegpt-zh` 98.0%、`swe-chat-pt` 72.22%、`pi-sessions` 47.00%（p50 248ms）、`funes-memory` 46.67%（p50 52.6ms） |
+| `LegalBench-RAG` | 776 | `recall@5` | **32.93%** | 17.15% | **+15.78 pp** | `unplaced_chars = 0` |
+
+**Phase 2 — 严公平智能体问答赛道（DeepSeek V4.1 Flash，`raw_response=None`，检索上下文 `<= 4,400` tok）：**
+
+| 基准集 | 题数 | 题型 | Norma v0.4.3 | BM25 | 差值 | 上下文开销、分项与已知弱项 |
+| --- | ---: | --- | ---: | ---: | ---: | --- |
+| `LongMemEval-S` | 500 | 开放问答 | **72.00%**（360/500） | 59.40% | **+12.60 pp** | 上下文 token 少 12.0%、总 prompt token 少 6.7%；`single-session-assistant` 100.0%、`single-session-user` 98.57%、`knowledge-update` 87.18%、`temporal-reasoning` 72.18%（`multi-session` 45.11%、`single-session-preference` 36.67%） |
+| `PersonaMem 32k` | 589 | 单选题 | **64.86%**（382/589） | 68.93% | **-4.07 pp** | 上下文 token 少 14.9%；**已知弱项**：在零 LLM / 零向量约束下的开放偏好合成表现偏弱（`suggest_new_ideas` 36.56%，`recalling_the_reasons_behind_previous_updates` 为 85.86%） |
+
+**基准局限说明：** 上述数据基于固定公开数据集与确定性零 LLM / 零向量检索，Phase 2 仅使用单一作答模型（`DeepSeek V4.1 Flash`）且严格关闭 `raw_response` 并限制检索上下文 `<= 4,400` token。固定基准结果不代表跨模型泛化、开放式偏好合成质量或生产环境实际表现。
+
+### 本地合成状态演进验证
+
 在仓库根目录执行[合成基准测试](crates/norma-eval/src/truth_decay_bench.rs)。`norma-eval` 只用 release 模式运行。
 
 ```bash
@@ -93,7 +114,7 @@ CARGO_BUILD_JOBS=4 cargo run --release --locked -p norma-eval -- \
 | 25 次尝试用同一证据给自身作证 | 25 次均被拒绝 |
 | 20 个文件，其中 10 个发生变化 | 检出 10 个变化，无误报或漏报 |
 
-这些指标只反映固定输入下的状态变化与检索行为，不能推断智能体回答准确率、生产延迟或实际使用规模。更多检查见 [CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) 和[本地验证步骤](CONTRIBUTING.md#run-the-checks)。
+本地合成检查只验证固定输入下的状态变化与检索行为。更多检查见 [CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) 和[本地验证步骤](CONTRIBUTING.md#run-the-checks)。
 
 ## 参与贡献与许可
 

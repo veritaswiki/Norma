@@ -2,7 +2,7 @@
 
 This preview lets you build Norma from source, try the [CLI](../README.md#try-the-cli) or [MCP server](mcp.md), and run synthetic evaluations on a trusted Linux machine. Start with a new, disposable store. Do not use production data.
 
-Current workspace baseline: `0.4.2` ([Linux x86-64 Preview 0.4.2](https://github.com/veritaswiki/Norma/releases/tag/v0.4.2) · [Linux preview guide](linux-preview.md) · [Local verification](../CONTRIBUTING.md#run-the-checks)).
+Current workspace baseline: `0.4.3` ([Linux x86-64 Preview 0.4.3](https://github.com/veritaswiki/Norma/releases/tag/v0.4.3) · [Linux preview guide](linux-preview.md) · [Local verification](../CONTRIBUTING.md#run-the-checks)).
 
 Historical initial source-preview snapshot: [commit `e8264d9c`](https://github.com/veritaswiki/Norma/tree/e8264d9c5681d9637ed8cd410b0c7cf56a633bb5) · [CI for that snapshot](https://github.com/veritaswiki/Norma/actions/runs/50700335586) · [Benchmark results](../README.md#reproduce-the-results)
 

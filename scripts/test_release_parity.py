@@ -98,8 +98,9 @@ class ReleaseParityTests(unittest.TestCase):
         tmp = self._copy_fixture()
         doc = tmp / "docs/linux-preview.md"
         original = doc.read_text(encoding="utf-8")
+        version = MOD.parse_workspace_version(tmp / "Cargo.toml")
         doc.write_text(
-            original.replace("norma-0.4.2-linux-x86_64.pyz", "norma-0.4.1-linux-x86_64.pyz", 1),
+            original.replace(f"norma-{version}-linux-x86_64.pyz", "norma-0.4.1-linux-x86_64.pyz", 1),
             encoding="utf-8",
         )
 

@@ -13,12 +13,12 @@ Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. W
 
 **[Source preview](docs/source-preview.md).** Use synthetic data in a disposable store on a trusted, single-user Linux machine. The storage format and interfaces may change. Read [Security and privacy](SECURITY.md) before importing anything.
 
-**[Linux x86-64 Preview 0.4.2](https://github.com/veritaswiki/Norma/releases/tag/v0.4.2)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)
+**[Linux x86-64 Preview 0.4.3](https://github.com/veritaswiki/Norma/releases/tag/v0.4.3)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)
 
-Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl and sha256sum. This verifies a fixed download, runs the port example in a temporary store and removes it. No root, compiler or client configuration changes. Tested on Debian 13.
+Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl and sha256sum. This verifies a fixed download, runs the port example in a temporary store and removes it. No root, compiler or client configuration changes. Tested on Debian 13. macOS Apple Silicon (`darwin-arm64`) `.pyz` builds are produced via `.github/workflows/release-preview.yml` (SHA-256 pending macOS release build).
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.2-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.2/$f" -o "$f"; echo "94abbc00ccd81f418d01781a56b980bcc0e49561cbe22973bc3a5ed2934b9961  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")
 ```
 
 ## Try the CLI
@@ -79,6 +79,27 @@ The [runnable Python example](docs/mcp.md) starts a fresh server, calls `mem_ass
 
 ## Reproduce the results
 
+### v0.4.3 Strict Fair Benchmarks (Norma v0.4.3 vs BM25)
+
+**Phase 1 — Zero-LLM retrieval track (1,529 questions, no LLM, no embedding service):**
+
+| Benchmark | Questions | Metric | Norma v0.4.3 | BM25 | Delta | Key slices & notes |
+| --- | ---: | --- | ---: | ---: | ---: | --- |
+| `PrecisionMemBench` | 77 | Accuracy | **92.21%** | 10.39% | **+81.82 pp** | Deterministic state update & conflict tracking |
+| `recall-eval` (6 slices) | 676 | micro `found@8` | **61.98%** (419/676) | 44.97% | **+17.01 pp** | `sharegpt-en` 100.0%, `sharegpt-zh` 98.0%, `swe-chat-pt` 72.22%, `pi-sessions` 47.00% (p50 248ms), `funes-memory` 46.67% (p50 52.6ms) |
+| `LegalBench-RAG` | 776 | `recall@5` | **32.93%** | 17.15% | **+15.78 pp** | `unplaced_chars = 0` |
+
+**Phase 2 — Strict fair agent QA track (DeepSeek V4.1 Flash, `raw_response=None`, retrieval context `<= 4,400` tokens):**
+
+| Benchmark | Questions | Format | Norma v0.4.3 | BM25 | Delta | Context / breakdown & known limits |
+| --- | ---: | --- | ---: | ---: | ---: | --- |
+| `LongMemEval-S` | 500 | Open QA | **72.00%** (360/500) | 59.40% | **+12.60 pp** | Retrieval context tokens -12.0%, total prompt tokens -6.7%; `single-session-assistant` 100.0%, `single-session-user` 98.57%, `knowledge-update` 87.18%, `temporal-reasoning` 72.18% (`multi-session` 45.11%, `single-session-preference` 36.67%) |
+| `PersonaMem 32k` | 589 | MCQ | **64.86%** (382/589) | 68.93% | **-4.07 pp** | Retrieval context tokens -14.9%; **known weakness**: open-ended preference synthesis under the zero-LLM / zero-embedding constraint (`suggest_new_ideas` 36.56%, while `recalling_the_reasons_behind_previous_updates` is 85.86%) |
+
+**Limitations:** Both tracks measure fixed public datasets under deterministic zero-LLM / zero-embedding retrieval, and Phase 2 uses a single reader model (`DeepSeek V4.1 Flash`) with `raw_response=None` and a strict `4,400`-token retrieval budget. Results do not guarantee production answer quality across other models, unstructured creative synthesis, or real-world deployment workloads.
+
+### Local synthetic truth-decay check
+
 Run the [synthetic benchmark](crates/norma-eval/src/truth_decay_bench.rs) from the repository root. Use release mode for `norma-eval`.
 
 ```bash
@@ -93,7 +114,7 @@ CARGO_BUILD_JOBS=4 cargo run --release --locked -p norma-eval -- \
 | 25 attempts to confirm a claim with its own evidence | All 25 rejected |
 | 20 files, 10 changed | 10 changes detected, no false alarms or misses |
 
-These checks measure state transitions and retrieval on fixed inputs. They do not measure an agent's answer accuracy, production latency or adoption. See [CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) and [local verification](CONTRIBUTING.md#run-the-checks) for the wider suite.
+These local checks measure state transitions and retrieval on fixed synthetic inputs. See [CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) and [local verification](CONTRIBUTING.md#run-the-checks) for the wider suite.
 
 ## Contributing and license
 

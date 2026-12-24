@@ -50,7 +50,7 @@ class McpRegistryTests(unittest.TestCase):
     def test_current_repo_passes(self) -> None:
         result = MOD.check_repo(REPO_ROOT)
         self.assertTrue(result["ok"], f"expected clean pass, got errors: {result['errors']}")
-        self.assertEqual(result["version"], "0.4.2")
+        self.assertEqual(result["version"], "0.4.3")
 
     def test_top_level_version_drift_fails(self) -> None:
         tmp = self._copy_fixture()

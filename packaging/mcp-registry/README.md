@@ -26,7 +26,7 @@ The checker verifies:
    - Install the official `mcp-publisher` CLI from `modelcontextprotocol/registry`.
    - Authenticate with the `veritaswiki` GitHub organization owner account (`mcp-publisher login github`) so the registry can verify ownership of the `io.github.veritaswiki` namespace.
 2. **Confirm target distribution package format:**
-   - Norma 0.4.2 currently distributes self-contained `.pyz` preview bundles on GitHub Releases (`norma-0.4.2-linux-x86_64.pyz`, plus `norma-0.4.2-darwin-arm64.pyz` built via `.github/workflows/release-preview.yml`).
+   - Norma 0.4.3 currently distributes self-contained `.pyz` preview bundles on GitHub Releases (`norma-0.4.3-linux-x86_64.pyz`, plus `norma-0.4.3-darwin-arm64.pyz` built via `.github/workflows/release-preview.yml`, macOS SHA-256 pending macOS release build).
    - Before running `mcp-publisher publish`, confirm the live MCP Registry's accepted package verification method for your release artifact (for example, wrapping the verified release binary in a signed `.mcpb` bundle with matching `fileSha256`, or publishing an `npm`/`pypi`/`oci` wrapper and updating `packages[]` accordingly).
 3. **Sync version and digest:**
    - Ensure `Cargo.toml`, GitHub Release tag `v<version>`, `packaging/mcp-registry/server.json`, and `fileSha256` all match the exact released artifact.

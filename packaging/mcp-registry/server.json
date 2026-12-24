@@ -3,7 +3,7 @@
   "name": "io.github.veritaswiki/norma",
   "title": "Norma",
   "description": "Deterministic local stdio MCP memory server with explicit supersession and conflict surfacing.",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "websiteUrl": "https://github.com/veritaswiki/Norma",
   "repository": {
     "url": "https://github.com/veritaswiki/Norma",
@@ -13,9 +13,9 @@
     {
       "registryType": "mcpb",
       "registryBaseUrl": "https://github.com",
-      "identifier": "https://github.com/veritaswiki/Norma/releases/download/v0.4.2/norma-0.4.2-linux-x86_64.pyz",
-      "version": "0.4.2",
-      "fileSha256": "94abbc00ccd81f418d01781a56b980bcc0e49561cbe22973bc3a5ed2934b9961",
+      "identifier": "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/norma-0.4.3-linux-x86_64.pyz",
+      "version": "0.4.3",
+      "fileSha256": "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885",
       "runtimeHint": "python3",
       "transport": {
         "type": "stdio"
