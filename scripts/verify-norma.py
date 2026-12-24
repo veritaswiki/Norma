@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -18,15 +19,40 @@ TIERS = ("l0", "l1", "l2", "l3")
 # Monotonic decreasing warning ratchet for scripts/check-rust-l1.sh (only tighten, never raise).
 RUST_L1_MAX_WARNINGS = 15
 RUST_L1_SUMMARY_RE = re.compile(r"Rust L1 Security Gate Summary:\s*(\d+)\s+error\(s\),\s*(\d+)\s+warning\(s\)")
+SCHEMA_TOOL_CONST_RE = re.compile(
+    r'pub\s+const\s+TOOL_MEM_[A-Z0-9_]+\s*:\s*&str\s*=\s*"(mem_[a-z0-9_]+)"\s*;'
+)
+DOC_MEM_IDENT_RE = re.compile(r"\bmem_[A-Za-z0-9_]+\b")
 
 
 @dataclass(frozen=True)
 class CheckSpec:
     name: str
     tier: str
-    cmd: list[str]
+    cmd: list[str] = field(default_factory=list)
+    fn: Callable[[Path], tuple[bool, str]] | None = None
     needs_norma_bin: bool = False
     max_warnings: int | None = None
+
+
+def check_mcp_docs_subset(repo_root: Path) -> tuple[bool, str]:
+    schemas_path = repo_root / "crates" / "norma-server" / "src" / "schemas.rs"
+    mcp_doc_path = repo_root / "docs" / "mcp.md"
+    if not schemas_path.is_file():
+        return False, f"missing schema SSOT: {schemas_path.relative_to(repo_root)}"
+    if not mcp_doc_path.is_file():
+        return False, f"missing MCP doc: {mcp_doc_path.relative_to(repo_root)}"
+    exported = set(SCHEMA_TOOL_CONST_RE.findall(schemas_path.read_text(encoding="utf-8")))
+    if not exported:
+        return False, "no exported TOOL_MEM_* constants found in crates/norma-server/src/schemas.rs"
+    documented = set(DOC_MEM_IDENT_RE.findall(mcp_doc_path.read_text(encoding="utf-8")))
+    unknown = sorted(documented - exported)
+    if unknown:
+        return (
+            False,
+            f"unknown MCP tool(s) in docs/mcp.md not exported by schemas.rs: {', '.join(unknown)}",
+        )
+    return True, f"ok=True, documented={len(documented)}, exported={len(exported)}"
 
 
 def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec]:
@@ -54,6 +80,7 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
             "l0",
             [sys.executable, "-B", "-m", "unittest", "scripts/test_release_parity.py"],
         ),
+        CheckSpec("mcp-docs-subset", "l0", fn=check_mcp_docs_subset),
     ]
 
     if tier_idx >= 1:
@@ -261,20 +288,25 @@ def main(argv: list[str] | None = None) -> int:
             env["NORMA_BIN"] = norma_bin
 
         step_start = time.monotonic()
-        try:
-            proc = subprocess.run(
-                spec.cmd,
-                cwd=REPO_ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            rc = proc.returncode
-            stdout, stderr = proc.stdout, proc.stderr
-        except FileNotFoundError as exc:
-            rc = 127
-            stdout, stderr = "", f"command not found: {exc.filename or spec.cmd[0]}"
+        if spec.fn is not None:
+            fn_ok, detail = spec.fn(REPO_ROOT)
+            rc = 0 if fn_ok else 1
+            stdout, stderr = (detail, "") if fn_ok else ("", detail)
+        else:
+            try:
+                proc = subprocess.run(
+                    spec.cmd,
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                rc = proc.returncode
+                stdout, stderr = proc.stdout, proc.stderr
+            except FileNotFoundError as exc:
+                rc = 127
+                stdout, stderr = "", f"command not found: {exc.filename or spec.cmd[0]}"
         duration_ms = int((time.monotonic() - step_start) * 1000)
         ok = rc == 0
         summary = summarize_output(stdout, stderr)

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+apt_pkgs=()
+command -v python3 >/dev/null 2>&1 || apt_pkgs+=(python3)
+command -v cc >/dev/null 2>&1 || apt_pkgs+=(build-essential)
+if ! command -v rustup >/dev/null 2>&1 && ! command -v curl >/dev/null 2>&1; then
+  apt_pkgs+=(curl ca-certificates)
+fi
+
+if [ "${#apt_pkgs[@]}" -gt 0 ]; then
+  if [ "$(id -u)" -eq 0 ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${apt_pkgs[@]}"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${apt_pkgs[@]}"
+  else
+    echo "error: missing required tools (${apt_pkgs[*]}) and no root/sudo available" >&2
+    exit 1
+  fi
+fi
+
+if ! command -v rustup >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy --no-modify-path
+else
+  rustup toolchain install stable --profile minimal --component rustfmt,clippy
+  rustup default stable
+fi
+
+touch "$HOME/.bash_profile"
+if ! grep -Fq '.cargo/bin' "$HOME/.bash_profile"; then
+  printf '\nexport PATH="$HOME/.cargo/bin:$PATH"\n' >> "$HOME/.bash_profile"
+fi
+
+cd "$REPO_ROOT"
+cargo fetch --locked
