@@ -103,6 +103,7 @@ impl NormaStore {
             ));
         }
         validate_budget(req.budget_tokens)?;
+        super::helpers_anchors::validate_workspace_dir(req.workspace_dir.as_deref())?;
         let now_ms = req.now_ms.unwrap_or_else(current_unix_ms);
 
         let prev_frame = match req.prev_frame_id.as_deref().map(str::trim) {
@@ -148,6 +149,7 @@ impl NormaStore {
             include_quarantine: req.include_quarantine,
             session_id: Some(req.session_id.as_str()),
             check_file_anchors: req.check_file_anchors,
+            workspace_dir: req.workspace_dir.as_deref(),
             now_ms: Some(now_ms),
             external_semantic_seeds: &[],
         };
@@ -219,8 +221,13 @@ impl NormaStore {
                 let head_seq = view.head_seq();
                 let doc_count = view.doc_count();
                 let prefix_epoch = view.prefix_epoch();
-                let derived =
-                    cache.get_or_sync_prefix_epoch(space_id, prefix_epoch, head_seq, doc_count);
+                let derived = cache.get_or_sync_prefix_epoch(
+                    &self.db,
+                    space_id,
+                    prefix_epoch,
+                    head_seq,
+                    doc_count,
+                );
                 if doc_count == 0 {
                     let compiled = run_preformatted(
                         &req,
@@ -393,6 +400,7 @@ impl NormaStore {
                         ep,
                         &req.target_scope,
                         clean_q,
+                        &req.active_symbols,
                         now_ms,
                         &mut seen_docs,
                         &mut scored_docs,
@@ -666,7 +674,9 @@ impl NormaStore {
             ttl_ms,
         );
         self.cache.cache_frame(frame_rec);
-        if !derived.is_prefix_state_synced(compiled.epoch_num, &compiled.prefix_hash) {
+        if !self.shared.read_only
+            && !derived.is_prefix_state_synced(compiled.epoch_num, &compiled.prefix_hash)
+        {
             let need_prefix_update = self
                 .db
                 .space_prefix_state(space_id)?

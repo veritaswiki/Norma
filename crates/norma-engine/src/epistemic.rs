@@ -335,7 +335,55 @@ impl EpistemicState {
         }
     }
 
+    fn is_prefix_relevant(atom: &Atom) -> bool {
+        matches!(
+            atom.kind,
+            norma_core::AtomKind::Guard { .. } | norma_core::AtomKind::Operator { .. }
+        ) || atom.tier >= norma_core::EpistemicTier::E2Verified
+    }
+
+    fn mutation_affects_prefix(prev: Option<&Atom>, next: &Atom) -> bool {
+        let prev_active = prev.is_some_and(|a| {
+            Self::is_prefix_relevant(a)
+                && matches!(a.status, LifecycleState::Active | LifecycleState::Contested)
+        });
+        let next_active = Self::is_prefix_relevant(next)
+            && matches!(
+                next.status,
+                LifecycleState::Active | LifecycleState::Contested
+            );
+        if !prev_active && !next_active {
+            return false;
+        }
+        match prev {
+            None => true,
+            Some(p) => {
+                p.status != next.status
+                    || p.tier != next.tier
+                    || p.kind != next.kind
+                    || p.scope != next.scope
+                    || p.slot_key != next.slot_key
+                    || p.body_hash != next.body_hash
+                    || p.conflict_group != next.conflict_group
+                    || (p.credit.citations >= 3) != (next.credit.citations >= 3)
+                    || p.anchors != next.anchors
+            }
+        }
+    }
+
     pub(crate) fn upsert_atom_state(&mut self, atom: Atom) {
+        let bump_prefix = Self::mutation_affects_prefix(self.atoms.get(&atom.atom_id), &atom);
+        let bump_space = bump_prefix.then(|| (atom.space_id.clone(), atom.created_at_ms));
+        self.replace_atom_state_no_epoch(atom);
+        if let Some((sid, created_ms)) = bump_space {
+            self.ensure_space(&sid, created_ms);
+            if let Some(meta) = self.spaces.get_mut(&sid) {
+                meta.prefix_epoch = meta.prefix_epoch.saturating_add(1);
+            }
+        }
+    }
+
+    pub(crate) fn replace_atom_state_no_epoch(&mut self, atom: Atom) {
         if let Some(prev) = self.atoms.get(&atom.atom_id)
             && let Some(ref prev_sk) = prev.slot_key
         {
@@ -354,35 +402,7 @@ impl EpistemicState {
                 }
             }
         }
-        if let Some(ref sk) = atom.slot_key {
-            let skey = (atom.space_id.clone(), sk.clone());
-            match atom.status {
-                LifecycleState::Active => {
-                    self.active_slot_index.insert(skey, atom.atom_id.clone());
-                }
-                LifecycleState::Contested => {
-                    self.contested_slot_index
-                        .entry(skey)
-                        .or_default()
-                        .insert(atom.atom_id.clone());
-                }
-                LifecycleState::Quarantine
-                | LifecycleState::Drifted
-                | LifecycleState::Superseded
-                | LifecycleState::Tombstone => {}
-            }
-        }
-        if atom.status.is_absorbing() {
-            let tb_key = (
-                atom.space_id.clone(),
-                atom.scope.canonical_str(),
-                atom.slot_key.clone(),
-                atom.body_hash.clone(),
-            );
-            self.tombstone_body_hashes
-                .insert(tb_key, (atom.atom_id.clone(), atom.superseded_by.clone()));
-        }
-        self.atoms.insert(atom.atom_id.clone(), atom);
+        self.insert_decoded_atom_fresh(atom);
     }
 
     pub(crate) fn insert_decoded_atom_fresh(&mut self, atom: Atom) {

@@ -1,8 +1,9 @@
 use std::fs::{File, OpenOptions};
-use std::path::Path;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use arc_swap::ArcSwap;
 use norma_sys::shm::ShmEpochPage;
 
 use crate::epistemic::{EpistemicError, EpistemicResult};
@@ -13,7 +14,7 @@ pub(crate) const LOCK_FILE_NAME: &str = "nmg1.lock";
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 struct XProcState {
-    file: File,
+    file: Option<File>,
     active_writers: usize,
     held_mode: u8,
     local_epoch: u64,
@@ -22,10 +23,12 @@ struct XProcState {
 }
 
 pub(crate) struct CrossProcSync {
+    lock_path: PathBuf,
     state: Mutex<XProcState>,
     active_readers: AtomicUsize,
     held_mode_atomic: AtomicU8,
-    epoch_page: ShmEpochPage,
+    epoch_page: ArcSwap<ShmEpochPage>,
+    attached: AtomicBool,
     local_epoch: AtomicU64,
     instance_id: u64,
 }
@@ -47,8 +50,55 @@ impl<'a> XProcWriteGuard<'a> {
 }
 
 impl CrossProcSync {
-    pub(crate) fn open_locked(data_dir: &Path) -> EpistemicResult<Self> {
+    fn try_open_ro_epoch(lock_path: &Path) -> EpistemicResult<Option<(File, ShmEpochPage)>> {
+        let file = match File::open(lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        file.lock_shared().map_err(EpistemicError::from)?;
+        match ShmEpochPage::from_file_ro(file.try_clone()?) {
+            Ok(ep) => Ok(Some((file, ep))),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                let _ = file.unlock();
+                Ok(None)
+            }
+            Err(e) => {
+                let _ = file.unlock();
+                Err(e.into())
+            }
+        }
+    }
+
+    pub(crate) fn open_locked_with_mode(data_dir: &Path, read_only: bool) -> EpistemicResult<Self> {
         let lock_path = data_dir.join(LOCK_FILE_NAME);
+        let instance_id = (u64::from(std::process::id()) << 32)
+            | NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        if read_only {
+            let (file, epoch_page, held_mode, attached) = match Self::try_open_ro_epoch(&lock_path)?
+            {
+                Some((f, ep)) => (Some(f), ep, 1u8, true),
+                None => (None, ShmEpochPage::new_memfd()?, 0u8, false),
+            };
+            let local_epoch = epoch_page.load_epoch();
+            return Ok(Self {
+                lock_path,
+                state: Mutex::new(XProcState {
+                    file,
+                    active_writers: 0,
+                    held_mode,
+                    local_epoch,
+                    pending_bump: false,
+                    instance_id,
+                }),
+                active_readers: AtomicUsize::new(0),
+                held_mode_atomic: AtomicU8::new(held_mode),
+                epoch_page: ArcSwap::from_pointee(epoch_page),
+                attached: AtomicBool::new(attached),
+                local_epoch: AtomicU64::new(local_epoch),
+                instance_id,
+            });
+        }
         let (file, created) = match OpenOptions::new().read(true).write(true).open(&lock_path) {
             Ok(f) => (f, false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -79,11 +129,10 @@ impl CrossProcSync {
         file.lock_shared().map_err(EpistemicError::from)?;
         let epoch_page = ShmEpochPage::from_file(file.try_clone()?)?;
         let local_epoch = epoch_page.load_epoch();
-        let instance_id = (u64::from(std::process::id()) << 32)
-            | NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
+            lock_path,
             state: Mutex::new(XProcState {
-                file,
+                file: Some(file),
                 active_writers: 0,
                 held_mode: 1,
                 local_epoch,
@@ -92,10 +141,15 @@ impl CrossProcSync {
             }),
             active_readers: AtomicUsize::new(0),
             held_mode_atomic: AtomicU8::new(1),
-            epoch_page,
+            epoch_page: ArcSwap::from_pointee(epoch_page),
+            attached: AtomicBool::new(true),
             local_epoch: AtomicU64::new(local_epoch),
             instance_id,
         })
+    }
+
+    pub(crate) fn load_epoch(&self) -> u64 {
+        self.epoch_page.load().load_epoch()
     }
 
     pub(crate) fn finish_open_lock(&self) {
@@ -107,7 +161,9 @@ impl CrossProcSync {
             && self.active_readers.load(Ordering::Acquire) == 0
             && st.active_writers == 0
         {
-            let _ = st.file.unlock();
+            if let Some(ref f) = st.file {
+                let _ = f.unlock();
+            }
             st.held_mode = 0;
             self.held_mode_atomic.store(0, Ordering::Release);
         }
@@ -117,36 +173,68 @@ impl CrossProcSync {
 impl NativeDbInner {
     #[inline]
     pub(crate) fn check_xproc_hot(&self) -> EpistemicResult<Option<XProcReadGuard<'_>>> {
-        let disk_ep = self.xproc.epoch_page.load_epoch();
+        if !self.xproc.attached.load(Ordering::Acquire) {
+            return Ok(Some(self.enter_xproc_read()?));
+        }
+        let ep = self.xproc.epoch_page.load();
+        let disk_ep = ep.load_epoch();
         let local_ep = self.xproc.local_epoch.load(Ordering::Acquire);
-        if disk_ep != local_ep && self.xproc.epoch_page.load_writer_id() != self.xproc.instance_id {
+        if disk_ep != local_ep && ep.load_writer_id() != self.xproc.instance_id {
             return Ok(Some(self.enter_xproc_read()?));
         }
         Ok(None)
     }
 
     pub(crate) fn enter_xproc_read(&self) -> EpistemicResult<XProcReadGuard<'_>> {
-        let disk_ep = self.xproc.epoch_page.load_epoch();
-        let local_ep = self.xproc.local_epoch.load(Ordering::Acquire);
-        if disk_ep == local_ep || self.xproc.epoch_page.load_writer_id() == self.xproc.instance_id {
-            self.xproc.active_readers.fetch_add(1, Ordering::AcqRel);
-            let d2 = self.xproc.epoch_page.load_epoch();
-            let l2 = self.xproc.local_epoch.load(Ordering::Acquire);
-            if d2 == l2 || self.xproc.epoch_page.load_writer_id() == self.xproc.instance_id {
+        if self.xproc.attached.load(Ordering::Acquire) {
+            let ep = self.xproc.epoch_page.load();
+            let disk_ep = ep.load_epoch();
+            let local_ep = self.xproc.local_epoch.load(Ordering::Acquire);
+            if disk_ep == local_ep || ep.load_writer_id() == self.xproc.instance_id {
+                self.xproc.active_readers.fetch_add(1, Ordering::AcqRel);
+                let d2 = ep.load_epoch();
+                let l2 = self.xproc.local_epoch.load(Ordering::Acquire);
+                if d2 == l2 || ep.load_writer_id() == self.xproc.instance_id {
+                    return Ok(XProcReadGuard {
+                        inner: self,
+                        locked: false,
+                    });
+                }
+                self.xproc.active_readers.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let mut st = self.xproc.state.lock().map_err(|_| lock_err("xproc"))?;
+        if !self.xproc.attached.load(Ordering::Acquire) {
+            if let Some((f, ep)) = CrossProcSync::try_open_ro_epoch(&self.xproc.lock_path)? {
+                let disk_epoch = ep.load_epoch();
+                if let Err(err) = self.reload_from_disk_locked() {
+                    let _ = f.unlock();
+                    return Err(err);
+                }
+                self.xproc.epoch_page.store(Arc::new(ep));
+                st.file = Some(f);
+                st.local_epoch = disk_epoch;
+                self.xproc.local_epoch.store(disk_epoch, Ordering::Release);
+                self.xproc.attached.store(true, Ordering::Release);
+                st.held_mode = 1;
+                self.xproc.held_mode_atomic.store(1, Ordering::Release);
+            } else {
+                self.xproc.active_readers.fetch_add(1, Ordering::AcqRel);
                 return Ok(XProcReadGuard {
                     inner: self,
                     locked: false,
                 });
             }
-            self.xproc.active_readers.fetch_sub(1, Ordering::AcqRel);
-        }
-        let mut st = self.xproc.state.lock().map_err(|_| lock_err("xproc"))?;
-        if st.held_mode == 0 {
-            st.file.lock_shared().map_err(EpistemicError::from)?;
-            let disk_epoch = self.xproc.epoch_page.load_epoch();
+        } else if st.held_mode == 0 {
+            if let Some(ref f) = st.file {
+                f.lock_shared().map_err(EpistemicError::from)?;
+            }
+            let disk_epoch = self.xproc.epoch_page.load().load_epoch();
             if disk_epoch != st.local_epoch {
                 if let Err(err) = self.reload_from_disk_locked() {
-                    let _ = st.file.unlock();
+                    if let Some(ref f) = st.file {
+                        let _ = f.unlock();
+                    }
                     return Err(err);
                 }
                 st.local_epoch = disk_epoch;
@@ -163,14 +251,23 @@ impl NativeDbInner {
     }
 
     pub(crate) fn enter_xproc_write(&self) -> EpistemicResult<XProcWriteGuard<'_>> {
+        if self.config.read_only {
+            return Err(EpistemicError::InvalidInput(
+                "cannot mutate a read-only database".into(),
+            ));
+        }
         let mut st = self.xproc.state.lock().map_err(|_| lock_err("xproc"))?;
         match st.held_mode {
             0 => {
-                st.file.lock().map_err(EpistemicError::from)?;
-                let disk_epoch = self.xproc.epoch_page.load_epoch();
+                if let Some(ref f) = st.file {
+                    f.lock().map_err(EpistemicError::from)?;
+                }
+                let disk_epoch = self.xproc.epoch_page.load().load_epoch();
                 if disk_epoch != st.local_epoch {
                     if let Err(err) = self.reload_from_disk_locked() {
-                        let _ = st.file.unlock();
+                        if let Some(ref f) = st.file {
+                            let _ = f.unlock();
+                        }
                         return Err(err);
                     }
                     st.local_epoch = disk_epoch;
@@ -180,11 +277,15 @@ impl NativeDbInner {
                 self.xproc.held_mode_atomic.store(2, Ordering::Release);
             }
             1 => {
-                st.file.lock().map_err(EpistemicError::from)?;
-                let disk_epoch = self.xproc.epoch_page.load_epoch();
+                if let Some(ref f) = st.file {
+                    f.lock().map_err(EpistemicError::from)?;
+                }
+                let disk_epoch = self.xproc.epoch_page.load().load_epoch();
                 if disk_epoch != st.local_epoch {
                     if let Err(err) = self.reload_from_disk_locked() {
-                        let _ = st.file.unlock();
+                        if let Some(ref f) = st.file {
+                            let _ = f.unlock();
+                        }
                         st.held_mode = 0;
                         self.xproc.held_mode_atomic.store(0, Ordering::Release);
                         return Err(err);
@@ -196,6 +297,57 @@ impl NativeDbInner {
                 self.xproc.held_mode_atomic.store(2, Ordering::Release);
             }
             _ => {}
+        }
+        st.active_writers = st.active_writers.saturating_add(1);
+        Ok(XProcWriteGuard {
+            inner: self,
+            mutated: false,
+        })
+    }
+
+    pub(crate) fn enter_xproc_flush(&self) -> EpistemicResult<XProcWriteGuard<'_>> {
+        if self.config.read_only {
+            return Err(EpistemicError::InvalidInput(
+                "cannot flush WAL on a read-only database".into(),
+            ));
+        }
+        let mut st = self.xproc.state.lock().map_err(|_| lock_err("xproc"))?;
+        if st.held_mode != 2 {
+            let prev_mode = st.held_mode;
+            if let Some(ref f) = st.file {
+                f.lock().map_err(EpistemicError::from)?;
+            }
+            let disk_epoch = self.xproc.epoch_page.load().load_epoch();
+            if disk_epoch != st.local_epoch {
+                if self.wal_pending_bytes_total() > 0 {
+                    if prev_mode == 1 && st.file.as_ref().is_none_or(|f| f.lock_shared().is_ok()) {
+                        st.held_mode = 1;
+                        self.xproc.held_mode_atomic.store(1, Ordering::Release);
+                    } else {
+                        if let Some(ref f) = st.file {
+                            let _ = f.unlock();
+                        }
+                        st.held_mode = 0;
+                        self.xproc.held_mode_atomic.store(0, Ordering::Release);
+                    }
+                    return Err(EpistemicError::InvalidInput(format!(
+                        "cannot flush buffered WAL frames: external epoch advanced ({} -> {disk_epoch})",
+                        st.local_epoch
+                    )));
+                }
+                if let Err(err) = self.reload_from_disk_locked() {
+                    if let Some(ref f) = st.file {
+                        let _ = f.unlock();
+                    }
+                    st.held_mode = 0;
+                    self.xproc.held_mode_atomic.store(0, Ordering::Release);
+                    return Err(err);
+                }
+                st.local_epoch = disk_epoch;
+                self.xproc.local_epoch.store(disk_epoch, Ordering::Release);
+            }
+            st.held_mode = 2;
+            self.xproc.held_mode_atomic.store(2, Ordering::Release);
         }
         st.active_writers = st.active_writers.saturating_add(1);
         Ok(XProcWriteGuard {
@@ -224,7 +376,9 @@ impl Drop for XProcReadGuard<'_> {
                 && st.active_writers == 0
                 && st.held_mode != 0
             {
-                let _ = st.file.unlock();
+                if let Some(ref f) = st.file {
+                    let _ = f.unlock();
+                }
                 st.held_mode = 0;
                 self.inner
                     .xproc
@@ -248,8 +402,9 @@ impl Drop for XProcWriteGuard<'_> {
         if st.active_writers == 0 {
             if st.pending_bump {
                 let next_ep = st.local_epoch.saturating_add(1);
-                self.inner.xproc.epoch_page.store_writer_id(st.instance_id);
-                self.inner.xproc.epoch_page.store_epoch(next_ep);
+                let ep = self.inner.xproc.epoch_page.load();
+                ep.store_writer_id(st.instance_id);
+                ep.store_epoch(next_ep);
                 st.local_epoch = next_ep;
                 self.inner
                     .xproc
@@ -258,13 +413,15 @@ impl Drop for XProcWriteGuard<'_> {
                 st.pending_bump = false;
             }
             if self.inner.xproc.active_readers.load(Ordering::Acquire) == 0 {
-                let _ = st.file.unlock();
+                if let Some(ref f) = st.file {
+                    let _ = f.unlock();
+                }
                 st.held_mode = 0;
                 self.inner
                     .xproc
                     .held_mode_atomic
                     .store(0, Ordering::Release);
-            } else if st.file.lock_shared().is_ok() {
+            } else if st.file.as_ref().is_none_or(|f| f.lock_shared().is_ok()) {
                 st.held_mode = 1;
                 self.inner
                     .xproc
@@ -330,7 +487,9 @@ mod tests {
                 .state
                 .lock()
                 .map_err(|_| lock_err("xproc"))?;
-            st.file.lock_shared().map_err(EpistemicError::from)?;
+            if let Some(ref f) = st.file {
+                f.lock_shared().map_err(EpistemicError::from)?;
+            }
             st.held_mode = 1;
             assert_eq!(st.local_epoch, 0);
         }
@@ -412,6 +571,100 @@ mod tests {
         assert_eq!(st.active_writers, 0);
         assert_eq!(st.held_mode, 0);
         drop(st);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_epoch_flush_wal_and_sync_wal_rejected_without_corrupting_external_writes()
+    -> EpistemicResult<()> {
+        let dir = temp_dir("stale_flush");
+        let bulk_cfg = NativeDbConfig {
+            durability: crate::native_db::EngineDurabilityMode::BulkIngest,
+            wal_checkpoint_threshold_bytes: 32 * 1024 * 1024,
+            ..NativeDbConfig::default()
+        };
+        let db1 = NativeDb::open(&dir, bulk_cfg)?;
+        let db2 = NativeDb::open(&dir, NativeDbConfig::default())?;
+
+        for i in 0..4 {
+            let mut req = crate::epistemic::AssertRequest::new(
+                "sp_stale",
+                norma_core::ScopeKey::global(),
+                norma_core::AtomKind::State {
+                    subject: format!("svc:db1:{i}"),
+                    slot: "ver".into(),
+                    cardinality: norma_core::Cardinality::Single,
+                    value: norma_core::AtomValue::Literal(format!("v1-{i}")),
+                },
+                WitnessKind::PrincipalDirective,
+            );
+            req.now_ms = Some(1_000 + i64::from(i));
+            db1.assert_atom(req)?;
+        }
+        assert!(
+            db1.wal_pending_bytes() > 0,
+            "expected buffered BulkIngest WAL frames"
+        );
+        let db1_local_before = db1.inner.xproc.local_epoch.load(Ordering::Acquire);
+
+        // External handle writes durably to disk and advances disk epoch beyond db1's local_epoch.
+        let mut ext_req = crate::epistemic::AssertRequest::new(
+            "sp_stale",
+            norma_core::ScopeKey::global(),
+            norma_core::AtomKind::State {
+                subject: "svc:db2:authoritative".into(),
+                slot: "ver".into(),
+                cardinality: norma_core::Cardinality::Single,
+                value: norma_core::AtomValue::Literal("v2-ext".into()),
+            },
+            WitnessKind::PrincipalDirective,
+        );
+        ext_req.now_ms = Some(2_000);
+        let ext_resp = db2.assert_atom(ext_req)?;
+        let disk_epoch_after_db2 = db2.xproc_epoch();
+        assert!(disk_epoch_after_db2 > db1_local_before);
+
+        // db1.flush_wal() and db1.sync_wal() must reject stale-epoch flush and must NOT fast-forward local_epoch.
+        assert!(
+            db1.flush_wal().is_err(),
+            "flush_wal must fail when external epoch advanced while pending frames exist"
+        );
+        assert!(
+            db1.sync_wal().is_err(),
+            "sync_wal must fail when external epoch advanced while pending frames exist"
+        );
+        assert_eq!(
+            db1.inner.xproc.local_epoch.load(Ordering::Acquire),
+            db1_local_before,
+            "rejected flush must not fast-forward local_epoch over external writes"
+        );
+        assert_eq!(
+            db2.xproc_epoch(),
+            disk_epoch_after_db2,
+            "rejected flush must not bump disk epoch"
+        );
+
+        // Clean flush with 0 pending bytes must NOT bump epoch.
+        assert!(db2.flush_wal().is_ok());
+        assert_eq!(
+            db2.xproc_epoch(),
+            disk_epoch_after_db2,
+            "flush_wal with 0 pending bytes must not bump xproc epoch"
+        );
+
+        // Verify disk state is completely intact and healthy.
+        let verify = NativeDb::open(&dir, NativeDbConfig::default())?;
+        let doc = verify.doctor_check()?;
+        assert!(
+            doc.healthy,
+            "store must remain healthy after rejected stale flush: {doc:?}"
+        );
+        assert!(
+            verify.get_atom(&ext_resp.atom.atom_id)?.is_some(),
+            "db2 authoritative write must remain intact"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

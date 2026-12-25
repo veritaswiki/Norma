@@ -532,6 +532,7 @@ impl NativeDbInner {
         if let Ok(glog) = self.global_seq.read() {
             total = total.saturating_add(glog.current_bytes());
         }
+        total = total.saturating_add(self.readonly_wal_bytes.load(Ordering::Acquire));
         total
     }
 
@@ -581,12 +582,16 @@ impl NativeDbInner {
         Ok(())
     }
 
-    pub(crate) fn flush_pending_wal(&self, sync: bool) -> EpistemicResult<bool> {
+    pub(crate) fn flush_pending_wal(&self, sync: bool) -> EpistemicResult<(bool, bool)> {
         let shards = self.snapshot_wal_shards();
+        let mut flushed_any = false;
         let mut needs_ckpt = false;
         for shard in shards {
             if sync || shard.pending_bytes() > 0 {
-                let (_, ckpt) = shard.flush_pending(sync)?;
+                let (shard_flushed, ckpt) = shard.flush_pending(sync)?;
+                if shard_flushed {
+                    flushed_any = true;
+                }
                 if ckpt {
                     needs_ckpt = true;
                 }
@@ -597,9 +602,11 @@ impl NativeDbInner {
             .read()
             .map_err(|_| lock_err("global_seq"))?
             .clone();
-        let _ = glog.flush_with_preflush(sync, |hashes| {
+        if glog.flush_with_preflush(sync, |hashes| {
             self.flush_wal_shards_for_hashes(hashes, sync)
-        })?;
+        })? {
+            flushed_any = true;
+        }
         if sync
             && let Ok(mut lw) = self.legacy_wal.lock()
             && let Some(ref mut w) = *lw
@@ -607,8 +614,12 @@ impl NativeDbInner {
         {
             w.sync()?;
         }
-        Ok(needs_ckpt
-            || self.wal_current_bytes_total() >= self.config.wal_checkpoint_threshold_bytes.max(1))
+        Ok((
+            flushed_any,
+            needs_ckpt
+                || self.wal_current_bytes_total()
+                    >= self.config.wal_checkpoint_threshold_bytes.max(1),
+        ))
     }
 
     pub(crate) fn prepare_wal_append_for_space(

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use norma_core::compiler::atom_session_anchor;
@@ -21,7 +21,7 @@ use crate::error::StoreError;
 use crate::projection::{egress_redact_atom, engine_blob_id, normalize_blob_id};
 
 use super::helpers_anchors::{
-    atom_files_drifted_from_batch, probe_file_anchors_batch, resolve_anchor_path,
+    atom_files_drifted_from_batch, collect_file_anchor_paths, probe_file_anchors_batch,
 };
 use super::score_table::{CandScore, RecallParams};
 use super::turn_role::atom_session_key;
@@ -179,7 +179,7 @@ pub(super) fn is_doc_eligible(
         let Some(atom) = soa.atom_id_at(doc_id).and_then(|aid| ep.get_atom(aid)) else {
             return false;
         };
-        if atom_files_drifted_from_batch(atom, data_dir, file_probes) {
+        if atom_files_drifted_from_batch(atom, req.workspace_dir, data_dir, file_probes) {
             return false;
         }
     }
@@ -336,22 +336,11 @@ impl NormaStore {
         let data_dir = &self.config.data_dir;
         let (has_non_global, has_leases, has_anchors, has_q, anchor_paths) =
             self.db.with_space_soa(space_id, |soa, ep| {
-                let mut paths = BTreeSet::new();
-                if req.check_file_anchors && soa.meta.has_file_anchors {
-                    for idx in 0..soa.len() {
-                        if (soa.flag(idx) & SOA_FLAG_HAS_FILE_ANCHOR) != 0
-                            && let Some(atom) = soa
-                                .atom_id_at(idx as DocId)
-                                .and_then(|aid| ep.get_atom(aid))
-                        {
-                            for anc in &atom.anchors {
-                                if let Anchor::FileDigest { path, .. } = anc {
-                                    paths.insert(resolve_anchor_path(path, data_dir));
-                                }
-                            }
-                        }
-                    }
-                }
+                let paths = if req.check_file_anchors && soa.meta.has_file_anchors {
+                    collect_file_anchor_paths(soa, ep, req.workspace_dir, data_dir)
+                } else {
+                    std::collections::BTreeSet::new()
+                };
                 (
                     soa.meta.has_non_global_scope,
                     soa.meta.has_leases,

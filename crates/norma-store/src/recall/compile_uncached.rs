@@ -74,13 +74,14 @@ pub(super) fn compile_uncached_prefix(
         }
     }
 
+    let ws_dir = req.workspace_dir.as_deref();
     let file_probes = if req.check_file_anchors {
         let paths: BTreeSet<_> = pfx_items
             .iter()
             .filter(|(_, f, _)| (f & SOA_FLAG_HAS_FILE_ANCHOR) != 0)
             .flat_map(|(_, _, a)| a.anchors.iter())
             .filter_map(|anc| match anc {
-                Anchor::FileDigest { path, .. } => Some(resolve_anchor_path(path, data_dir)),
+                Anchor::FileDigest { path, .. } => resolve_anchor_path(path, ws_dir, data_dir),
                 _ => None,
             })
             .collect();
@@ -104,7 +105,7 @@ pub(super) fn compile_uncached_prefix(
         }
         if req.check_file_anchors
             && (f & SOA_FLAG_HAS_FILE_ANCHOR) != 0
-            && atom_files_drifted_from_batch(atom, data_dir, &file_probes)
+            && atom_files_drifted_from_batch(atom, ws_dir, data_dir, &file_probes)
         {
             continue;
         }

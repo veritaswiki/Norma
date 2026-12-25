@@ -272,11 +272,13 @@ pub(super) fn is_contested_slot_shadowed(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_contested_peers(
     soa: &SpaceSoaArena,
     ep: &EpistemicState,
     target_scope: &ScopeKey,
     query: &str,
+    active_symbols: &[String],
     now_ms: i64,
     seen: &mut FxHashSet<DocId>,
     scored: &mut Vec<(DocId, CandScore)>,
@@ -298,7 +300,7 @@ pub(super) fn collect_contested_peers(
         }
     }
     let mut tokens = Vec::new();
-    extract_query_tokens_into(query, &[], &mut tokens);
+    extract_query_tokens_into(query, active_symbols, &mut tokens);
     let named = |key: &str| tokens.iter().any(|t| t.eq_ignore_ascii_case(key));
     let visible = |f, atom: &Atom| {
         atom.scope.subsumes(target_scope)

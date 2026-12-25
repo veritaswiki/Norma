@@ -48,6 +48,7 @@ pub(crate) struct FlatArgs {
     pub(crate) known_prefix_hash: Option<String>,
     pub(crate) include_quarantine: bool,
     pub(crate) check_file_anchors: bool,
+    pub(crate) workspace_dir: Option<String>,
     pub(crate) auto_deref_blobs: bool,
     pub(crate) deref_byte_limit: Option<usize>,
     pub(crate) include_evidence_report: bool,
@@ -159,6 +160,7 @@ impl FlatArgs {
             known_prefix_hash: f_opt(m, "known_prefix_hash")?,
             include_quarantine: f_def(m, "include_quarantine")?,
             check_file_anchors: f_def(m, "check_file_anchors")?,
+            workspace_dir: f_opt(m, "workspace_dir")?,
             auto_deref_blobs: f_def(m, "auto_deref_blobs")?,
             deref_byte_limit: f_opt(m, "deref_byte_limit")?,
             include_evidence_report: f_def(m, "include_evidence_report")?,
@@ -240,6 +242,7 @@ impl FlatArgs {
             known_prefix_hash: opt_non_empty(self.known_prefix_hash.take()),
             include_quarantine: self.include_quarantine,
             check_file_anchors,
+            workspace_dir: opt_non_empty(self.workspace_dir.take()).map(std::path::PathBuf::from),
             question_date: opt_non_empty(self.question_date.take()),
             reference_timestamp_ms: self.reference_timestamp_ms.take(),
             ..CompileRequest::new(space_id)
@@ -411,6 +414,7 @@ pub(crate) fn parse_compile_args(v: JsonValue, sid: &str) -> Result<ParsedCompil
         a.verify_evidence,
         a.explain,
     );
+    let check_file_anchors = a.check_file_anchors;
     Ok(ParsedCompileArgs {
         req: a.into_compile_request(
             exp.unwrap_or_else(|| "global".into()),
@@ -418,7 +422,7 @@ pub(crate) fn parse_compile_args(v: JsonValue, sid: &str) -> Result<ParsedCompil
             session,
             budget,
             ratio,
-            false,
+            check_file_anchors,
         ),
         omitted,
         auto_deref,

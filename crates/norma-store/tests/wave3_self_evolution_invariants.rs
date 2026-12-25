@@ -49,6 +49,7 @@ fn recall_query(space_id: &str, query: &str) -> RecallRequest {
         include_quarantine: false,
         session_id: None,
         check_file_anchors: false,
+        workspace_dir: None,
         now_ms: None,
         question_date: None,
         reference_timestamp_ms: None,

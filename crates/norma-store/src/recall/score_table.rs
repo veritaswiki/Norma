@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::Arc;
 
 use norma_core::decision_engine::DecisionEngineConfig;
@@ -69,6 +70,7 @@ pub(super) struct RecallParams<'a> {
     pub(super) include_quarantine: bool,
     pub(super) session_id: Option<&'a str>,
     pub(super) check_file_anchors: bool,
+    pub(super) workspace_dir: Option<&'a Path>,
     pub(super) now_ms: Option<i64>,
     pub(super) external_semantic_seeds: &'a [(String, u64)],
 }
@@ -84,6 +86,7 @@ impl<'a> RecallParams<'a> {
             include_quarantine: req.include_quarantine,
             session_id: req.session_id.as_deref(),
             check_file_anchors: req.check_file_anchors,
+            workspace_dir: req.workspace_dir.as_deref(),
             now_ms: req.now_ms,
             external_semantic_seeds: &req.external_semantic_seeds,
         }

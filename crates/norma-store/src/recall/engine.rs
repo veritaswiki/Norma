@@ -72,11 +72,15 @@ impl NormaStore {
                 "space_id must not be empty".into(),
             ));
         }
+        super::helpers_anchors::validate_workspace_dir(req.workspace_dir.as_deref())?;
         if raw_space == "*" || raw_space.contains(',') {
             return self.recall_multi_space_request(req, raw_space);
         }
         let space_id = raw_space;
-        if self.cache.peek_space(space_id).is_none()
+        if self
+            .cache
+            .peek_space(space_id, self.db.xproc_reload_gen())
+            .is_none()
             && let Some(resp) = self.try_cold_small_shard_recall(req, space_id)?
         {
             return Ok(resp);

@@ -32,6 +32,7 @@ pub(crate) struct DiskSnapshot {
     pub(crate) recovered_frames: Vec<WalFrame>,
     pub(crate) legacy_wal: Option<RingWal>,
     pub(crate) recovered_shards: FxHashMap<u64, Arc<SpaceWalShard>>,
+    pub(crate) readonly_wal_bytes: u64,
     pub(crate) trunc_bytes: u64,
     pub(crate) last_checkpoint_seq: u64,
 }
@@ -42,6 +43,7 @@ pub(crate) fn load_disk_snapshot(
     threshold: u64,
     ring_bytes: u64,
     durability: EngineDurabilityMode,
+    read_only: bool,
 ) -> EpistemicResult<DiskSnapshot> {
     let seg_path = dir.join(SEGMENT_FILE_NAME);
     let wal_path = dir.join(WAL_FILE_NAME);
@@ -132,21 +134,36 @@ pub(crate) fn load_disk_snapshot(
     let gseq_map = GlobalSeqLog::load_stub_seq_map(&dir.join(GLOBAL_SEQ_FILE_NAME));
     let mut recovered_tagged: Vec<(bool, u64, u64, WalFrame)> = Vec::new();
     let mut trunc_bytes = 0u64;
+    let mut readonly_wal_bytes = 0u64;
     let sync_flag = durability == EngineDurabilityMode::StrictDurable;
 
     let legacy_wal = if let Some(hdr) = probe_ring_wal_empty_header(&wal_path) {
         last_checkpoint_seq = last_checkpoint_seq.max(hdr.checkpointed_seq);
         None
     } else if fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
-        let (w, rec) = RingWal::open_with_threshold(&wal_path, threshold, sync_flag)?;
-        trunc_bytes = trunc_bytes.saturating_add(rec.truncated_tail_bytes);
-        recovered_tagged.extend(
-            rec.frames
-                .into_iter()
-                .filter(|f| f.seq > last_checkpoint_seq)
-                .map(|f| (false, f.seq, 0u64, f)),
-        );
-        Some(w)
+        if read_only {
+            let (valid_bytes, ckpt_seq, rec) = RingWal::scan_readonly(&wal_path)?;
+            last_checkpoint_seq = last_checkpoint_seq.max(ckpt_seq);
+            readonly_wal_bytes = readonly_wal_bytes.saturating_add(valid_bytes);
+            trunc_bytes = trunc_bytes.saturating_add(rec.truncated_tail_bytes);
+            recovered_tagged.extend(
+                rec.frames
+                    .into_iter()
+                    .filter(|f| f.seq > last_checkpoint_seq)
+                    .map(|f| (false, f.seq, 0u64, f)),
+            );
+            None
+        } else {
+            let (w, rec) = RingWal::open_with_threshold(&wal_path, threshold, sync_flag)?;
+            trunc_bytes = trunc_bytes.saturating_add(rec.truncated_tail_bytes);
+            recovered_tagged.extend(
+                rec.frames
+                    .into_iter()
+                    .filter(|f| f.seq > last_checkpoint_seq)
+                    .map(|f| (false, f.seq, 0u64, f)),
+            );
+            Some(w)
+        }
     } else {
         None
     };
@@ -180,17 +197,38 @@ pub(crate) fn load_disk_snapshot(
                     .max(h1.checkpointed_seq);
                 continue;
             }
-            let (shard, frames, tr) =
-                SpaceWalShard::open_paths(sh, &p0, &p1, ring_bytes, threshold, durability)?;
-            trunc_bytes = trunc_bytes.saturating_add(tr);
-            for f in frames {
-                if let Some(&gs) = gseq_map.get(&(sh, f.seq)) {
-                    recovered_tagged.push((false, gs, sh, f));
-                } else {
-                    recovered_tagged.push((true, f.seq, sh, f));
+            if read_only {
+                let (b0, c0, rec0) = RingWal::scan_readonly(&p0)?;
+                let (b1, c1, rec1) = RingWal::scan_readonly(&p1)?;
+                last_checkpoint_seq = last_checkpoint_seq.max(c0).max(c1);
+                readonly_wal_bytes = readonly_wal_bytes.saturating_add(b0).saturating_add(b1);
+                trunc_bytes = trunc_bytes
+                    .saturating_add(rec0.truncated_tail_bytes)
+                    .saturating_add(rec1.truncated_tail_bytes);
+                let mut frames = Vec::with_capacity(rec0.frames.len() + rec1.frames.len());
+                frames.extend(rec0.frames);
+                frames.extend(rec1.frames);
+                frames.sort_by_key(|f| f.seq);
+                for f in frames {
+                    if let Some(&gs) = gseq_map.get(&(sh, f.seq)) {
+                        recovered_tagged.push((false, gs, sh, f));
+                    } else {
+                        recovered_tagged.push((true, f.seq, sh, f));
+                    }
                 }
+            } else {
+                let (shard, frames, tr) =
+                    SpaceWalShard::open_paths(sh, &p0, &p1, ring_bytes, threshold, durability)?;
+                trunc_bytes = trunc_bytes.saturating_add(tr);
+                for f in frames {
+                    if let Some(&gs) = gseq_map.get(&(sh, f.seq)) {
+                        recovered_tagged.push((false, gs, sh, f));
+                    } else {
+                        recovered_tagged.push((true, f.seq, sh, f));
+                    }
+                }
+                recovered_shards.insert(sh, Arc::new(shard));
             }
-            recovered_shards.insert(sh, Arc::new(shard));
         }
     }
     recovered_tagged
@@ -217,6 +255,7 @@ pub(crate) fn load_disk_snapshot(
         recovered_frames,
         legacy_wal,
         recovered_shards,
+        readonly_wal_bytes,
         trunc_bytes,
         last_checkpoint_seq,
     })
@@ -232,6 +271,7 @@ impl NativeDbInner {
             threshold,
             self.config.wal_ring_file_bytes,
             mode,
+            self.config.read_only,
         )?;
         let prev_ckpts = self
             .meta
@@ -269,11 +309,18 @@ impl NativeDbInner {
         if let Ok(mut lw) = self.legacy_wal.lock() {
             *lw = snap.legacy_wal;
         }
+        self.readonly_wal_bytes
+            .store(snap.readonly_wal_bytes, Ordering::Release);
         self.last_checkpoint_seq
             .store(snap.last_checkpoint_seq, Ordering::Release);
         self.wal_recovery_truncated_bytes
             .store(snap.trunc_bytes, Ordering::Release);
-        if let Ok(glog) = GlobalSeqLog::open(&self.data_dir, snap.last_checkpoint_seq, mode) {
+        let glog_res = if self.config.read_only {
+            GlobalSeqLog::open_readonly(&self.data_dir, snap.last_checkpoint_seq, mode)
+        } else {
+            GlobalSeqLog::open(&self.data_dir, snap.last_checkpoint_seq, mode)
+        };
+        if let Ok(glog) = glog_res {
             let mut gs = self
                 .global_seq
                 .write()
@@ -284,6 +331,7 @@ impl NativeDbInner {
             let op = decode_wal_op(frame.frame_kind, &frame.payload)?;
             self.apply_recovered_wal_op(op)?;
         }
+        self.xproc_reload_gen.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 }

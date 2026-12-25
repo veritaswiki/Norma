@@ -641,12 +641,12 @@ impl NormaStore {
                 )
             })
         });
-        let Ok(Some(Some((prefix_epoch, head_seq, doc_count, cache_key)))) = meta else {
+        let Ok(Some(Some((pe, hs, dc, cache_key)))) = meta else {
             return Vec::new();
         };
-        let space_cache =
-            self.cache
-                .get_or_sync_prefix_epoch(space_id, prefix_epoch, head_seq, doc_count);
+        let space_cache = self
+            .cache
+            .get_or_sync_prefix_epoch(&self.db, space_id, pe, hs, dc);
         if let Some(cached) = space_cache.get_cached_blob_tiles(cache_key) {
             return cached
                 .postings_4mib

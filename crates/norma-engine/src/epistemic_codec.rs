@@ -105,7 +105,7 @@ impl EpistemicState {
         let sp = snap.space.space_id.clone();
         self.spaces.insert(sp, snap.space);
         for atom in snap.atoms {
-            self.upsert_atom_state(atom);
+            self.replace_atom_state_no_epoch(atom);
         }
         for edge in snap.supersession_edges {
             self.add_supersession_edge_state(edge);

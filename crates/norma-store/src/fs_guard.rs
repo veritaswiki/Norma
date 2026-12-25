@@ -194,9 +194,24 @@ pub fn open_or_create_file_0600(path: &Path, truncate: bool) -> Result<File, Sto
 }
 
 pub fn check_dir_and_db_permissions(data_dir: &Path, db_path: &Path) -> Result<(), StoreError> {
+    check_dir_and_db_permissions_inner(data_dir, db_path, true)
+}
+
+pub(crate) fn check_dir_and_optional_db_permissions(
+    data_dir: &Path,
+    db_path: &Path,
+) -> Result<(), StoreError> {
+    check_dir_and_db_permissions_inner(data_dir, db_path, false)
+}
+
+fn check_dir_and_db_permissions_inner(
+    data_dir: &Path,
+    db_path: &Path,
+    db_required: bool,
+) -> Result<(), StoreError> {
     let uid = proc_uid()?;
     check_entry(data_dir, uid, true, 0o700, true, false)?;
-    check_entry(db_path, uid, false, 0o600, true, false)?;
+    check_entry(db_path, uid, false, 0o600, db_required, false)?;
     for sc in db_sidecars(db_path) {
         check_entry(&sc, uid, false, 0o600, false, false)?;
     }

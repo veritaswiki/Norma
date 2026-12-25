@@ -9,7 +9,7 @@ use crate::{
 const RING_MAGIC: u64 = 0x4E52_4D33_5348_4D31;
 const HDR_PAGE: usize = 4096;
 
-pub struct ShmEpochPage(RawMap, File);
+pub struct ShmEpochPage(RawMap, File, bool);
 
 #[rustfmt::skip]
 impl ShmEpochPage {
@@ -24,7 +24,13 @@ impl ShmEpochPage {
     pub fn from_file(file: File) -> io::Result<Self> {
         if file.metadata()?.len() < HDR_PAGE as u64 { file.set_len(HDR_PAGE as u64)?; }
         // SAFETY: file has length >= 4096 and is opened rw; PROT_READ|PROT_WRITE=3, MAP_SHARED=1.
-        Ok(Self(unsafe { RawMap::map(HDR_PAGE, 3, 1, file.as_raw_fd(), 0)? }, file))
+        Ok(Self(unsafe { RawMap::map(HDR_PAGE, 3, 1, file.as_raw_fd(), 0)? }, file, true))
+    }
+
+    pub fn from_file_ro(file: File) -> io::Result<Self> {
+        if file.metadata()?.len() < HDR_PAGE as u64 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+        // SAFETY: file has length >= 4096 and is opened readable; PROT_READ=1, MAP_SHARED=1.
+        Ok(Self(unsafe { RawMap::map(HDR_PAGE, 1, 1, file.as_raw_fd(), 0)? }, file, false))
     }
 
     fn words(&self) -> &[AtomicU64; 2] {
@@ -32,10 +38,10 @@ impl ShmEpochPage {
         unsafe { &*self.0.0.as_ptr().cast::<[AtomicU64; 2]>() }
     }
     pub fn load_epoch(&self) -> u64 { self.words()[0].load(Ordering::Acquire) }
-    pub fn store_epoch(&self, ep: u64) { self.words()[0].store(ep, Ordering::Release); }
-    pub fn fetch_add_epoch(&self) -> u64 { self.words()[0].fetch_add(1, Ordering::AcqRel) + 1 }
+    pub fn store_epoch(&self, ep: u64) { if self.2 { self.words()[0].store(ep, Ordering::Release); } }
+    pub fn fetch_add_epoch(&self) -> u64 { if self.2 { self.words()[0].fetch_add(1, Ordering::AcqRel) + 1 } else { self.load_epoch() } }
     pub fn load_writer_id(&self) -> u64 { self.words()[1].load(Ordering::Acquire) }
-    pub fn store_writer_id(&self, id: u64) { self.words()[1].store(id, Ordering::Release); }
+    pub fn store_writer_id(&self, id: u64) { if self.2 { self.words()[1].store(id, Ordering::Release); } }
     pub fn as_raw_fd(&self) -> RawFd { self.1.as_raw_fd() }
 }
 

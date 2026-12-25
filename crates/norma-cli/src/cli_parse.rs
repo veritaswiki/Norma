@@ -7,7 +7,7 @@ use crate::cli::{Cli, CliDurability};
 use crate::cli_parse_cmds::{
     parse_assert, parse_bench, parse_compact, parse_compile, parse_deref, parse_diagnose,
     parse_doctor, parse_export, parse_feedback_note, parse_import, parse_ingest_sessions,
-    parse_inspect, parse_mcp, parse_recall_or_explain, parse_serve,
+    parse_inspect, parse_mcp, parse_recall_or_explain, parse_serve, parse_transition,
 };
 use crate::error::CliError;
 
@@ -32,6 +32,7 @@ SUBCOMMANDS:
   explain         Explain recall scoring
   diagnose        Run 7-stage deterministic waterfall & Decision-2 diagnostics
   assert          Assert a state, operator, or guard atom
+  transition      Transition an atom lifecycle/epistemic state or run space GC
   feedback-note   Record feedback note atom
   deref           Dereference atom or blob handles
   inspect         Inspect store status, events, and chain parity
@@ -189,6 +190,7 @@ impl Cli {
             "explain" => parse_recall_or_explain(&mut cur, true)?,
             "diagnose" => parse_diagnose(&mut cur)?,
             "assert" => parse_assert(&mut cur)?,
+            "transition" => parse_transition(&mut cur)?,
             "feedback-note" => parse_feedback_note(&mut cur)?,
             "deref" => parse_deref(&mut cur)?,
             "inspect" => parse_inspect(&mut cur)?,

@@ -418,3 +418,217 @@ fn file_anchor_drift_semantics_quarantine_and_space_isolation_remain_intact() {
             .contains("sem_probe_alpha")
     );
 }
+
+#[test]
+fn external_store_workspace_dir_resolves_relative_anchors_and_detects_drift() {
+    let (store_dir, store) = open_temp_store();
+    let ws_dir = norma_store::TempDirGuard::new("norma-ws-external").expect("ws tempdir");
+    let space = "external-ws-anchors";
+
+    let rel_path = "cfg/app.toml";
+    let ws_file = ws_dir.path().join(rel_path);
+    fs::create_dir_all(ws_file.parent().expect("ws parent")).expect("mkdir ws cfg");
+    fs::write(&ws_file, b"mode = \"strict\"\n").expect("write ws file");
+
+    // Decoy file in store_dir with matching original content: explicit workspace_dir must NOT fall
+    // back to data_dir once ws_file mutates.
+    let decoy_file = store_dir.path().join(rel_path);
+    fs::create_dir_all(decoy_file.parent().expect("decoy parent")).expect("mkdir decoy cfg");
+    fs::write(&decoy_file, b"mode = \"strict\"\n").expect("write decoy file");
+
+    let digest = norma_store::resolve_and_hash_file_anchor(rel_path, Some(ws_dir.path()))
+        .expect("hash relative file against workspace_dir");
+    assert_eq!(
+        digest,
+        blake3::hash(b"mode = \"strict\"\n").to_hex().to_string()
+    );
+
+    assert_anchored_state(
+        &store,
+        space,
+        "svc:app",
+        "ws_anchor_live_value",
+        vec![Anchor::FileDigest {
+            path: rel_path.to_owned(),
+            blake3_hex: digest.clone(),
+        }],
+    );
+
+    // Hard-pinned guard to verify prefix-eligible uncached compile path also honors workspace_dir.
+    let mut guard_req = AssertRequest::new(
+        space,
+        ScopeKey::global(),
+        AtomKind::Guard {
+            target: "ws:deploy".to_owned(),
+            polarity: norma_core::GuardPolarity::Require,
+            rule: "ws_anchor_pinned_guard".to_owned(),
+            redirect: None,
+            hard_pin: true,
+        },
+        WitnessKind::FileHash,
+    );
+    guard_req.anchors = vec![Anchor::FileDigest {
+        path: rel_path.to_owned(),
+        blake3_hex: digest.clone(),
+    }];
+    store.assert_atom(guard_req).expect("assert pinned guard");
+
+    // Traversal escape anchor must fail closed even when target exists outside workspace_dir.
+    let outside_file = ws_dir
+        .path()
+        .parent()
+        .expect("ws parent")
+        .join("norma_outside_escape_probe.tmp");
+    fs::write(&outside_file, b"outside\n").expect("write outside");
+    let outside_hex = blake3::hash(b"outside\n").to_hex().to_string();
+    assert_anchored_state(
+        &store,
+        space,
+        "svc:escape",
+        "ws_anchor_escape_value",
+        vec![Anchor::FileDigest {
+            path: "../norma_outside_escape_probe.tmp".to_owned(),
+            blake3_hex: outside_hex,
+        }],
+    );
+
+    // Before mutation: workspace_dir matches ws_file, so live + pinned survive; escape is excluded.
+    let mut rec_ok = RecallRequest::new(space, "ws_anchor");
+    rec_ok.check_file_anchors = true;
+    rec_ok.workspace_dir = Some(ws_dir.path().to_path_buf());
+    rec_ok.now_ms = Some(10_000);
+    let resp_ok = store.recall(&rec_ok).expect("recall before drift");
+    assert!(
+        resp_ok
+            .hits
+            .iter()
+            .any(|h| h.clause.contains("ws_anchor_live_value"))
+    );
+    assert!(
+        !resp_ok
+            .hits
+            .iter()
+            .any(|h| h.clause.contains("ws_anchor_escape_value")),
+        "parent-dir traversal anchor must fail closed"
+    );
+
+    let mut comp_ok = CompileRequest::new(space);
+    comp_ok.query = "ws_anchor_live_value".to_owned();
+    comp_ok.check_file_anchors = true;
+    comp_ok.workspace_dir = Some(ws_dir.path().to_path_buf());
+    comp_ok.now_ms = Some(10_000);
+    let comp_ok_resp = store.compile(comp_ok).expect("compile before drift");
+    assert!(comp_ok_resp.full_text.contains("ws_anchor_live_value"));
+    assert!(comp_ok_resp.full_text.contains("ws_anchor_pinned_guard"));
+
+    // Mutate file in workspace_dir while leaving store_dir decoy untouched.
+    fs::write(&ws_file, b"mode = \"drifted\"\n").expect("mutate ws file");
+
+    let mut rec_drifted = RecallRequest::new(space, "ws_anchor_live_value");
+    rec_drifted.check_file_anchors = true;
+    rec_drifted.workspace_dir = Some(ws_dir.path().to_path_buf());
+    rec_drifted.now_ms = Some(10_000);
+    let resp_drifted = store.recall(&rec_drifted).expect("recall after drift");
+    assert!(
+        resp_drifted.hits.is_empty(),
+        "external workspace drift must exclude atom even when store_dir has stale decoy"
+    );
+
+    let exp = store
+        .explain_recall(&rec_drifted)
+        .expect("explain after drift");
+    assert!(
+        exp.excluded
+            .iter()
+            .any(|e| e.reason == norma_store::ExclusionReason::Drifted),
+        "explain_recall must classify drifted external-workspace anchor as Drifted"
+    );
+
+    let mut empty_q = RecallRequest::new(space, "");
+    empty_q.check_file_anchors = true;
+    empty_q.workspace_dir = Some(ws_dir.path().to_path_buf());
+    empty_q.now_ms = Some(10_000);
+    assert!(
+        store
+            .recall(&empty_q)
+            .expect("empty query recall after drift")
+            .hits
+            .is_empty()
+    );
+
+    let mut comp_drifted = CompileRequest::new(space);
+    comp_drifted.query = "ws_anchor_live_value".to_owned();
+    comp_drifted.check_file_anchors = true;
+    comp_drifted.workspace_dir = Some(ws_dir.path().to_path_buf());
+    comp_drifted.now_ms = Some(10_000);
+    let comp_drifted_resp = store.compile(comp_drifted).expect("compile after drift");
+    assert!(!comp_drifted_resp.full_text.contains("ws_anchor_live_value"));
+    assert!(
+        !comp_drifted_resp
+            .full_text
+            .contains("ws_anchor_pinned_guard")
+    );
+
+    // Invalid / nonexistent workspace_dir must fail explicitly.
+    let mut bad_ws = CompileRequest::new(space);
+    bad_ws.check_file_anchors = true;
+    bad_ws.workspace_dir = Some(ws_dir.path().join("does-not-exist"));
+    assert!(store.compile(bad_ws).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let ws_symlink = store_dir.path().join("ws_link");
+        symlink(ws_dir.path(), &ws_symlink).expect("symlink ws");
+        let mut sym_req = RecallRequest::new(space, "ws_anchor");
+        sym_req.check_file_anchors = true;
+        sym_req.workspace_dir = Some(ws_symlink);
+        assert!(
+            store.recall(&sym_req).is_err(),
+            "symlink workspace_dir must be rejected"
+        );
+
+        // Absolute path with an intermediate symlink directory must be rejected by both
+        // resolve_and_hash_file_anchor and check_file_anchors recall/compile.
+        let real_sub = ws_dir.path().join("real_sub");
+        fs::create_dir_all(&real_sub).expect("create real_sub");
+        let real_target = real_sub.join("abs_target.conf");
+        fs::write(&real_target, b"abs-symlink-dir-v1").expect("write real_target");
+        let sym_sub = ws_dir.path().join("sym_sub");
+        symlink(&real_sub, &sym_sub).expect("symlink intermediate dir");
+        let abs_via_symlink = sym_sub.join("abs_target.conf");
+        let abs_via_symlink_str = abs_via_symlink.to_string_lossy().into_owned();
+        let abs_digest = blake3::hash(b"abs-symlink-dir-v1").to_hex().to_string();
+
+        assert!(
+            norma_store::resolve_and_hash_file_anchor(&abs_via_symlink_str, None).is_err(),
+            "absolute path through intermediate symlink directory must be rejected"
+        );
+
+        let mut abs_req = norma_store::AssertRequest::new(
+            space,
+            norma_core::ScopeKey::global(),
+            norma_core::AtomKind::State {
+                subject: "cfg:abs_sym_dir".into(),
+                slot: "val".into(),
+                cardinality: norma_core::Cardinality::Single,
+                value: norma_core::AtomValue::Literal("abs_sym_dir_token".into()),
+            },
+            norma_core::WitnessKind::FileHash,
+        );
+        abs_req.anchors = vec![Anchor::FileDigest {
+            path: abs_via_symlink_str,
+            blake3_hex: abs_digest,
+        }];
+        store.assert_atom(abs_req).expect("assert abs sym dir");
+        let mut abs_sym_recall = RecallRequest::new(space, "abs_sym_dir_token");
+        abs_sym_recall.check_file_anchors = true;
+        let abs_sym_resp = store.recall(&abs_sym_recall).expect("recall abs sym dir");
+        assert!(
+            abs_sym_resp.hits.is_empty(),
+            "absolute path through intermediate symlink dir must be treated as drifted/excluded"
+        );
+    }
+
+    let _ = fs::remove_file(&outside_file);
+}

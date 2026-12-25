@@ -74,7 +74,8 @@ pub use recall::{
     CompileRequest, CompileResponse, DEFAULT_RECALL_LIMIT, DefaultMultiHopSubEngine,
     ExcludedCandidate, ExclusionReason, ExplainReport, MAX_RECALL_LIMIT, MultiHopRecallSubEngine,
     MultiHopSubEngineConfig, RecallHit, RecallRequest, RecallResponse, SelectedExplanation,
-    derive_epistemic_signal_for_query,
+    derive_epistemic_signal_for_query, resolve_and_hash_file_anchor,
+    validate_file_anchor_path_and_digest,
 };
 pub use workspace_lint::{
     BrokenWikilinkIssue, ContestedForkSummary, ExpiredLeaseIssue, FileAnchorDriftIssue,
@@ -95,13 +96,38 @@ struct SharedHandles {
     read_only: bool,
 }
 
+const DEFAULT_DROP_COMPACT_WAL_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+
 impl SharedHandles {
     fn flush_and_checkpoint(&self) {
         if self.read_only {
             return;
         }
-        if self.db.wal_bytes() > 0 {
+        let threshold = self
+            .db
+            .config()
+            .wal_checkpoint_threshold_bytes
+            .clamp(1, DEFAULT_DROP_COMPACT_WAL_THRESHOLD_BYTES);
+        let strict = matches!(
+            self.config.durability,
+            DurabilityMode::Full | DurabilityMode::StrictDurable
+        ) || self.db.durability_mode()
+            == norma_engine::EngineDurabilityMode::StrictDurable;
+        let has_pending = self.db.wal_pending_bytes() > 0;
+        let has_deferred_ckpt = self.db.has_deferred_checkpoint_pending();
+        let wal_bytes = self.db.wal_bytes();
+        if wal_bytes >= threshold || has_deferred_ckpt {
             let _ = self.db.checkpoint_compact();
+        } else if strict && (has_pending || wal_bytes > 0) {
+            let _ = self.db.sync_wal();
+            if self.db.wal_bytes() >= threshold {
+                let _ = self.db.checkpoint_compact();
+            }
+        } else if has_pending {
+            let _ = self.db.flush_wal();
+            if self.db.wal_bytes() >= threshold {
+                let _ = self.db.checkpoint_compact();
+            }
         }
         let _ = fs_guard::tighten_db_and_sidecars_0600(&self.db_path);
     }
@@ -243,13 +269,17 @@ impl NormaStore {
         Self::open(StoreConfig::new(data_dir))
     }
 
-    pub fn open_readonly_dir(data_dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
-        let config = StoreConfig::new(data_dir);
+    pub fn open_readonly(config: StoreConfig) -> Result<Self, StoreError> {
         let db_path = config.db_path();
         let eng_cfg = NativeDbConfig {
-            wal_checkpoint_threshold_bytes: 2 * 1024 * 1024,
+            wal_checkpoint_threshold_bytes: match config.durability {
+                DurabilityMode::Full | DurabilityMode::StrictDurable => 256 * 1024,
+                DurabilityMode::Normal | DurabilityMode::HostDurable => 2 * 1024 * 1024,
+                DurabilityMode::BulkIngest => 32 * 1024 * 1024,
+            },
             redact_mode: config.redact_mode,
             bitemporal: config.bitemporal,
+            read_only: true,
             ..NativeDbConfig::default()
         };
         let db = Arc::new(NativeDb::open(&config.data_dir, eng_cfg)?);
@@ -262,6 +292,10 @@ impl NormaStore {
             read_only: true,
         });
         Ok(Self::from_shared(shared, Arc::new(NoopEmbedder), None))
+    }
+
+    pub fn open_readonly_dir(data_dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        Self::open_readonly(StoreConfig::new(data_dir))
     }
 
     pub fn open_with_embedder(
@@ -325,6 +359,7 @@ impl NormaStore {
             redact_mode: config.redact_mode,
             durability: config.durability.to_engine_mode(),
             bitemporal: config.bitemporal,
+            read_only: false,
         };
         let db = Arc::new(NativeDb::open(&config.data_dir, eng_cfg)?);
         if db.total_spaces_count() == 0 && !config.data_dir.join(NMG1_SEGMENT_FILE).exists() {
@@ -379,6 +414,16 @@ impl NormaStore {
     #[must_use]
     pub fn embedder(&self) -> &Arc<dyn Embedder> {
         &self.embedder
+    }
+
+    #[must_use]
+    pub fn wal_bytes(&self) -> u64 {
+        self.db.wal_bytes()
+    }
+
+    #[must_use]
+    pub fn xproc_epoch(&self) -> u64 {
+        self.db.xproc_epoch()
     }
 
     pub fn materialized_spaces_count(&self) -> Result<usize, StoreError> {

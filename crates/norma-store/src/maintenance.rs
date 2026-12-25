@@ -184,9 +184,12 @@ impl NormaStore {
 
     pub fn doctor(&self) -> Result<DoctorReport, StoreError> {
         let mut issues = Vec::new();
-        let dir_perm_ok = check_dir_and_db_permissions(&self.config.data_dir, &self.db_path)
-            .map_err(|e| issues.push(format!("permissions: {e}")))
-            .is_ok();
+        let dir_perm_ok = crate::fs_guard::check_dir_and_optional_db_permissions(
+            &self.config.data_dir,
+            &self.db_path,
+        )
+        .map_err(|e| issues.push(format!("permissions: {e}")))
+        .is_ok();
         let eng = self.db.doctor_check()?;
         for issue in &eng.issues {
             if !issues.contains(issue) {

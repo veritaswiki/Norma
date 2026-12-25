@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use super::wal_recover::{recover_legacy_walf_into_ring, recover_ring_from_file};
 use crate::error::{EngineError, EngineResult};
-use crate::format::{read_u16_le, read_u64_le};
+use crate::format::{read_array32, read_u16_le, read_u32_le, read_u64_le};
 use crate::fs_perm::{ensure_file_0600, open_rw_file_0600, sync_parent_dir};
-use crate::wal::{MAX_WAL_FRAME_PAYLOAD, WAL_MAGIC, WalRecovery};
+use crate::wal::{MAX_WAL_FRAME_PAYLOAD, WAL_MAGIC, WalFrame, WalRecovery, recover_valid_frames};
 
 pub const WAL_RING_MAGIC: [u8; 4] = *b"WLR2";
 pub const WAL_RING_VERSION: u16 = 2;
@@ -385,6 +385,197 @@ pub struct RingWal {
 }
 
 impl RingWal {
+    pub fn scan_readonly(path: impl AsRef<Path>) -> EngineResult<(u64, u64, WalRecovery)> {
+        let path_ref = path.as_ref();
+        let file = match File::open(path_ref) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok((0, 0, WalRecovery::default()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let file_len = file.metadata()?.len();
+        if file_len == 0 {
+            return Ok((0, 0, WalRecovery::default()));
+        }
+        let mut magic_prefix = [0u8; 4];
+        if file_len >= 4 {
+            pread_all_at(&file, &mut magic_prefix, 0)?;
+        }
+        if file_len >= 4 && magic_prefix == WAL_RING_MAGIC {
+            if file_len < WAL_RING_HEADER_SIZE {
+                return Ok((
+                    0,
+                    0,
+                    WalRecovery {
+                        frames: Vec::new(),
+                        valid_bytes: 0,
+                        truncated_tail_bytes: file_len,
+                        last_seq: 0,
+                    },
+                ));
+            }
+            let mut hdr_buf = [0u8; 64];
+            pread_all_at(&file, &mut hdr_buf, 0)?;
+            let Some(header) = RingWalHeader::decode(&hdr_buf) else {
+                return Ok((
+                    0,
+                    0,
+                    WalRecovery {
+                        frames: Vec::new(),
+                        valid_bytes: 0,
+                        truncated_tail_bytes: file_len,
+                        last_seq: 0,
+                    },
+                ));
+            };
+            let data_cap = header.ring_capacity;
+            let ring_file_bytes = WAL_RING_HEADER_SIZE.saturating_add(data_cap);
+            let active_len = header.active_len;
+            let is_ext_mode =
+                header.active_start_off == WAL_RING_HEADER_SIZE && active_len > data_cap;
+            if !is_ext_mode && active_len > data_cap {
+                return Ok((
+                    0,
+                    header.checkpointed_seq,
+                    WalRecovery {
+                        frames: Vec::new(),
+                        valid_bytes: 0,
+                        truncated_tail_bytes: file_len,
+                        last_seq: header.checkpointed_seq,
+                    },
+                ));
+            }
+            let expected_file_len = if is_ext_mode {
+                WAL_RING_HEADER_SIZE.saturating_add(active_len)
+            } else {
+                ring_file_bytes
+            };
+            let readable_len = if file_len < expected_file_len {
+                file_len
+                    .saturating_sub(WAL_RING_HEADER_SIZE)
+                    .min(active_len)
+            } else {
+                active_len
+            };
+            let raw = ring_read_bytes(
+                &file,
+                header.active_start_off,
+                readable_len,
+                file_len,
+                data_cap,
+            )?;
+            let mut frames = Vec::new();
+            let mut offset = 0usize;
+            let mut last_seq = header.checkpointed_seq;
+            let mut has_prev = false;
+            while offset < raw.len() {
+                let Some(hdr_end) = offset.checked_add(WAL_RING_FRAME_HEADER_SIZE) else {
+                    break;
+                };
+                let Some(fhdr) = raw.get(offset..hdr_end) else {
+                    break;
+                };
+                if fhdr.get(0..4) != Some(WAL_MAGIC.as_slice()) {
+                    break;
+                }
+                let Ok(frame_kind) = read_u16_le(fhdr, 4) else {
+                    break;
+                };
+                let Ok(flags) = read_u16_le(fhdr, 6) else {
+                    break;
+                };
+                let Ok(frame_ring_gen) = read_u64_le(fhdr, 8) else {
+                    break;
+                };
+                if frame_ring_gen != header.ring_gen {
+                    break;
+                }
+                let Ok(seq) = read_u64_le(fhdr, 16) else {
+                    break;
+                };
+                if has_prev {
+                    if Some(seq) != last_seq.checked_add(1) {
+                        break;
+                    }
+                } else if header.checkpointed_seq > 0 && seq <= header.checkpointed_seq {
+                    break;
+                }
+                let Ok(len_u32) = read_u32_le(fhdr, 24) else {
+                    break;
+                };
+                let Ok(reserved) = read_u32_le(fhdr, 28) else {
+                    break;
+                };
+                let Ok(stored_hash) = read_array32(fhdr, 32) else {
+                    break;
+                };
+                let Ok(payload_len) = usize::try_from(len_u32) else {
+                    break;
+                };
+                if payload_len > MAX_WAL_FRAME_PAYLOAD {
+                    break;
+                }
+                let Some(frame_end) = hdr_end.checked_add(payload_len) else {
+                    break;
+                };
+                let Some(payload) = raw.get(hdr_end..frame_end) else {
+                    break;
+                };
+                let computed = compute_ring_frame_hash(
+                    frame_kind,
+                    flags,
+                    frame_ring_gen,
+                    seq,
+                    len_u32,
+                    reserved,
+                    payload,
+                );
+                if computed != stored_hash {
+                    break;
+                }
+                frames.push(WalFrame {
+                    frame_kind,
+                    flags,
+                    seq,
+                    payload: payload.to_vec(),
+                });
+                last_seq = seq;
+                has_prev = true;
+                offset = frame_end;
+            }
+            let valid_bytes = u64::try_from(offset).unwrap_or(u64::MAX);
+            let ring_corrupt = active_len.saturating_sub(valid_bytes);
+            let eof_stray = file_len.saturating_sub(expected_file_len);
+            let truncated_tail_bytes = ring_corrupt.saturating_add(eof_stray);
+            Ok((
+                valid_bytes,
+                header.checkpointed_seq,
+                WalRecovery {
+                    frames,
+                    valid_bytes,
+                    truncated_tail_bytes,
+                    last_seq,
+                },
+            ))
+        } else if file_len >= 4 && magic_prefix == WAL_MAGIC {
+            let rec = recover_valid_frames(path_ref)?;
+            let valid_bytes = rec.valid_bytes;
+            Ok((valid_bytes, 0, rec))
+        } else {
+            Ok((
+                0,
+                0,
+                WalRecovery {
+                    frames: Vec::new(),
+                    valid_bytes: 0,
+                    truncated_tail_bytes: file_len,
+                    last_seq: 0,
+                },
+            ))
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> EngineResult<(Self, WalRecovery)> {
         Self::open_with_capacity(path, WAL_RING_FILE_BYTES, WAL_RING_DATA_CAP, false)
     }
@@ -810,4 +1001,45 @@ pub(crate) fn probe_ring_wal_empty_header(path: &Path) -> Option<RingWalHeader> 
         return None;
     }
     (hdr.active_len == 0).then_some(hdr)
+}
+
+#[cfg(test)]
+mod scan_readonly_tests {
+    use super::RingWal;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    #[test]
+    fn scan_readonly_accounts_for_eof_stray_bytes_matching_recovery() {
+        let dir = crate::TempDirGuard::new("wal_scan_eof_stray").expect("tempdir");
+        let path = dir.path().join("ring.wal");
+        {
+            let (mut wal, _) =
+                RingWal::open_with_capacity(&path, 4096 + 64 * 1024, 32 * 1024, false)
+                    .expect("open wal");
+            wal.append(1, 0, b"payload-1").expect("append");
+        }
+        let stray = [0xABu8; 37];
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("open append");
+            f.write_all(&stray).expect("write stray eof bytes");
+        }
+        let (valid_ro, _, rec_ro) = RingWal::scan_readonly(&path).expect("scan_readonly");
+        let (_, rec_rw) = RingWal::open_with_capacity(&path, 4096 + 64 * 1024, 32 * 1024, false)
+            .expect("recover rw");
+        assert_eq!(rec_ro.frames.len(), 1);
+        assert_eq!(valid_ro, rec_rw.valid_bytes);
+        assert_eq!(
+            rec_ro.truncated_tail_bytes,
+            stray.len() as u64,
+            "scan_readonly must account for eof_stray bytes"
+        );
+        assert_eq!(
+            rec_ro.truncated_tail_bytes, rec_rw.truncated_tail_bytes,
+            "scan_readonly truncated_tail_bytes must match recover_ring_from_file"
+        );
+    }
 }

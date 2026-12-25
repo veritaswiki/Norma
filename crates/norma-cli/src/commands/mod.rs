@@ -23,7 +23,7 @@ pub use self::data::RecallCliOutput;
 pub(crate) use self::data::build_recall_output;
 pub(crate) use self::data::{
     run_assert_cmd, run_compile_cmd, run_deref_cmd, run_explain_cmd, run_feedback_note_cmd,
-    run_recall_cmd,
+    run_recall_cmd, run_transition_cmd,
 };
 use self::diagnose::run_diagnose_cmd;
 pub use self::import::UniversalImportOutput;
@@ -63,6 +63,11 @@ pub(super) fn emit_output<T: ToJson>(
 pub(super) fn open_store(cli: &Cli, db: Option<&Path>) -> Result<NormaStore, CliError> {
     Ok(NormaStore::open(build_store_config_with_db(cli, db)?)?)
 }
+pub(super) fn open_store_readonly(cli: &Cli, db: Option<&Path>) -> Result<NormaStore, CliError> {
+    Ok(NormaStore::open_readonly(build_store_config_with_db(
+        cli, db,
+    )?)?)
+}
 
 pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     match &cli.command {
@@ -81,15 +86,16 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
             },
         )
         .map_err(CliError::from),
-        Command::Compile(a) => run_compile_cmd(&open_store(&cli, None)?, a),
-        Command::Recall(a) => run_recall_cmd(&open_store(&cli, a.db.as_deref())?, a),
-        Command::Explain(a) => run_explain_cmd(&open_store(&cli, a.db.as_deref())?, a),
-        Command::Diagnose(a) => run_diagnose_cmd(&open_store(&cli, a.db.as_deref())?, a),
+        Command::Compile(a) => run_compile_cmd(&open_store_readonly(&cli, None)?, a),
+        Command::Recall(a) => run_recall_cmd(&open_store_readonly(&cli, a.db.as_deref())?, a),
+        Command::Explain(a) => run_explain_cmd(&open_store_readonly(&cli, a.db.as_deref())?, a),
+        Command::Diagnose(a) => run_diagnose_cmd(&open_store_readonly(&cli, a.db.as_deref())?, a),
         Command::Assert(a) => run_assert_cmd(&open_store(&cli, None)?, a),
+        Command::Transition(a) => run_transition_cmd(&open_store(&cli, None)?, a),
         Command::FeedbackNote(a) => run_feedback_note_cmd(&open_store(&cli, None)?, a),
-        Command::Deref(a) => run_deref_cmd(&open_store(&cli, None)?, a),
-        Command::Inspect(a) => run_inspect_cmd(&open_store(&cli, None)?, a),
-        Command::Doctor(a) => run_doctor_cmd(&open_store(&cli, None)?, a),
+        Command::Deref(a) => run_deref_cmd(&open_store_readonly(&cli, None)?, a),
+        Command::Inspect(a) => run_inspect_cmd(&open_store_readonly(&cli, None)?, a),
+        Command::Doctor(a) => run_doctor_cmd(&open_store_readonly(&cli, None)?, a),
         Command::Export(a) => run_export_cmd(&open_store(&cli, None)?, a),
         Command::Import(a) => run_import_dispatch(&cli, a),
         Command::IngestSessions(a) => run_ingest_sessions_cmd(&cli, a),

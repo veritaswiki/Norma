@@ -5,7 +5,7 @@ use crate::cli::{
     AssertArgs, BenchArgs, CliAtomKind, CliCardinality, CliGuardPolarity, CliValueType, Command,
     CompactArgs, CompileArgs, CompileFormat, DerefArgs, DiagnoseArgs, DoctorArgs, ExportArgs,
     ExportFormat, FeedbackNoteArgs, ImportArgs, ImportFormat, IngestSessionsArgs, InspectArgs,
-    McpArgs, RecallArgs, ScopeArgs, ServeArgs,
+    McpArgs, RecallArgs, ScopeArgs, ServeArgs, TransitionArgs,
 };
 use crate::cli_parse::{ArgStream, err_arg};
 use crate::error::CliError;
@@ -98,6 +98,8 @@ pub(super) fn parse_compile(cur: &mut ArgStream) -> Result<Command, CliError> {
         prev_frame: None,
         known_prefix_hash: None,
         include_quarantine: false,
+        check_file_anchors: false,
+        workspace_dir: None,
         question_date: None,
         reference_timestamp_ms: None,
         format: CompileFormat::Text,
@@ -116,6 +118,10 @@ pub(super) fn parse_compile(cur: &mut ArgStream) -> Result<Command, CliError> {
                 a.known_prefix_hash = Some(cur.next_str("--known-prefix-hash")?);
             }
             "--include-quarantine" => a.include_quarantine = true,
+            "--check-file-anchors" => a.check_file_anchors = true,
+            "--workspace-dir" => {
+                a.workspace_dir = Some(PathBuf::from(cur.next_str("--workspace-dir")?))
+            }
             "--question-date" => a.question_date = Some(cur.next_str("--question-date")?),
             "--reference-timestamp-ms" => {
                 a.reference_timestamp_ms = Some(cur.next_parse("--reference-timestamp-ms")?);
@@ -149,6 +155,8 @@ pub(super) fn parse_recall_or_explain(
         symbols: Vec::new(),
         limit: 12,
         include_quarantine: false,
+        check_file_anchors: false,
+        workspace_dir: None,
         explain: explain_cmd,
         question_date: None,
         reference_timestamp_ms: None,
@@ -176,6 +184,10 @@ pub(super) fn parse_recall_or_explain(
             "--symbol" => a.symbols.push(cur.next_str("--symbol")?),
             "--limit" => a.limit = cur.next_parse("--limit")?,
             "--include-quarantine" => a.include_quarantine = true,
+            "--check-file-anchors" => a.check_file_anchors = true,
+            "--workspace-dir" => {
+                a.workspace_dir = Some(PathBuf::from(cur.next_str("--workspace-dir")?))
+            }
             "--explain" => a.explain = true,
             "--question-date" => a.question_date = Some(cur.next_str("--question-date")?),
             "--reference-timestamp-ms" => {
@@ -219,9 +231,13 @@ pub(super) fn parse_assert(cur: &mut ArgStream) -> Result<Command, CliError> {
         hard_pin: false,
         witness: "model_assertion".into(),
         evidence_ref: String::new(),
+        read_cut_seq: 0,
         supersedes_id: None,
         expected_rev: None,
         lease_seconds: None,
+        anchor_file: None,
+        anchor_digest: None,
+        workspace_dir: None,
         update_atom_id: None,
         override_supersession: false,
         blob_ids: Vec::new(),
@@ -281,9 +297,15 @@ pub(super) fn parse_assert(cur: &mut ArgStream) -> Result<Command, CliError> {
             "--hard-pin" => a.hard_pin = true,
             "--witness" => a.witness = cur.next_str("--witness")?,
             "--evidence-ref" => a.evidence_ref = cur.next_str("--evidence-ref")?,
+            "--read-cut-seq" => a.read_cut_seq = cur.next_parse("--read-cut-seq")?,
             "--supersedes-id" => a.supersedes_id = Some(cur.next_str("--supersedes-id")?),
             "--expected-rev" => a.expected_rev = Some(cur.next_parse("--expected-rev")?),
             "--lease-seconds" => a.lease_seconds = Some(cur.next_parse("--lease-seconds")?),
+            "--anchor-file" => a.anchor_file = Some(cur.next_str("--anchor-file")?),
+            "--anchor-digest" => a.anchor_digest = Some(cur.next_str("--anchor-digest")?),
+            "--workspace-dir" => {
+                a.workspace_dir = Some(PathBuf::from(cur.next_str("--workspace-dir")?))
+            }
             "--update-atom-id" => a.update_atom_id = Some(cur.next_str("--update-atom-id")?),
             "--override-supersession" => a.override_supersession = true,
             "--blob" | "--blob-id" => a.blob_ids.push(cur.next_str(&arg)?),
@@ -596,4 +618,64 @@ pub(super) fn parse_ingest_sessions(cur: &mut ArgStream) -> Result<Command, CliE
         db,
         json,
     }))
+}
+
+pub(super) fn parse_transition(cur: &mut ArgStream) -> Result<Command, CliError> {
+    let mut a = TransitionArgs {
+        space: None,
+        atom_id: None,
+        expected_rev: None,
+        action: String::new(),
+        target_tier: None,
+        source_event_seqs: Vec::new(),
+        new_atom_id: None,
+        retention_seq_delta: None,
+        witness: None,
+        evidence_ref: String::new(),
+        reason: None,
+        anchor_file: None,
+        anchor_digest: None,
+        workspace_dir: None,
+        lease_seconds: None,
+        session: None,
+        json: false,
+    };
+    while let Some(arg) = cur.next_flag()? {
+        match arg.as_str() {
+            "--space" => a.space = Some(cur.next_str("--space")?),
+            "--atom" | "--atom-id" => a.atom_id = Some(cur.next_str(&arg)?),
+            "--expected-rev" => a.expected_rev = Some(cur.next_parse("--expected-rev")?),
+            "--action" => a.action = cur.next_str("--action")?,
+            "--target-tier" => a.target_tier = Some(cur.next_str("--target-tier")?),
+            "--source-event-seq" | "--source-event-seqs" => {
+                let raw = cur.next_str(&arg)?;
+                for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let seq = part
+                        .parse::<u64>()
+                        .map_err(|_| err_arg(format!("invalid {arg} value '{part}'")))?;
+                    a.source_event_seqs.push(seq);
+                }
+            }
+            "--new-atom-id" => a.new_atom_id = Some(cur.next_str("--new-atom-id")?),
+            "--retention-seq-delta" => {
+                a.retention_seq_delta = Some(cur.next_parse("--retention-seq-delta")?);
+            }
+            "--witness" => a.witness = Some(cur.next_str("--witness")?),
+            "--evidence-ref" => a.evidence_ref = cur.next_str("--evidence-ref")?,
+            "--reason" => a.reason = Some(cur.next_str("--reason")?),
+            "--anchor-file" => a.anchor_file = Some(cur.next_str("--anchor-file")?),
+            "--anchor-digest" => a.anchor_digest = Some(cur.next_str("--anchor-digest")?),
+            "--workspace-dir" => {
+                a.workspace_dir = Some(PathBuf::from(cur.next_str("--workspace-dir")?));
+            }
+            "--lease-seconds" => a.lease_seconds = Some(cur.next_parse("--lease-seconds")?),
+            "--session" => a.session = Some(cur.next_str("--session")?),
+            "--json" => a.json = true,
+            _ => return Err(err_arg(format!("unknown argument for transition: {arg}"))),
+        }
+    }
+    if a.action.trim().is_empty() {
+        return Err(err_arg("--action is required for transition"));
+    }
+    Ok(Command::Transition(Box::new(a)))
 }

@@ -584,6 +584,13 @@ impl ToJson for RecallRequest {
             "check_file_anchors".into(),
             self.check_file_anchors.to_json(),
         );
+        m.insert(
+            "workspace_dir".into(),
+            self.workspace_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .to_json(),
+        );
         m.insert("now_ms".into(), self.now_ms.to_json());
         m.insert("question_date".into(), self.question_date.to_json());
         m.insert(
@@ -607,6 +614,8 @@ impl FromJson for RecallRequest {
             include_quarantine: def_field(m, "include_quarantine", "RecallRequest")?,
             session_id: opt_field(m, "session_id", "RecallRequest")?,
             check_file_anchors: def_field(m, "check_file_anchors", "RecallRequest")?,
+            workspace_dir: opt_field::<String>(m, "workspace_dir", "RecallRequest")?
+                .map(std::path::PathBuf::from),
             now_ms: opt_field(m, "now_ms", "RecallRequest")?,
             question_date: opt_field(m, "question_date", "RecallRequest")?,
             reference_timestamp_ms: opt_field(m, "reference_timestamp_ms", "RecallRequest")?,

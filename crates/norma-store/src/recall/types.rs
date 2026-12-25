@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use norma_core::compiler::shared_wire_prefix_bytes;
 use norma_core::{Atom, BlobMeta, CompiledContext, DEFAULT_PREFIX_RATIO_MILLI, ScopeKey};
 
@@ -34,6 +36,7 @@ pub struct RecallRequest {
     pub include_quarantine: bool,
     pub session_id: Option<String>,
     pub check_file_anchors: bool,
+    pub workspace_dir: Option<PathBuf>,
     pub now_ms: Option<i64>,
     pub question_date: Option<String>,
     pub reference_timestamp_ms: Option<i64>,
@@ -53,6 +56,7 @@ impl RecallRequest {
             include_quarantine: false,
             session_id: None,
             check_file_anchors: false,
+            workspace_dir: None,
             now_ms: None,
             question_date: None,
             reference_timestamp_ms: None,
@@ -97,6 +101,7 @@ pub struct CompileRequest {
     pub known_prefix_hash: Option<String>,
     pub include_quarantine: bool,
     pub check_file_anchors: bool,
+    pub workspace_dir: Option<PathBuf>,
     pub frame_ttl_ms: Option<i64>,
     pub now_ms: Option<i64>,
     pub question_date: Option<String>,
@@ -120,6 +125,7 @@ impl CompileRequest {
             known_prefix_hash: None,
             include_quarantine: false,
             check_file_anchors: false,
+            workspace_dir: None,
             frame_ttl_ms: None,
             now_ms: None,
             question_date: None,

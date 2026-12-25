@@ -266,12 +266,13 @@ impl NormaStore {
         });
         all_atoms.truncate(MAX_EXPLAIN_SCAN_ATOMS);
 
+        let ws_dir = req.workspace_dir.as_deref();
         let file_probes = if req.check_file_anchors {
             let paths: BTreeSet<_> = all_atoms
                 .iter()
                 .flat_map(|a| a.anchors.iter())
                 .filter_map(|anc| match anc {
-                    Anchor::FileDigest { path, .. } => Some(resolve_anchor_path(path, data_dir)),
+                    Anchor::FileDigest { path, .. } => resolve_anchor_path(path, ws_dir, data_dir),
                     _ => None,
                 })
                 .collect();
@@ -316,7 +317,7 @@ impl NormaStore {
                             format!("lease expired at unix_ms={exp} (now_ms={now_ms})"),
                         ))
                     } else if req.check_file_anchors
-                        && atom_files_drifted_from_batch(&atom, data_dir, &file_probes)
+                        && atom_files_drifted_from_batch(&atom, ws_dir, data_dir, &file_probes)
                     {
                         Some((
                             ExclusionReason::Drifted,

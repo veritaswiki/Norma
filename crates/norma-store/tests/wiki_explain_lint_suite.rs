@@ -425,3 +425,88 @@ fn feedback_note_records_e0_quarantine_and_requires_cross_session_corroboration(
     assert_eq!(promoted_atom.tier, EpistemicTier::E1Corroborated);
     assert_eq!(promoted_atom.status, LifecycleState::Active);
 }
+
+#[test]
+fn workspace_lint_empty_or_uninitialized_space_returns_clean_empty_report() {
+    let db_dir = TempDir::new("lint-empty-space-db");
+    let ws_dir = TempDir::new("lint-empty-space-ws");
+    let store = NormaStore::open(StoreConfig::new(&db_dir.path)).expect("open store");
+
+    fs::write(
+        ws_dir.path.join("readme.md"),
+        "---\ntitle: \"Clean\"\n---\n\nAll links valid.\n",
+    )
+    .expect("write clean markdown");
+
+    let empty_report = store
+        .lint_workspace(&ws_dir.path, Some("empty-space"), None)
+        .expect("lint on uninitialized space must return clean empty report");
+    assert!(empty_report.clean);
+    assert_eq!(empty_report.total_issues, 0);
+    assert_eq!(empty_report.space_filter.as_deref(), Some("empty-space"));
+    assert_eq!(empty_report.markdown_files_scanned, 1);
+    assert!(empty_report.file_anchor_drifts.is_empty());
+
+    // Even after another space is populated, linting an empty space remains clean.
+    store
+        .assert_atom(AssertRequest::new(
+            "other-space",
+            ScopeKey::global(),
+            AtomKind::State {
+                subject: "svc:other".to_string(),
+                slot: "state".to_string(),
+                cardinality: Cardinality::Single,
+                value: AtomValue::Literal("ready".to_string()),
+            },
+            WitnessKind::ToolReceipt,
+        ))
+        .expect("assert other space");
+
+    let still_empty = store
+        .lint_workspace(&ws_dir.path, Some("empty-space"), None)
+        .expect("lint empty space alongside populated space");
+    assert!(still_empty.clean);
+    assert_eq!(still_empty.total_issues, 0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let real_sub = ws_dir.path.join("lint_real_sub");
+        fs::create_dir_all(&real_sub).expect("create lint_real_sub");
+        let target_file = real_sub.join("cfg.toml");
+        fs::write(&target_file, b"lint-abs-sym-v1").expect("write cfg.toml");
+        let sym_sub = ws_dir.path.join("lint_sym_sub");
+        symlink(&real_sub, &sym_sub).expect("symlink lint_sym_sub");
+        let abs_via_sym = sym_sub.join("cfg.toml");
+        let digest = blake3::hash(b"lint-abs-sym-v1").to_hex().to_string();
+
+        let mut req = AssertRequest::new(
+            "lint-abs-sym",
+            ScopeKey::global(),
+            AtomKind::State {
+                subject: "svc:abs_sym".to_string(),
+                slot: "cfg".to_string(),
+                cardinality: Cardinality::Single,
+                value: AtomValue::Literal("ok".to_string()),
+            },
+            WitnessKind::FileHash,
+        );
+        req.anchors.push(Anchor::FileDigest {
+            path: abs_via_sym.to_string_lossy().into_owned(),
+            blake3_hex: digest,
+        });
+        store.assert_atom(req).expect("assert abs sym anchor");
+
+        let rep = store
+            .lint_workspace(&ws_dir.path, Some("lint-abs-sym"), None)
+            .expect("lint abs sym");
+        assert!(!rep.clean);
+        assert_eq!(rep.file_anchor_drifts.len(), 1);
+        assert!(
+            rep.file_anchor_drifts[0].reason.contains("symlink"),
+            "expected symlink drift reason, got: {:?}",
+            rep.file_anchor_drifts[0]
+        );
+    }
+}

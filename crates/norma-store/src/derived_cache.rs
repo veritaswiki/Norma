@@ -357,6 +357,8 @@ pub(crate) struct StoreRuntimeCache {
     frames: [Mutex<FrameCacheInner>; FRAME_CACHE_STRIPES],
     blobs: RwLock<BlobMetaCacheInner>,
     idempotent: Mutex<IdempotentCacheInner>,
+    observed_reload_gen: std::sync::atomic::AtomicU64,
+    reload_sync_lock: RwLock<()>,
 }
 
 impl Default for StoreRuntimeCache {
@@ -373,6 +375,24 @@ impl StoreRuntimeCache {
             frames: std::array::from_fn(|_| Mutex::new(FrameCacheInner::default())),
             blobs: RwLock::new(BlobMetaCacheInner::default()),
             idempotent: Mutex::new(IdempotentCacheInner::default()),
+            observed_reload_gen: std::sync::atomic::AtomicU64::new(0),
+            reload_sync_lock: RwLock::new(()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sync_xproc_reload_gen(&self, reload_gen: u64) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if reload_gen <= self.observed_reload_gen.load(Acquire) {
+            return;
+        }
+        let _g = self
+            .reload_sync_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reload_gen > self.observed_reload_gen.load(Acquire) {
+            self.invalidate_all();
+            self.observed_reload_gen.store(reload_gen, Release);
         }
     }
 
@@ -382,8 +402,16 @@ impl StoreRuntimeCache {
     }
 
     #[inline]
-    pub(crate) fn peek_space(&self, space_id: &str) -> Option<Arc<SpaceRuntimeCache>> {
-        self.spaces.load().get(space_id).cloned()
+    pub(crate) fn peek_space(&self, sid: &str, rgen: u64) -> Option<Arc<SpaceRuntimeCache>> {
+        self.sync_xproc_reload_gen(rgen);
+        if rgen
+            < self
+                .observed_reload_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        self.spaces.load().get(sid).cloned()
     }
 
     pub(crate) fn get_or_sync(
@@ -396,27 +424,62 @@ impl StoreRuntimeCache {
             Err(EpistemicError::NotFound {
                 entity: "space", ..
             }) => {
+                self.sync_xproc_reload_gen(db.xproc_reload_gen());
                 return Ok(Arc::new(SpaceRuntimeCache::new(space_id, 0, 0, 0)));
             }
             Err(e) => return Err(e.into()),
         };
-        if let Some(existing) = self.spaces.load().get(space_id) {
+        let reload_gen = db.xproc_reload_gen();
+        self.sync_xproc_reload_gen(reload_gen);
+        if reload_gen
+            == self
+                .observed_reload_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+            && let Some(existing) = self.spaces.load().get(space_id)
+        {
             return Ok(Arc::clone(existing));
         }
-        Ok(self.get_or_sync_prefix_epoch(space_id, 0, stats.head_seq, stats.atom_count))
+        Ok(self.sync_space_epoch(space_id, 0, stats.head_seq, stats.atom_count, reload_gen))
     }
 
     pub(crate) fn get_or_sync_prefix_epoch(
+        &self,
+        db: &NativeDb,
+        sid: &str,
+        ep: u64,
+        head: u64,
+        docs: usize,
+    ) -> Arc<SpaceRuntimeCache> {
+        self.sync_space_epoch(sid, ep, head, docs, db.xproc_reload_gen())
+    }
+
+    fn sync_space_epoch(
         &self,
         space_id: &str,
         prefix_epoch: u64,
         head_seq: u64,
         doc_count: usize,
+        reload_gen: u64,
     ) -> Arc<SpaceRuntimeCache> {
-        if let Some(existing) = self.spaces.load().get(space_id)
+        use std::sync::atomic::Ordering::Acquire;
+        self.sync_xproc_reload_gen(reload_gen);
+        if reload_gen == self.observed_reload_gen.load(Acquire)
+            && let Some(existing) = self.spaces.load().get(space_id)
             && existing.prefix_epoch == prefix_epoch
         {
             return Arc::clone(existing);
+        }
+        let _rguard = self
+            .reload_sync_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reload_gen < self.observed_reload_gen.load(Acquire) {
+            return Arc::new(SpaceRuntimeCache::new(
+                space_id,
+                prefix_epoch,
+                head_seq,
+                doc_count,
+            ));
         }
         let stripe = Self::space_write_stripe(space_id);
         let _wguard = self.spaces_write[stripe].lock();
@@ -465,7 +528,10 @@ impl StoreRuntimeCache {
         if let Some(existing) = self.spaces.load().get(space_id) {
             return Arc::clone(existing);
         }
-        self.get_or_sync_prefix_epoch(space_id, 0, head_seq, doc_count)
+        let rgen = self
+            .observed_reload_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.sync_space_epoch(space_id, 0, head_seq, doc_count, rgen)
     }
 
     pub(crate) fn invalidate_space(&self, space_id: &str) {
@@ -621,30 +687,5 @@ impl StoreRuntimeCache {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::StoreRuntimeCache;
-
-    #[test]
-    fn runtime_cache_retains_bounded_idempotent_receipts_only() {
-        let cache = StoreRuntimeCache::new();
-        let d1 = [7u8; 32];
-        assert!(cache.get_idempotent_json("k1", &d1).is_none());
-        cache.put_idempotent_json("k1", d1, "{\"ok\":true}".to_owned());
-        assert_eq!(
-            cache.get_idempotent_json("k1", &d1).as_deref(),
-            Some("{\"ok\":true}")
-        );
-        assert!(cache.get_idempotent_json("k1", &[8u8; 32]).is_none());
-        assert!(cache.peek_space("missing-space").is_none());
-    }
-
-    #[test]
-    fn runtime_cache_spaces_map_is_strictly_bounded() {
-        let cache = StoreRuntimeCache::new();
-        for i in 0..400u64 {
-            let sp = format!("space-{i}");
-            let _ = cache.get_or_sync_with_meta(&sp, i, 1);
-        }
-        assert!(cache.spaces.load().len() <= super::MAX_CACHED_SPACES);
-    }
-}
+#[path = "derived_cache_test.rs"]
+mod tests;

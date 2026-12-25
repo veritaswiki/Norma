@@ -20,7 +20,7 @@ mod engine_tiles;
 mod engine_view;
 mod entity_state_table;
 mod explain;
-mod helpers_anchors;
+pub(crate) mod helpers_anchors;
 mod multihop_apply;
 mod multihop_blob;
 mod multihop_blob_focus;
@@ -63,6 +63,7 @@ pub use diagnose::{
 };
 pub(crate) use entity_state_table::EntityStateTable;
 pub use explain::{ExcludedCandidate, ExclusionReason, ExplainReport, SelectedExplanation};
+pub use helpers_anchors::{resolve_and_hash_file_anchor, validate_file_anchor_path_and_digest};
 pub use multihop_subengine::{
     DefaultMultiHopSubEngine, LegRecallHits, MultiHopAppliedHints, MultiHopPrepared,
     MultiHopRecallSubEngine,

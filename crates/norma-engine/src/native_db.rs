@@ -99,6 +99,7 @@ pub struct NativeDbConfig {
     pub durability: EngineDurabilityMode,
     pub redact_mode: RedactMode,
     pub bitemporal: BitemporalAblationConfig,
+    pub read_only: bool,
 }
 
 impl Default for NativeDbConfig {
@@ -109,6 +110,7 @@ impl Default for NativeDbConfig {
             durability: EngineDurabilityMode::HostDurable,
             redact_mode: RedactMode::Redact,
             bitemporal: BitemporalAblationConfig::from_env(),
+            read_only: false,
         }
     }
 }
@@ -191,6 +193,7 @@ pub(crate) struct NativeDbInner {
     pub(crate) aux_loaded: AtomicBool,
     pub(crate) wal_shards: RwLock<FxHashMap<u64, Arc<SpaceWalShard>>>,
     pub(crate) legacy_wal: Mutex<Option<RingWal>>,
+    pub(crate) readonly_wal_bytes: AtomicU64,
     pub(crate) global_seq: RwLock<Arc<GlobalSeqLog>>,
     pub(crate) durability: AtomicU8,
     pub(crate) last_checkpoint_seq: AtomicU64,
@@ -198,6 +201,7 @@ pub(crate) struct NativeDbInner {
     pub(crate) space_files_bytes_read: AtomicU64,
     pub(crate) auto_ckpt_defer_depth: AtomicUsize,
     pub(crate) auto_ckpt_deferred_pending: AtomicBool,
+    pub(crate) xproc_reload_gen: AtomicU64,
     pub(crate) xproc: CrossProcSync,
 }
 
@@ -259,16 +263,29 @@ pub(crate) fn ensure_dir_0700_fast(dir: &Path) -> EpistemicResult<()> {
 impl NativeDb {
     pub fn open(data_dir: impl AsRef<Path>, config: NativeDbConfig) -> EpistemicResult<Self> {
         let dir = data_dir.as_ref().to_path_buf();
-        ensure_dir_0700_fast(&dir)?;
+        if !config.read_only {
+            ensure_dir_0700_fast(&dir)?;
+        }
 
         let meta_path = dir.join(META_FILE_NAME);
         let threshold = config.wal_checkpoint_threshold_bytes.max(1);
         let ring_bytes = config.wal_ring_file_bytes.max(4096);
-        let xproc = CrossProcSync::open_locked(&dir)?;
+        let xproc = CrossProcSync::open_locked_with_mode(&dir, config.read_only)?;
 
-        let snap = load_disk_snapshot(&dir, &meta_path, threshold, ring_bytes, config.durability)?;
+        let snap = load_disk_snapshot(
+            &dir,
+            &meta_path,
+            threshold,
+            ring_bytes,
+            config.durability,
+            config.read_only,
+        )?;
         let last_checkpoint_seq = snap.last_checkpoint_seq;
-        let gseq_log = GlobalSeqLog::open(&dir, last_checkpoint_seq, config.durability)?;
+        let gseq_log = if config.read_only {
+            GlobalSeqLog::open_readonly(&dir, last_checkpoint_seq, config.durability)?
+        } else {
+            GlobalSeqLog::open(&dir, last_checkpoint_seq, config.durability)?
+        };
 
         let db = Self {
             inner: Arc::new(NativeDbInner {
@@ -280,6 +297,7 @@ impl NativeDb {
                     durability: config.durability,
                     redact_mode: config.redact_mode,
                     bitemporal: config.bitemporal,
+                    read_only: config.read_only,
                 },
                 checkpoint_lock: Mutex::new(()),
                 write_gate: RwLock::new(()),
@@ -291,6 +309,7 @@ impl NativeDb {
                 aux_loaded: AtomicBool::new(snap.aux_loaded),
                 wal_shards: RwLock::new(snap.recovered_shards),
                 legacy_wal: Mutex::new(snap.legacy_wal),
+                readonly_wal_bytes: AtomicU64::new(snap.readonly_wal_bytes),
                 global_seq: RwLock::new(Arc::new(gseq_log)),
                 durability: AtomicU8::new(config.durability as u8),
                 last_checkpoint_seq: AtomicU64::new(last_checkpoint_seq),
@@ -298,6 +317,7 @@ impl NativeDb {
                 space_files_bytes_read: AtomicU64::new(0),
                 auto_ckpt_defer_depth: AtomicUsize::new(0),
                 auto_ckpt_deferred_pending: AtomicBool::new(false),
+                xproc_reload_gen: AtomicU64::new(0),
                 xproc,
             }),
         };
@@ -308,7 +328,7 @@ impl NativeDb {
             db.inner.apply_recovered_wal_op(op)?;
             replayed_any = true;
         }
-        if !replayed_any && db.wal_bytes() >= threshold {
+        if !config.read_only && !replayed_any && db.wal_bytes() >= threshold {
             let _ = db.checkpoint_compact_internal(None, false)?;
         }
 
@@ -321,6 +341,9 @@ impl NativeDb {
     }
 
     pub fn set_durability(&self, mode: EngineDurabilityMode) -> EpistemicResult<()> {
+        let mut xg = (!self.inner.config.read_only && mode != EngineDurabilityMode::BulkIngest)
+            .then(|| self.inner.enter_xproc_flush())
+            .transpose()?;
         let _wg = self
             .inner
             .write_gate
@@ -330,9 +353,12 @@ impl NativeDb {
         if (prev == EngineDurabilityMode::BulkIngest || self.inner.wal_pending_bytes_total() > 0)
             && mode != EngineDurabilityMode::BulkIngest
         {
-            let _ = self
+            let (flushed_any, _) = self
                 .inner
                 .flush_pending_wal(mode == EngineDurabilityMode::StrictDurable)?;
+            if flushed_any && let Some(ref mut guard) = xg {
+                guard.mark_mutated();
+            }
         }
         if let Ok(shards) = self.inner.wal_shards.read() {
             for shard in shards.values() {
@@ -361,12 +387,16 @@ impl NativeDb {
     }
 
     pub fn flush_wal(&self) -> EpistemicResult<()> {
+        let mut xg = self.inner.enter_xproc_flush()?;
         let _wg = self
             .inner
             .write_gate
             .read()
             .map_err(|_| lock_err("write_gate"))?;
-        let needs_ckpt = self.inner.flush_pending_wal(false)?;
+        let (flushed_any, needs_ckpt) = self.inner.flush_pending_wal(false)?;
+        if flushed_any {
+            xg.mark_mutated();
+        }
         if needs_ckpt && self.inner.auto_ckpt_defer_depth.load(Ordering::Acquire) > 0 {
             self.inner
                 .auto_ckpt_deferred_pending
@@ -405,13 +435,39 @@ impl NativeDb {
     }
 
     pub fn sync_wal(&self) -> EpistemicResult<()> {
+        let mut xg = self.inner.enter_xproc_flush()?;
         let _wg = self
             .inner
             .write_gate
             .read()
             .map_err(|_| lock_err("write_gate"))?;
-        let _ = self.inner.flush_pending_wal(true)?;
+        let (flushed_any, _) = self.inner.flush_pending_wal(true)?;
+        if flushed_any {
+            xg.mark_mutated();
+        }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn durability_mode(&self) -> EngineDurabilityMode {
+        self.inner.durability_mode()
+    }
+
+    #[must_use]
+    pub fn has_deferred_checkpoint_pending(&self) -> bool {
+        self.inner
+            .auto_ckpt_deferred_pending
+            .load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn xproc_epoch(&self) -> u64 {
+        self.inner.xproc.load_epoch()
+    }
+
+    #[must_use]
+    pub fn xproc_reload_gen(&self) -> u64 {
+        self.inner.xproc_reload_gen.load(Ordering::Acquire)
     }
 
     #[must_use]

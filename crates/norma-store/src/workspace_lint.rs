@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use norma_core::{Anchor, Atom, LifecycleState};
@@ -8,11 +7,13 @@ use norma_core::{Anchor, Atom, LifecycleState};
 use crate::NormaStore;
 use crate::config::current_unix_ms;
 use crate::error::StoreError;
+use crate::recall::helpers_anchors::{
+    check_absolute_no_symlink, hash_regular_file_checked, resolve_safe_relative,
+    validate_workspace_dir,
+};
 
 #[path = "workspace_lint_md.rs"]
 mod md;
-
-const MAX_ANCHOR_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileAnchorDriftIssue {
@@ -92,7 +93,7 @@ fn collect_live_atoms_for_lint(
     };
     let mut atoms = Vec::new();
     for sp in spaces {
-        store.db.with_space_soa(&sp, |soa, ep| {
+        match store.db.with_space_soa(&sp, |soa, ep| {
             for idx in 0..soa.len() {
                 if let Some(atom) = soa.atom_id_at(idx as u32).and_then(|aid| ep.get_atom(aid))
                     && matches!(
@@ -106,7 +107,13 @@ fn collect_live_atoms_for_lint(
                     atoms.push(atom.clone());
                 }
             }
-        })?;
+        }) {
+            Ok(()) => {}
+            Err(norma_engine::epistemic::EpistemicError::NotFound {
+                entity: "space", ..
+            }) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     atoms.sort_by(|a, b| {
         a.space_id
@@ -118,37 +125,7 @@ fn collect_live_atoms_for_lint(
 }
 
 fn hash_regular_file(path: &Path) -> Result<String, String> {
-    let smeta = fs::symlink_metadata(path).map_err(|e| format!("stat failed: {e}"))?;
-    if smeta.file_type().is_symlink() {
-        return Err("path is a symlink".to_string());
-    }
-    if !smeta.file_type().is_file() {
-        return Err("path is not a regular file".to_string());
-    }
-    if smeta.len() > MAX_ANCHOR_FILE_BYTES {
-        return Err(format!("file exceeds {MAX_ANCHOR_FILE_BYTES} byte cap"));
-    }
-    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let mut limited = file.take(MAX_ANCHOR_FILE_BYTES.saturating_add(1));
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 8192];
-    let mut total = 0u64;
-    loop {
-        match limited.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                total = total.saturating_add(n as u64);
-                if total > MAX_ANCHOR_FILE_BYTES {
-                    return Err(format!("file exceeds {MAX_ANCHOR_FILE_BYTES} byte cap"));
-                }
-                if let Some(chunk) = buf.get(..n) {
-                    hasher.update(chunk);
-                }
-            }
-            Err(e) => return Err(format!("read failed: {e}")),
-        }
-    }
-    Ok(hasher.finalize().to_hex().to_string())
+    hash_regular_file_checked(path).map(|h| h.to_hex().to_string())
 }
 
 impl NormaStore {
@@ -158,12 +135,7 @@ impl NormaStore {
         space_id: Option<&str>,
         now_ms: Option<i64>,
     ) -> Result<WorkspaceLintReport, StoreError> {
-        if !workspace_dir.exists() || !workspace_dir.is_dir() {
-            return Err(StoreError::InvalidInput(format!(
-                "workspace directory does not exist or is not a directory: '{}'",
-                workspace_dir.display()
-            )));
-        }
+        validate_workspace_dir(Some(workspace_dir))?;
         let filter = space_id.map(str::trim).filter(|s| !s.is_empty());
         let now = now_ms.unwrap_or_else(current_unix_ms);
 
@@ -203,13 +175,24 @@ impl NormaStore {
                     }
                     Anchor::FileDigest { path, blake3_hex } => {
                         let expected = blake3_hex.strip_prefix("b3:").unwrap_or(blake3_hex);
-                        let resolved = {
-                            let p = Path::new(path);
-                            if p.is_absolute() {
-                                p.to_path_buf()
-                            } else {
-                                workspace_dir.join(p)
-                            }
+                        let p = Path::new(path);
+                        let resolved_opt = if path.trim().is_empty() || path.contains('\0') {
+                            None
+                        } else if p.is_absolute() {
+                            check_absolute_no_symlink(p)
+                        } else {
+                            resolve_safe_relative(workspace_dir, p)
+                        };
+                        let Some(resolved) = resolved_opt else {
+                            file_anchor_drifts.push(FileAnchorDriftIssue {
+                                atom_id: atom.atom_id.clone(),
+                                space_id: atom.space_id.clone(),
+                                path: path.clone(),
+                                expected_blake3: expected.to_string(),
+                                actual_blake3: None,
+                                reason: "path escapes workspace or traverses a symlink".to_string(),
+                            });
+                            continue;
                         };
                         let res = digest_cache
                             .entry(resolved.clone())

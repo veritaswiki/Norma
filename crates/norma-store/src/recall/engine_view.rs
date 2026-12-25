@@ -218,6 +218,7 @@ impl NormaStore {
                 Some(d) => d.as_ref(),
                 None => {
                     owned_cache = self.cache.get_or_sync_prefix_epoch(
+                        &self.db,
                         space_id,
                         prefix_epoch,
                         head_seq,
@@ -253,7 +254,7 @@ impl NormaStore {
             None
         };
         let file_probes = if params.check_file_anchors && view.soa.meta.has_file_anchors {
-            collect_file_anchor_probes(view.soa, view.ep, data_dir)
+            collect_file_anchor_probes(view.soa, view.ep, params.workspace_dir, data_dir)
         } else {
             BTreeMap::new()
         };
@@ -434,6 +435,7 @@ impl NormaStore {
                 Some(d) => d.as_ref(),
                 None => {
                     owned_sc = self.cache.get_or_sync_prefix_epoch(
+                        &self.db,
                         space_id,
                         prefix_epoch,
                         head_seq,
@@ -540,9 +542,13 @@ impl NormaStore {
             limit,
             false,
         );
-        let space_cache =
-            self.cache
-                .get_or_sync_prefix_epoch(space_id, view.prefix_epoch(), head_seq, doc_count);
+        let space_cache = self.cache.get_or_sync_prefix_epoch(
+            &self.db,
+            space_id,
+            view.prefix_epoch(),
+            head_seq,
+            doc_count,
+        );
         let flags_slice = view.soa.flags_slice();
         let mut mat = Vec::with_capacity(scored.len().min(limit));
         for &(doc_id, sc) in scored.iter().take(limit) {

@@ -165,7 +165,7 @@ struct GlobalSeqQueue {
 }
 
 struct GlobalSeqFile {
-    file: File,
+    file: Option<File>,
     write_pos: u64,
     alloc_len: u64,
 }
@@ -191,6 +191,59 @@ impl Drop for GseqInflightGuard<'_> {
 }
 
 impl GlobalSeqLog {
+    pub fn open_readonly(
+        data_dir: &Path,
+        initial_seq: u64,
+        mode: EngineDurabilityMode,
+    ) -> EpistemicResult<Self> {
+        let path = data_dir.join(GLOBAL_SEQ_FILE_NAME);
+        let mut valid_count = 0u64;
+        let mut max_stub_seq = 0u64;
+        let mut write_pos = 0u64;
+        let mut len = 0u64;
+        if let Ok(bytes) = std::fs::read(&path) {
+            len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            for (idx, chunk) in bytes
+                .as_chunks::<GLOBAL_SEQ_STUB_BYTES>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                if let Some(stub) = GlobalSeqStub::from_bytes(chunk) {
+                    valid_count = valid_count.saturating_add(1);
+                    max_stub_seq = max_stub_seq.max(stub.global_seq);
+                    write_pos = ((idx as u64).saturating_add(1))
+                        .saturating_mul(GLOBAL_SEQ_STUB_BYTES as u64);
+                } else {
+                    break;
+                }
+            }
+        }
+        let max_ticket = initial_seq.max(valid_count).max(max_stub_seq);
+        Ok(Self {
+            path,
+            ticket: AtomicU64::new(max_ticket),
+            durability: AtomicU8::new(mode.to_u8()),
+            inflight: AtomicUsize::new(0),
+            current_bytes: AtomicU64::new(write_pos),
+            pending_bytes: AtomicU64::new(0),
+            queue: Mutex::new(GlobalSeqQueue {
+                pending: Vec::new(),
+                flushing: false,
+                next_batch_id: 1,
+                last_done_batch: 0,
+                completed: BTreeMap::new(),
+                last_err: None,
+            }),
+            cv: Condvar::new(),
+            file: Mutex::new(GlobalSeqFile {
+                file: None,
+                write_pos,
+                alloc_len: len,
+            }),
+        })
+    }
+
     pub fn open(
         data_dir: &Path,
         initial_seq: u64,
@@ -242,7 +295,7 @@ impl GlobalSeqLog {
             }),
             cv: Condvar::new(),
             file: Mutex::new(GlobalSeqFile {
-                file,
+                file: Some(file),
                 write_pos,
                 alloc_len: len,
             }),
@@ -507,7 +560,9 @@ impl GlobalSeqLog {
                 .file
                 .lock()
                 .map_err(|_| EngineError::Codec("gseq file lock".into()))?;
-            f.file.sync_data()?;
+            if let Some(ref file) = f.file {
+                file.sync_data()?;
+            }
         }
         Ok(false)
     }
@@ -535,6 +590,9 @@ impl GlobalSeqLog {
             .file
             .lock()
             .map_err(|_| EngineError::Codec("gseq file lock".into()))?;
+        let Some(file) = f.file.as_ref().and_then(|fh| fh.try_clone().ok()) else {
+            return Err(EngineError::Codec("global_seq opened read-only".into()).into());
+        };
         let end_pos = f
             .write_pos
             .checked_add(need_bytes)
@@ -550,20 +608,20 @@ impl GlobalSeqLog {
                     break;
                 }
                 if let Some(slice) = zeros.get(..chunk) {
-                    pwrite_all_at(&f.file, slice, pos)?;
+                    pwrite_all_at(&file, slice, pos)?;
                 }
                 pos = pos.saturating_add(chunk as u64);
             }
             f.alloc_len = new_alloc;
         }
-        pwrite_all_at(&f.file, &flat, f.write_pos)?;
+        pwrite_all_at(&file, &flat, f.write_pos)?;
         f.write_pos = end_pos;
         if end_pos > f.alloc_len {
             f.alloc_len = end_pos;
         }
         self.current_bytes.store(f.write_pos, Ordering::Release);
-        if sync {
-            f.file.sync_data()?;
+        if sync && let Some(ref file) = f.file {
+            file.sync_data()?;
         }
         Ok(())
     }
@@ -608,9 +666,11 @@ impl GlobalSeqLog {
 
         let new_bytes = if retained.is_empty() {
             if old_bytes > 0 || old_alloc_len > 0 {
-                f.file.set_len(0)?;
-                if sync {
-                    f.file.sync_data()?;
+                if let Some(ref file) = f.file {
+                    file.set_len(0)?;
+                }
+                if sync && let Some(ref file) = f.file {
+                    file.sync_data()?;
                 }
             }
             f.write_pos = 0;
@@ -633,7 +693,7 @@ impl GlobalSeqLog {
             }
             std::fs::rename(&tmp_path, &self.path)?;
             ensure_file_0600(&self.path)?;
-            f.file = open_rw_file_0600(&self.path)?;
+            f.file = Some(open_rw_file_0600(&self.path)?);
             let new_len = u64::try_from(flat.len())
                 .map_err(|_| EngineError::CapacityOverflow("gseq reset len"))?;
             f.write_pos = new_len;
