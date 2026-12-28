@@ -31,3 +31,21 @@ and its checksum. Record the artifact digest in both READMEs and the site.
 If the runner is unavailable, leave that platform pending and preserve prior assets.
 
 macOS 包须由原生构建任务完成自测。核验后同步更新双语说明和网站，保留历史版本。
+
+## Stage files for review · 暂存待审核文件
+
+Use **Preview Release Artifacts (Manual)** on the release branch. The default
+run builds both platforms and keeps the results as Actions artifacts. Choose
+one platform to test or retry it separately. The optional `stage_draft` input
+requires the repository owner, `run_smoke_test`, and an existing draft whose
+version and target match the selected revision. It verifies a clean rebuild
+before uploading. It never overwrites existing assets or publishes a release.
+
+Download the staged files and verify each checksum, including the MCPB digest
+against `server.json`. Use those exact digests for the docs and release notes.
+Different compilers, linkers or system libraries may yield different binaries.
+If only documentation and checksums change, confirm that build inputs still
+match the tested revision. If packaging or code changes, rebuild before tagging.
+
+默认任务只生成构建产物。仓库所有者可显式开启暂存，把通过自测和重复构建比对的
+文件上传到同一分支的发布草稿。重新下载核对后，再更新各入口的摘要并发布。

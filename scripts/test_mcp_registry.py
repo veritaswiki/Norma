@@ -83,6 +83,10 @@ class McpRegistryTests(unittest.TestCase):
             self.assertEqual(json.loads(archive.read("manifest.json"))["version"], version)
         self._mutate_manifest(tmp, lambda d: d["packages"][0].__setitem__("fileSha256", digest))
         self.assertTrue(MOD.check_repo(tmp, bundle)["ok"])
+        deps = tmp / "dependencies.txt"
+        deps.write_bytes(b"dep \x1b[33m(*)\x1b[0m")
+        with self.assertRaisesRegex(ValueError, "terminal escapes"):
+            package_preview(tmp, "linux-x86_64", binary, dependencies_path=deps, require_rust_doc=False)
         binary.write_bytes(b"wrong architecture")
         with self.assertRaisesRegex(ValueError, "ELF"):
             build()

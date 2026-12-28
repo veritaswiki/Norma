@@ -104,6 +104,8 @@ def package_preview(
     if dependencies_path is not None:
         if not dependencies_path.is_file():
             raise FileNotFoundError(f"dependencies file not found: {dependencies_path}")
+        if b"\x1b" in dependencies_path.read_bytes():
+            raise ValueError("dependencies.txt contains terminal escapes. Use cargo tree --color never.")
         files["dependencies.txt"] = dependencies_path
 
     files["norma"] = binary_path

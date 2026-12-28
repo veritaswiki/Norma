@@ -119,7 +119,7 @@ if [[ -z "$BINARY_PATH" ]]; then
 
   if [[ -z "$DEPS_PATH" ]]; then
     DEPS_PATH="$CARGO_TARGET_DIR/dependencies-darwin-arm64.txt"
-    cargo tree --locked -p norma-cli --target "$RUST_TARGET" --prefix none --format '{p} {l}' \
+    cargo tree --color never --locked -p norma-cli --target "$RUST_TARGET" --prefix none --format '{p} {l}' \
       | sed "s| ($PWD/[^)]*)||g" > "$DEPS_PATH"
   fi
   if [[ -z "$RUST_DOC_PATH" ]]; then

@@ -7,7 +7,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export RUSTFLAGS="--remap-path-prefix=$PWD=/norma --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 export CFLAGS="-ffile-prefix-map=$PWD=/norma"
 NORMA_DISTRIBUTION=1 cargo build --release --locked -p norma-cli
-cargo tree --locked -p norma-cli --prefix none --format '{p} {l}' | sed "s| ($PWD/[^)]*)||g" > "$CARGO_TARGET_DIR/dependencies.txt"
+cargo tree --color never --locked -p norma-cli --prefix none --format '{p} {l}' | sed "s| ($PWD/[^)]*)||g" > "$CARGO_TARGET_DIR/dependencies.txt"
 RUST_DOC="$(rustc --print sysroot)/share/doc/rust"
 python3 -B scripts/package_preview.py \
   --repo "$PWD" \
