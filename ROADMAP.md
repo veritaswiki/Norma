@@ -7,7 +7,7 @@ The [source preview](docs/source-preview.md) already lets agents replace facts, 
 [中文开发计划与验收标准](docs/development-plan.zh-CN.md)
 
 1. **Client consistency.** Exercise the same stale read, supersession and restart through the CLI and MCP. Test the active value and conflict group, including the expired frame case. Document a verified recovery sequence.
-2. **Upgrade safety.** Extend the synthetic 0.4.2 storage matrix with a 0.4.4 snapshot. Test both Linux I/O backends and read-only attachment. Record reproducible Linux and Apple Silicon release checks separately.
+2. **Upgrade safety.** Extend the synthetic 0.4.2 storage matrix with a 0.4.4 snapshot. Test both Linux I/O backends and read-only attachment. Repeat G08 on an idle host and report each latency and memory result, including any misses. Record reproducible Linux and Apple Silicon release checks separately.
 3. **Retrieval quality.** Separate missing evidence, ranking errors and budget truncation in preference and multi-session examples. Compare paired English and Chinese queries with and without the optional lexicon. Keep the frozen 0.4.3 scores as a historical reference.
 
 ## Existing work and acceptance criteria

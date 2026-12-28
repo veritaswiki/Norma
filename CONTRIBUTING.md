@@ -18,7 +18,7 @@ Keep deterministic compilation in `norma-core`, local persistence in `norma-engi
 
 ## Run the checks
 
-From the repository root, use stable Rust with rustfmt and Clippy, a C toolchain, Python 3 (with SQLite FTS5 for memory-value checks) and Bash. Use the default system temporary directory with short paths for Unix sockets.
+From the repository root, use stable Rust with rustfmt and Clippy, a C toolchain, Python 3.11+ (for `tomllib`, with SQLite FTS5 for memory-value checks) and Bash. Use the default system temporary directory with short paths for Unix sockets.
 
 Use `scripts/verify-norma.py` as the single verification entrypoint and choose the lowest tier that covers your change:
 
@@ -43,3 +43,10 @@ python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
 ```
 
 Timing depends on the host. Some lexicon tests return early without an optional pack. State which data and tools you used when reporting results.
+
+Linux tests expect native `io_uring` by default. If a sandbox denies
+`io_uring_setup`, prefix the command with `NORMA_DISABLE_URING=1` for a
+separate `pread` run. Report which path ran. Verify native I/O on a Linux
+host that permits the syscall. The release evaluation runs tests one at a
+time so other corpus tests do not compete with G08. Concurrency within a
+gate and all timing and memory limits stay unchanged.

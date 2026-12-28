@@ -51,6 +51,10 @@ before changing format, product or trust boundaries.
 | `norma-server` | Local transports and stdio MCP. Define tool schemas in `crates/norma-server/src/schemas.rs`. |
 | `norma-cli` and `norma-eval` | Keep the shipped CLI independent of the evaluation harness. |
 
+Keep diagnostic summaries free of raw requests, identifiers, credentials and
+private paths. Run the Rust safety check and its self-test. The warning limit
+in `scripts/verify-norma.py` is zero.
+
 Direct external Cargo dependencies are limited to `blake3`, `regex`, `arc-swap`,
 `fst` (default features off) and `aho-corasick` (only `std` and `perf-literal`).
 Get explicit approval for additions. Keep Clippy clean with `-D warnings`.
