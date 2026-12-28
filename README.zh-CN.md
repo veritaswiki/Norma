@@ -18,8 +18,12 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 在 Bash 中运行，需要 Python 3.9+、glibc 2.39+、libgcc_s、curl 和 sha256sum。命令会下载并校验固定版本，在临时库试跑端口示例后清理。无需 root 或编译器，不改客户端配置。已实测 Debian 13。
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "392e21d6928330166312700eb96b335e64213168b901392445e38e118f411156  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")
 ```
+
+**[macOS 苹果芯片版](docs/linux-preview.md#macos)** · `norma-0.4.4-darwin-arm64.pyz` SHA-256 `4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d`。从同一发布页下载安装包与校验文件。在 macOS 13 或更高版本上使用原生 arm64 的 Python 3.9+。
+
+**[Linux 原生 MCP 包](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · 支持原生扩展包的客户端可安装 `.mcpb`。Codex 用户按上方的安装说明操作。
 
 ## 命令行示例
 

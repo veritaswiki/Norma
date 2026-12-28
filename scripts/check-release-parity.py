@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic release-parity and static-site integrity gate for Norma.
 
-Checks version, Linux .pyz download URLs, SHA-256 digests, and key commands
+Checks version, Linux and Apple Silicon downloads, SHA-256 digests, and key commands
 across Cargo.toml, README.md, README.zh-CN.md, docs/linux-preview.md,
 docs/preview-release.md, and site/public/index.html, plus HTML/link integrity
 in site/public/index.html.
@@ -10,6 +10,7 @@ in site/public/index.html.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from html.parser import HTMLParser
 import json
 from pathlib import Path
@@ -17,6 +18,13 @@ import re
 import sys
 
 PYZ_RE = re.compile(r"norma-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-linux-x86_64\.pyz")
+DARWIN_PYZ_RE = re.compile(r"norma-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-darwin-arm64\.pyz")
+DARWIN_SHA_RE = re.compile(
+    DARWIN_PYZ_RE.pattern + r"[`）) ]*SHA-256[：: `\s]*([0-9a-f]{64})(?![0-9a-fA-F])"
+)
+MCPB_SHA_RE = re.compile(
+    r"(norma-[\w.-]+-linux-x64\.mcpb)\s+SHA-256\s+([0-9a-f]{64})(?![0-9a-fA-F])"
+)
 SHA256_CMD_RE = re.compile(r'echo\s+"([0-9a-f]{64})\s+\$f"\s*\|\s*sha256sum\s+-c\s+-')
 GITHUB_BLOB_RE = re.compile(r"^https://github\.com/veritaswiki/Norma/blob/main/([^#?]+)")
 
@@ -111,7 +119,7 @@ def parse_workspace_version(cargo_toml: Path) -> str:
     raise ValueError(f"missing [workspace.package] version in {cargo_toml}")
 
 
-def check_repo(repo_root: Path) -> dict[str, object]:
+def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, object]:
     errors: list[str] = []
     checks: list[dict[str, object]] = []
 
@@ -215,8 +223,59 @@ def check_repo(repo_root: Path) -> dict[str, object]:
     else:
         canonical_sha = None
 
+    # The macOS installer is a separate archive, with a separate checksum.
+    darwin_digests: set[str] = set()
+    for rel in sha_surfaces:
+        text = contents[rel]
+        names = DARWIN_PYZ_RE.findall(text)
+        pairs = DARWIN_SHA_RE.findall(text)
+        valid = bool(names) and set(names) == {version} and len(pairs) == len(names)
+        record(f"darwin-package:{rel}", valid, f"versions={names}, checksums={len(pairs)}")
+        darwin_digests.update(digest for _, digest in pairs)
+    darwin_sha = next(iter(darwin_digests)) if len(darwin_digests) == 1 else None
+    record(
+        "darwin-sha256-parity",
+        darwin_sha is not None and darwin_sha != canonical_sha,
+        f"distinct macOS checksums={len(darwin_digests)}",
+    )
+
+    if artifacts_dir is not None:
+        for target, expected in (("linux-x86_64", canonical_sha), ("darwin-arm64", darwin_sha)):
+            archive = artifacts_dir / f"norma-{version}-{target}.pyz"
+            try:
+                actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+                sidecar = archive.with_suffix(".pyz.sha256").read_text(encoding="ascii")
+                valid = actual == expected and sidecar.split() == [actual, archive.name]
+                record(f"artifact:{target}", valid, f"{archive.name} sha256={actual}")
+            except (OSError, UnicodeError) as exc:
+                record(f"artifact:{target}", False, str(exc))
+
     # 3. Check key commands in docs/linux-preview.md and site/public/index.html.
     linux_doc = contents["docs/linux-preview.md"]
+    mac_name = f"norma-{version}-darwin-arm64.pyz"
+    record(
+        "commands:macos",
+        set(DARWIN_PYZ_RE.findall(linux_doc)) == {version}
+        and f"shasum -a 256 -c {mac_name}.sha256 && python3 {mac_name}" in linux_doc,
+        f"expected Apple Silicon checksum and demo commands for {mac_name}",
+    )
+    bundle_name = f"norma-{version}-linux-x64.mcpb"
+    try:
+        registry = json.loads((repo_root / "packaging/mcp-registry/server.json").read_bytes())
+        bundle_hashes = [
+            pkg["fileSha256"] for pkg in registry["packages"]
+            if pkg["registryType"] == "mcpb"
+            and pkg["identifier"].endswith(f"/v{version}/{bundle_name}")
+        ]
+        bundles = MCPB_SHA_RE.findall(contents["site/public/index.html"])
+        record(
+            "mcpb-parity",
+            len(bundle_hashes) == 1 and bundles == [(bundle_name, bundle_hashes[0])]
+            and f"sha256sum -c {bundle_name}.sha256" in linux_doc,
+            f"expected {bundle_name} and its registry digest on the site and checksum command in the guide",
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        record("mcpb-parity", False, f"cannot read the registry metadata: {exc}")
     required_linux_cmds = [
         f"sha256sum -c {pyz_name}.sha256 && python3 {pyz_name}",
         f"python3 {pyz_name} --install",
@@ -308,6 +367,7 @@ def check_repo(repo_root: Path) -> dict[str, object]:
         "ok": not errors,
         "version": version,
         "sha256": canonical_sha,
+        "darwin_sha256": darwin_sha,
         "checks": checks,
         "errors": errors,
     }
@@ -315,7 +375,7 @@ def check_repo(repo_root: Path) -> dict[str, object]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify Norma release parity across Cargo.toml, READMEs, docs/linux-preview.md, docs/preview-release.md, and site/public/index.html."
+        description="Check Linux, macOS and MCPB release metadata, documentation and site links."
     )
     parser.add_argument(
         "--repo",
@@ -328,9 +388,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+    parser.add_argument(
+        "--artifacts-dir", type=Path, help="Check both released zipapps and checksum files against the docs."
+    )
     args = parser.parse_args(argv)
 
-    result = check_repo(args.repo.resolve())
+    result = check_repo(args.repo.resolve(), args.artifacts_dir)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=False))
     else:

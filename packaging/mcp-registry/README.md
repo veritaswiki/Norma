@@ -42,7 +42,9 @@ authorized registry publication, verify the namespace owner, check the
 [registry requirements](https://modelcontextprotocol.io/registry/quickstart),
 test installation, restart and removal on a compatible client, and verify
 the public GitHub download anonymously. The namespace owner can then use the
-official CLI from the repository root. Complete the device login on GitHub.
+official CLI from the repository root. Complete the device login on GitHub
+immediately before publishing. The registry session is short-lived. If it
+expires, repeat the login and publish commands with the same checked file.
 
 ```bash
 mcp-publisher validate packaging/mcp-registry/server.json

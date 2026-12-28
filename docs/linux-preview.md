@@ -1,8 +1,12 @@
-# Linux x86-64 trial · 免编译试用
+# Linux x86-64 and Apple Silicon · 免编译试用
 
-Download the `.pyz` and `.sha256` from [Linux Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) into one directory. The `.pyz` is a ZIP containing the native executable and a standard-library Python launcher. Requires Python 3.9+, glibc 2.39+, libgcc_s, `sha256sum`, `/proc` and an executable temporary directory. Tested on Debian 13 only. No Rust, root, model or account needed for the demo.
+[Linux](#linux) · [macOS](#macos) · [MCPB](#native-mcp-bundle--原生-mcp-包)
 
-从 [Linux 预览版 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) 下载 `.pyz` 和 `.sha256` 到同一目录。`.pyz` 是包含原生程序与 Python 标准库启动器的 ZIP。需要 Python 3.9+、glibc 2.39+、libgcc_s、`sha256sum`、`/proc` 和允许执行程序的临时目录。仅实测 Debian 13；演示无需 Rust、root、模型或账号。
+## Linux
+
+Download the `.pyz` and `.sha256` from [Linux Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) into one directory. The `.pyz` is a ZIP containing the native executable and a standard-library Python launcher. Requires Python 3.9+, glibc 2.39+, libgcc_s, `sha256sum`, `/proc` and an executable temporary directory. Checked on Debian 13 and GitHub's hosted Ubuntu runner. No Rust, root, model or account needed for the demo.
+
+从 [Linux 预览版 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) 下载 `.pyz` 和 `.sha256` 到同一目录。`.pyz` 是包含原生程序与 Python 标准库启动器的 ZIP。需要 Python 3.9+、glibc 2.39+、libgcc_s、`sha256sum`、`/proc` 和允许执行程序的临时目录。已在 Debian 13 与 GitHub 托管的 Ubuntu 构建机上试跑。演示无需 Rust、root、模型或账号。
 
 ```bash
 sha256sum -c norma-0.4.4-linux-x86_64.pyz.sha256 && python3 norma-0.4.4-linux-x86_64.pyz
@@ -11,6 +15,32 @@ sha256sum -c norma-0.4.4-linux-x86_64.pyz.sha256 && python3 norma-0.4.4-linux-x8
 Add `--step` to pause between writes. Check the record ID, then `9090` without `8080`. The independent `7070` triggers `!CONFLICT`. MCP hides the values (`ARBITRATION_REQUIRED`); after the writer closes, the CLI shows `PROBE_REQUIRED`. The demo restarts MCP on the same temporary store, checks the conflict and removes the store on normal exit. It never probes a real port.
 
 加 `--step` 可逐步查看记录 ID 和替换结果。独立写入 `7070` 后，MCP 隐藏冲突值并提示 `ARBITRATION_REQUIRED`。关闭写入进程后，CLI 展示两个候选值和 `PROBE_REQUIRED`。演示在同一临时库重启 MCP 验证冲突，正常退出后清理。不会探测真实端口。
+
+## macOS
+
+On Apple Silicon, use native arm64 Python 3.9+ and macOS 13 or later.
+Download the Darwin archive and its checksum from the same release. Check
+the digest against the [README](../README.md) before running the demo.
+The native build and installer tests run on GitHub's macOS 26 runner.
+The executable has an ad hoc signature. This preview has no Developer ID
+signature or Apple notarization. Keep Gatekeeper enabled.
+
+苹果芯片 Mac 请使用 macOS 13 或更高版本和原生 arm64 的 Python 3.9+。从同一发布页下载
+Darwin 安装包和对应的校验文件。先对照[中文说明](../README.zh-CN.md)中的摘要。
+构建与安装自测使用 GitHub 的 macOS 26 主机。程序使用临时签名，未经
+Developer ID 签名和 Apple 公证。请保留 Gatekeeper 安全设置。
+
+```bash
+shasum -a 256 -c norma-0.4.4-darwin-arm64.pyz.sha256 && python3 norma-0.4.4-darwin-arm64.pyz
+```
+
+The actions below use Linux filenames. On macOS, use
+`norma-0.4.4-darwin-arm64.pyz` for the same `--install`, `--codex-add` and
+`--uninstall` options. A security warning or failed checksum is a reason to
+stop and check the source. Avoid disabling platform protections.
+
+下方示例使用 Linux 文件名。在 macOS 上使用 `norma-0.4.4-darwin-arm64.pyz`，
+安装、注册或卸载的选项相同。若系统拦截运行或校验失败，请停止并核实来源，保留系统安全设置。
 
 ## Install, then opt into Codex · 安装与授权注册分开
 
@@ -64,9 +94,9 @@ For Codex follow the zipapp instructions above.
 
 ## Build and audit · 构建与核验
 
-From a clean checkout of the same revision, use rustup Rust 1.95.0 with the rust-docs component, GCC 14.2, Python 3.12.14 and Debian 13 x86-64. The packager reads the workspace version, locks Cargo dependencies and fixes ZIP order and timestamps. Compare outputs from two clean paths on the same toolchain. Keep `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `licenses/`, `Cargo.lock`, `dependencies.txt` and Rust library notices together in the archive. System glibc and libgcc_s are dynamically linked, not bundled. Review notices again before redistribution.
+The release uses GitHub's hosted Ubuntu x86-64 runner and Rust 1.95.0 with rust-docs. A second build on Debian 13 with GCC 14.2 and Python 3.12.14 checks portability. Compare clean builds on the same image. The published checksum applies to the hosted runner's archive. The packager reads the workspace version, locks Cargo dependencies and fixes ZIP order and timestamps. Keep `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `licenses/`, `Cargo.lock`, `dependencies.txt` and Rust library notices together in the archive. System glibc and libgcc_s are dynamically linked, not bundled. Review notices again before redistribution.
 
-在同一提交的干净源码目录中使用上述工具链，重复构建并比较摘要。版本取自工作区，依赖按锁文件构建，ZIP 顺序和时间戳固定。保留包内许可、依赖清单、内置数据与 Rust 标准库声明；系统动态库不随包分发。公开发布前再次核对实际内容。测试脚本在临时配置中运行，只有 PATH 中有 Codex 时才测注册。
+发行包由 GitHub 托管的 Ubuntu 构建机生成，另在 Debian 13 上验证。请在相同系统镜像与工具链中重复构建并比较摘要。跨系统构建的字节可能不同。版本取自工作区，依赖按锁文件构建，ZIP 顺序和时间戳固定。保留包内许可、依赖清单、内置数据与 Rust 标准库声明；系统动态库不随包分发。公开发布前再次核对实际内容。测试脚本在临时配置中运行，只有 PATH 中有 Codex 时才测注册。
 
 ```bash
 bash scripts/package-linux.sh

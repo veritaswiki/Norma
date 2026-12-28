@@ -14,7 +14,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/norma-0.4.4-linux-x64.mcpb",
       "version": "0.4.4",
-      "fileSha256": "a19d7c5f060d5f9a8a866c58f22ae9c2c109647636881da377940d5740de5c04",
+      "fileSha256": "7f56595275e047b1558912a55ad9828ff0ae09ce2fc4bab9168557b2679ecb23",
       "transport": {
         "type": "stdio"
       }

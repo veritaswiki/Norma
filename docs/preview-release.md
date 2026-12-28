@@ -1,4 +1,4 @@
-# Linux preview release gates · 发布前检查
+# Linux and macOS preview release checks · 发布前检查
 
 [Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) · [Installation and recovery](linux-preview.md) · [Native MCP bundle](../packaging/mcp-registry/README.md)
 
@@ -6,7 +6,7 @@
 2. With separate approval, attach the exact `.pyz`, its `.sha256` and the recording to the fixed GitHub Release. Publish the digest separately. Verify anonymously from a fresh machine **before** offering this command to users. If any bytes change, regenerate the digest and repeat verification. Never reuse a released tag for changed bytes.
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "392e21d6928330166312700eb96b335e64213168b901392445e38e118f411156  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")
 ```
 
 先确认版本、复构摘要、运行库和许可，再用无编译器环境验证失败回退与保留数据。获得发布授权后上传固定版本和实拍，独立公布摘要，匿名验收通过才将上面命令移至用户入口。不要覆盖已发版本。
@@ -25,12 +25,25 @@ Linux 两种包应包含同一份可执行文件和许可声明。用临时库�
 
 ## Apple Silicon · 苹果芯片
 
+`norma-0.4.4-darwin-arm64.pyz` SHA-256 `4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d`
+
 Dispatch the preview workflow for the candidate revision. Require the native
 macOS build, checksum and smoke test to pass before attaching the zipapp
-and its checksum. Record the artifact digest in both READMEs and the site.
-If the runner is unavailable, leave that platform pending and preserve prior assets.
+and its checksum. The default Apple Silicon runner is `macos-26`. Choose
+`macos-15` for another native installation test or if the default image is
+unavailable. Compare clean builds on the same image and toolchain. SDKs can
+change the bytes. Record which image produced the selected archive and put
+its digest in both READMEs and the site. If neither image is available, leave
+that platform pending and preserve prior assets.
 
-macOS 包须由原生构建任务完成自测。核验后同步更新双语说明和网站，保留历史版本。
+Native builds use Rust's bundled Mach-O linker. The packager derives a UUID
+from the stripped executable with the UUID field zeroed, then ad hoc signs
+and verifies the staged copy with `codesign`. The packager leaves prebuilt
+inputs supplied via `--binary` alone. Test the final signed archive on the
+selected runner. A valid ad hoc signature provides no publisher identity.
+
+macOS 包须由原生构建任务完成自测。默认使用 macOS 26，资源不足时可选 macOS 15。
+在同一系统镜像和工具链上对比两次构建，核验后按最终文件同步双语说明和网站。
 
 ## Stage files for review · 暂存待审核文件
 
@@ -41,6 +54,8 @@ requires the repository owner, `run_smoke_test`, and an existing draft whose
 version and target match the selected revision. It verifies a clean rebuild
 before uploading. It never overwrites existing assets or publishes a release.
 
+Run `python3 -B scripts/check-release-parity.py --artifacts-dir target --json`
+with both zipapps and their checksum files in `target/`.
 Download the staged files and verify each checksum, including the MCPB digest
 against `server.json`. Use those exact digests for the docs and release notes.
 Different compilers, linkers or system libraries may yield different binaries.
