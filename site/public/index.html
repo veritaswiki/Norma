@@ -766,9 +766,9 @@
         <div class="intro">
           <a
             class="eyebrow"
-            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
-            data-zh="Linux 预览版 · v0.4.3"
-            >Linux preview · v0.4.3</a
+            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
+            data-zh="Linux 预览版 · v0.4.4"
+            >Linux preview · v0.4.4</a
           >
           <h1>
             <span data-zh="让智能体记住">Agent memory</span><br /><span
@@ -888,23 +888,21 @@
         <div>
           <article>
             <div class="row">
-              <small>Bash · v0.4.3</small
+              <small>Bash · v0.4.4</small
               ><button class="copy" data-zh="复制命令">Copy command</button>
             </div>
             <pre>
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")</pre>
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "392e21d6928330166312700eb96b335e64213168b901392445e38e118f411156  $f" | sha256sum -c -; python3 "$f")</pre>
           </article>
           <p>
             <span
-              data-zh="上方一键命令适用于 Linux x86-64（实测 Debian 13，需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录）。请仅用模拟数据。macOS ARM64（norma-0.4.3-darwin-arm64.pyz）SHA-256：9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7。"
+              data-zh="上方一键命令适用于 Linux x86-64（实测 Debian 13，需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录）。请仅用模拟数据。"
               >Linux x86-64 one-liner above, tested on Debian 13. Requires
               Python 3.9+, glibc 2.39+, libgcc_s, curl, sha256sum, /proc and an
-              executable temp directory. Use synthetic data. macOS ARM64
-              (norma-0.4.3-darwin-arm64.pyz) SHA-256:
-              9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7.</span
+              executable temp directory. Use synthetic data.</span
             >
             <a
-              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
+              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
               data-zh="下载与校验 ↗"
               >Downloads &amp; checksums ↗</a
             >
@@ -958,7 +956,7 @@
             </summary>
             <p>
               <a
-                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
+                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
                 data-zh="下载 .pyz 与 .sha256"
                 >Download the .pyz and .sha256</a
               >
@@ -973,7 +971,7 @@
                 ><button class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
-sha256sum -c norma-0.4.3-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.3-linux-x86_64.pyz --install</pre>
+sha256sum -c norma-0.4.4-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.4-linux-x86_64.pyz --install</pre>
             </article>
           </details>
           <details>
@@ -993,7 +991,7 @@ sha256sum -c norma-0.4.3-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.3-
                 ><button class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
-python3 norma-0.4.3-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
+python3 norma-0.4.4-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
             </article>
           </details>
           <details>
@@ -1013,7 +1011,7 @@ python3 norma-0.4.3-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-
               </div>
               <pre>
 codex mcp remove norma-preview
-python3 norma-0.4.3-linux-x86_64.pyz --uninstall</pre>
+python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
             </article>
           </details>
         </div>

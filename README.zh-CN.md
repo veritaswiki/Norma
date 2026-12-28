@@ -13,12 +13,12 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 
 **[源码预览版](docs/source-preview.md)**：请在可信的单用户 Linux 机器上，用临时目录和模拟数据试用。存储格式与接口可能变化。导入数据前，请阅读[安全与隐私说明](SECURITY.md)。
 
-**[Linux x86-64 预览版 0.4.3](https://github.com/veritaswiki/Norma/releases/tag/v0.4.3)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)
+**[Linux x86-64 预览版 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)
 
-在 Bash 中运行，需要 Python 3.9+、glibc 2.39+、libgcc_s、curl 和 sha256sum。命令会下载并校验固定版本，在临时库试跑端口示例后清理。无需 root 或编译器，不改客户端配置。已实测 Debian 13。macOS Apple Silicon 预览包（`norma-0.4.3-darwin-arm64.pyz`）已附于同一 Release，SHA-256 为 `9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7`。
+在 Bash 中运行，需要 Python 3.9+、glibc 2.39+、libgcc_s、curl 和 sha256sum。命令会下载并校验固定版本，在临时库试跑端口示例后清理。无需 root 或编译器，不改客户端配置。已实测 Debian 13。
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "392e21d6928330166312700eb96b335e64213168b901392445e38e118f411156  $f" | sha256sum -c -; python3 "$f")
 ```
 
 ## 命令行示例
