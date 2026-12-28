@@ -29,7 +29,9 @@ fn debug_summary_omits_cli_input_and_paths() {
     for text in [format!("{cli:?}"), format!("{cli:#?}")] {
         assert!(!text.contains("private-"));
         assert!(text.contains("durability"));
+        assert!(text.contains("Recall"));
     }
+    assert!(!format!("{:?}", cli.command).contains("private-"));
 }
 
 #[test]

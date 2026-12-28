@@ -388,6 +388,8 @@ fn serve_args_debug_redacts_auth_token() {
 
     let dbg = format!("{args:?}");
     assert!(!dbg.contains(&synthetic_token));
+    assert!(!dbg.contains("norma-nmg2.sock"));
+    assert!(!dbg.contains("127.0.0.1"));
     assert!(dbg.contains("[REDACTED]"));
     assert!(dbg.contains("auth_token: Some(\"[REDACTED]\")"));
     assert!(dbg.contains("max_in_flight: 32"));
