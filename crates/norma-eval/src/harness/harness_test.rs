@@ -35,6 +35,22 @@ fn gate_eval_track_and_execute_gate_boundaries() {
 }
 
 #[test]
+fn debug_summary_omits_evaluation_paths() {
+    use crate::corpus_loader::{BaselineMetrics, UltraStrictConfig};
+    let config = UltraStrictConfig {
+        db_path: Some("private-db".into()),
+        baseline_json: vec!["private-baseline".into()],
+        ..Default::default()
+    };
+    let baselines = BaselineMetrics {
+        loaded_files: vec!["private-metrics".into()],
+        ..Default::default()
+    };
+    assert!(!format!("{config:#?} {baselines:?}").contains("private-"));
+    assert!(to_json_string(&baselines.to_json()).contains("private-metrics"));
+}
+
+#[test]
 fn export_traces_jsonl_redacts_dynamic_secret_canary() {
     let mut rng = DeterministicRng::new(FIXED_SEED ^ 0x55AA);
     let canary = format!("ghp_{}", rng.alnum(36));
@@ -45,6 +61,7 @@ fn export_traces_jsonl_redacts_dynamic_secret_canary() {
         Err(format!("leaked credential {canary} in trace"))
     });
     let card = EvalScorecard::from_gates(format!("0x{FIXED_SEED:016X}"), "norma", 1, vec![g_fail]);
+    assert!(!format!("{card:?}").contains(&canary));
 
     let written = export_traces_jsonl(&card, &out_path).expect("export traces");
     assert_eq!(written, 1);

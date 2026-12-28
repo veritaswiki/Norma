@@ -17,7 +17,7 @@ import time
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TIERS = ("l0", "l1", "l2", "l3")
 # Monotonic decreasing warning ratchet for scripts/check-rust-l1.sh (only tighten, never raise).
-RUST_L1_MAX_WARNINGS = 15
+RUST_L1_MAX_WARNINGS = 0
 RUST_L1_SUMMARY_RE = re.compile(r"Rust L1 Security Gate Summary:\s*(\d+)\s+error\(s\),\s*(\d+)\s+warning\(s\)")
 SCHEMA_TOOL_CONST_RE = re.compile(
     r'pub\s+const\s+TOOL_MEM_[A-Z0-9_]+\s*:\s*&str\s*=\s*"(mem_[a-z0-9_]+)"\s*;'
@@ -78,7 +78,20 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
         CheckSpec(
             "release-parity-tests",
             "l0",
-            [sys.executable, "-B", "-m", "unittest", "scripts/test_release_parity.py"],
+            [
+                sys.executable, "-B", "-m", "unittest",
+                "scripts/test_release_parity.py", "scripts/test_macos_uuid.py",
+            ],
+        ),
+        CheckSpec(
+            "mcp-registry",
+            "l0",
+            [sys.executable, "-B", "scripts/check-mcp-registry.py", "--repo", ".", "--json"],
+        ),
+        CheckSpec(
+            "mcp-registry-tests",
+            "l0",
+            [sys.executable, "-B", "-m", "unittest", "scripts/test_mcp_registry.py"],
         ),
         CheckSpec("mcp-docs-subset", "l0", fn=check_mcp_docs_subset),
     ]
@@ -164,11 +177,13 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
         )
 
     if tier_idx >= 3:
-        eval_test_cmd = ["cargo", "test", "--locked", "--release", "-p", "norma-eval"]
+        # Keep the G08 worker clear of simultaneous corpus tests. Each gate
+        # still uses its own internal concurrency and original thresholds.
+        eval_test_cmd = [
+            "cargo", "test", "--locked", "--release", "-p", "norma-eval", "--", "--test-threads=1",
+        ]
         if not include_perf:
-            eval_test_cmd.extend(
-                ["--", "--skip", "tests::g11_to_g20_ultra_strict_full_suite_isolated"]
-            )
+            eval_test_cmd.extend(["--skip", "tests::g11_to_g20_ultra_strict_full_suite_isolated"])
         plan.append(CheckSpec("cargo-test-eval-release", "l3", eval_test_cmd, needs_norma_bin=True))
 
         if include_perf:
@@ -341,10 +356,18 @@ def main(argv: list[str] | None = None) -> int:
                 entry["warnings"] = warnings_count
         if not ok:
             overall_ok = False
-            tail_lines = (stdout + "\n" + stderr).splitlines()[-20:]
+            # Cargo reports failing assertions on stdout and progress on
+            # stderr. Keep both tails so a long test list cannot hide a failure.
+            tail_lines = stdout.splitlines()[-20:] + stderr.splitlines()[-20:]
             if ratchet_error is not None:
                 tail_lines.append(f"[RATCHET FAIL] {ratchet_error}")
             entry["error_tail"] = "\n".join(tail_lines)
+            if env_base.get("GITHUB_ACTIONS") == "true":
+                # Surface failed checks on the PR without copying user input
+                # or arbitrary subprocess output into workflow commands.
+                failed = re.findall(r"^test ([\w:]+) \.\.\. FAILED$", stdout, re.MULTILINE)
+                detail = f" ({', '.join(failed[:5])})" if failed else ""
+                print(f"::error::{spec.name} failed{detail}", file=sys.stderr)
         results.append(entry)
 
         if not args.json:
@@ -360,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "tier": args.tier,
         "include_perf": args.include_perf,
+        "uring_disabled_by_env": env_base.get("NORMA_DISABLE_URING") == "1",
         "ok": overall_ok,
         "passed": sum(1 for r in results if r["ok"]),
         "failed": sum(1 for r in results if not r["ok"]),
@@ -376,6 +400,12 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"=== verify-norma --tier {args.tier} ({verdict}): "
             f"{report['passed']}/{report['planned']} passed in {total_ms} ms ==="
+        )
+    if env_base.get("GITHUB_ACTIONS") == "true":
+        print(
+            f"::notice::Norma {args.tier} passed {report['passed']}/{report['planned']}, "
+            f"uring_disabled_by_env={report['uring_disabled_by_env']}, include_perf={args.include_perf}",
+            file=sys.stderr,
         )
     return 0 if overall_ok else 1
 

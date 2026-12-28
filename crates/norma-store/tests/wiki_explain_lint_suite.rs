@@ -357,6 +357,11 @@ fn workspace_lint_catches_drift_broken_links_frontmatter_and_secrets_with_zero_f
     assert_eq!(dirty_report.broken_wikilinks.len(), 1);
     assert_eq!(dirty_report.broken_wikilinks[0].target, "missing-target");
     assert_eq!(dirty_report.secret_pattern_hits.len(), 1);
+    let debug = format!("{dirty_report:#?}");
+    assert!(debug.contains("total_issues"));
+    assert!(!debug.contains("missing-target"));
+    assert!(!debug.contains("broken.md"));
+    assert!(!debug.contains(ws_dir.path.to_string_lossy().as_ref()));
     let report_json =
         norma_core::json::to_json_string(&norma_core::json::ToJson::to_json(&dirty_report));
     assert!(!report_json.contains(&canary));

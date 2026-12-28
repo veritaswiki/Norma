@@ -9,17 +9,21 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 - 如果你写入 `9090` 时明确指定要替换的旧记录，下次查询只会看到 `svc:api.port = "9090"`，不会再读到 `8080`。
 - 如果另一个工具直接写入 `7070`，没有说明它读过哪个版本，Norma 会标记 `!CONFLICT` 和 `PROBE_REQUIRED`。智能体应先核实服务状态，再决定连接哪个端口。
 
-[命令行示例](#命令行示例) · [接入 MCP](#接入-mcp) · [架构](#架构) · [复现实测结果](#复现实测结果) · [路线图](ROADMAP.md)
+[命令行示例](#命令行示例) · [接入 MCP](#接入-mcp) · [架构](#架构) · [复现实测结果](#复现实测结果) · [开发计划](docs/development-plan.zh-CN.md)
 
 **[源码预览版](docs/source-preview.md)**：请在可信的单用户 Linux 机器上，用临时目录和模拟数据试用。存储格式与接口可能变化。导入数据前，请阅读[安全与隐私说明](SECURITY.md)。
 
-**[Linux x86-64 预览版 0.4.3](https://github.com/veritaswiki/Norma/releases/tag/v0.4.3)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)
+**[Linux x86-64 预览版 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)
 
-在 Bash 中运行，需要 Python 3.9+、glibc 2.39+、libgcc_s、curl 和 sha256sum。命令会下载并校验固定版本，在临时库试跑端口示例后清理。无需 root 或编译器，不改客户端配置。已实测 Debian 13。macOS Apple Silicon 预览包（`norma-0.4.3-darwin-arm64.pyz`）已附于同一 Release，SHA-256 为 `9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7`。
+在 Bash 中运行，需要 Python 3.9+、glibc 2.39+、libgcc_s、curl 和 sha256sum。命令会下载并校验固定版本，在临时库试跑端口示例后清理。无需 root 或编译器，不改客户端配置。已实测 Debian 13。
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")
 ```
+
+**[macOS 苹果芯片版](docs/linux-preview.md#macos)** · `norma-0.4.4-darwin-arm64.pyz` SHA-256 `4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d`。从同一发布页下载安装包与校验文件。在 macOS 13 或更高版本上使用原生 arm64 的 Python 3.9+。
+
+**[Linux 原生 MCP 包](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · 支持原生扩展包的客户端可安装 `.mcpb`。Codex 用户按上方的安装说明操作。
 
 ## 命令行示例
 
@@ -64,6 +68,8 @@ context
 ```
 
 用 `norma recall 'svc:api port' --space default --limit 5 --json` 查看检索结果，用 `norma doctor --json` 检查存储状态。试用完毕后，只清理本次创建的临时目录。
+
+[用工作区文件校验事实](docs/file-anchors.md)，在文件变化后排除过期证据。
 
 ## 接入 MCP
 
@@ -118,6 +124,6 @@ CARGO_BUILD_JOBS=4 cargo run --release --locked -p norma-eval -- \
 
 ## 参与贡献与许可
 
-欢迎按[贡献指南](CONTRIBUTING.md)提交最小复现用例。[路线图](ROADMAP.md)列出后续验证方向，[预览版说明](docs/source-preview.md)列出兼容性限制。
+欢迎按[贡献指南](CONTRIBUTING.md)提交最小复现用例。[开发计划](docs/development-plan.zh-CN.md)列出后续验证方向，[预览版说明](docs/source-preview.md)列出兼容性限制。
 
 Norma 源码采用 [Apache-2.0](LICENSE) 许可。依赖项、内置数据和可选数据源的授权见[第三方声明](THIRD_PARTY.md)。

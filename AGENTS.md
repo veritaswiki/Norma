@@ -1,41 +1,71 @@
-# AGENTS.md
+# Working on Norma
 
-Repository guidance for coding agents working in `veritaswiki/Norma` (Apache-2.0).
+Norma is a local Rust memory engine for a trusted single user. Start at the
+workspace root. Check `git status --short` and preserve unrelated edits.
+Use synthetic fixtures and disposable stores (`mktemp -d`). Never commit
+stores, credentials, private paths, personal data or raw client logs.
 
-## Verification Entrypoint
+## Choose checks by impact
 
-Run layered checks through `scripts/verify-norma.py` (see `.agents/skills/verify-norma/SKILL.md` and `.agents/skills/verify-norma/references/feature-map.md`):
+Run the highest applicable tier. Each tier includes the preceding checks.
+Lowercase tiers run scripts. Uppercase tiers describe the separate Puck review.
 
-- `l0` (static & release parity): `python3 scripts/verify-norma.py --tier l0 --json`
-- `l1` (+ Clippy & prod crate tests): `python3 scripts/verify-norma.py --tier l1 --json`
-- `l2` (+ release build, truth-decay, G01–G10, memory value): `python3 scripts/verify-norma.py --tier l2 --json`
-- `l3` (+ G11–G17 & `norma-eval` release tests): `python3 scripts/verify-norma.py --tier l3 --json`
+| Change | Automated checks | Review |
+| --- | --- | --- |
+| Docs, site or configuration only | `l0` format, architecture, Rust safety, release parity and MCP docs | L0 self-check |
+| Local logic, scripts or tests | `l1` Clippy and production crate tests | L1 targeted review |
+| Storage, compiler, recall, redaction or MCP boundary | `l2` release build, truth decay, G01–G10, memory value and offline MCP tests | L2 independent review |
+| Unsafe code in `norma-sys`, cross-crate contracts, releases or supply chain | `l3` release evaluation tests and G11–G17 | L3 full independent audit |
 
-Always run `norma-eval` in `--release` mode. Pass `--include-perf` to `l3` only on an idle host when hardware-sensitive perf gates are explicitly requested.
+Use [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites. For example, run
+the production checks with
 
-## Crate Boundaries
+```bash
+python3 -B scripts/verify-norma.py --tier l1 --json
+```
 
-- `norma-core`: pure Rust deterministic compiler, redaction, tokenization, canonical wire format. No `std::fs`, `std::net`, async runtime, or SQLite.
-- `norma-engine`: pure Rust local NMG1 storage, WAL, postings, BM25F, graph. Zero SQLite, zero FFI, zero network.
-- `norma-store`: synchronous NMG1 store orchestration, recall, and compilation pipeline. No `tokio` or `axum`.
-- `norma-sys`: sole crate permitted to contain `unsafe` code; must enforce `#![deny(unsafe_op_in_unsafe_fn)]`, document every `unsafe` block/impl with `// SAFETY:`, stay <= 900 prod SLOC, and hold zero business/network logic.
-- `norma-server`: MCP stdio and local transport handling; keep schema constants in SSOT (`crates/norma-server/src/schemas.rs`).
-- `norma-cli`: shipped binary; must never depend on `norma-eval`.
-- `norma-eval`: evaluation harness, kept separate from shipped CLI.
+- Replace `l1` with the selected tier. Check the exit code, `ok`, `passed`,
+  `failed` and `planned`. Reproduce failures directly and rerun the tier
+  after fixes. Report skipped checks, unavailable packs and environment limits.
+- Run `norma-eval` only with `--release`. Add `--include-perf` to `l3` only on
+  an idle host when hardware-sensitive measurements are explicitly requested.
+- On Linux hosts that deny `io_uring_setup`, prefix the command with
+  `NORMA_DISABLE_URING=1` to exercise the portable `pread` backend. Label that
+  result explicitly. Verify native Linux I/O separately with the variable unset.
+- For user-visible changes, run the matching [feature checks](.agents/skills/verify-norma/references/feature-map.md).
+  See [verify-norma](.agents/skills/verify-norma/SKILL.md) for the full workflow.
+  Preserve the gates in `arch-check.sh`, `check-rust-l1.sh` and
+  `check-release-parity.py`. Fix the underlying cause of failures.
 
-## Hard Red Lines
+## Keep the boundaries intact
 
-- **Dependency allowlist:** external Cargo dependencies are strictly limited to `{blake3, regex, arc-swap, fst, aho-corasick}` (`fst` with `default-features = false`, `aho-corasick` with `["std", "perf-literal"]`). Do not add new external crates without explicit approval.
-- **Safety & hygiene:** zero `unsafe` outside `norma-sys`, zero production `.unwrap()` (escape hatch `// INVARIANT:` only when proven), zero production `#[allow(dead_code)]`, zero Clippy warnings (`-D warnings`).
-- **Release parity:** keep `Cargo.toml`, `README.md`, `README.zh-CN.md`, `docs/linux-preview.md`, and `site/public/index.html` aligned on version, `.pyz` links, SHA-256 digest, and key commands.
-- **Data & privacy:** use disposable stores (`mktemp -d`) and synthetic fixtures only. Never commit real stores, credentials, personal data, or private environment details.
-- **No gate weakening:** fix root causes rather than relaxing `arch-check.sh`, `check-rust-l1.sh`, or `check-release-parity.py`.
+Read [the product contract](docs/PRODUCT.md) and [security policy](SECURITY.md)
+before changing format, product or trust boundaries.
 
-## On-Demand Docs & Review Tiers
+| Crate | Responsibility and constraints |
+| --- | --- |
+| `norma-core` | Deterministic compilation, redaction, tokenization and canonical wire format. No filesystem, network, async runtime or SQLite. |
+| `norma-engine` | Pure Rust NMG1 storage, WAL, postings, BM25F and graph. No SQLite, FFI or network. |
+| `norma-store` | Synchronous store, recall and compilation orchestration. No Tokio or Axum. |
+| `norma-sys` | Only crate allowed to use unsafe Rust. Keep `#![deny(unsafe_op_in_unsafe_fn)]`, a `// SAFETY:` explanation for every unsafe block and impl, and at most 900 production SLOC. No business or network logic. |
+| `norma-server` | Local transports and stdio MCP. Define tool schemas in `crates/norma-server/src/schemas.rs`. |
+| `norma-cli` and `norma-eval` | Keep the shipped CLI independent of the evaluation harness. |
 
-- **Product & security contracts:** read `docs/PRODUCT.md` (scope, frozen boundaries, non-goals) and `SECURITY.md` (trust model, non-threats, security review triggers) when changes touch product boundaries, storage format, or trust surfaces.
-- **Script tiers (`l0`–`l3`) vs Puck independent review tiers (`L0`–`L3`):** lowercase `l0`–`l3` are `scripts/verify-norma.py --tier` automated checks; uppercase `L0`–`L3` are Puck fresh-eyes independent review levels:
-  - `L0` (docs/copy/config only): self-check + `l0`.
-  - `L1` (localized logic/script/test changes): targeted review + `l1`.
-  - `L2` (storage, compiler, recall, `redact`, or MCP boundary): independent fresh-eyes review + `l2`.
-  - `L3` (`norma-sys` `unsafe`, release/supply-chain, or cross-crate contracts): full independent audit + `l3`.
+Keep diagnostic summaries free of raw requests, identifiers, credentials and
+private paths. Run the Rust safety check and its self-test. The warning limit
+in `scripts/verify-norma.py` is zero.
+
+Direct external Cargo dependencies are limited to `blake3`, `regex`, `arc-swap`,
+`fst` (default features off) and `aho-corasick` (only `std` and `perf-literal`).
+Get explicit approval for additions. Keep Clippy clean with `-D warnings`.
+Avoid production `.unwrap()` unless a proven `// INVARIANT:` justifies it.
+Never suppress production dead code with `#[allow(dead_code)]`.
+
+## Prepare a preview
+
+Follow [the release checklist](docs/preview-release.md). Match the workspace
+version, package URLs, SHA-256 digests and install commands across Cargo.toml,
+Cargo.lock, both READMEs, the preview guides and `site/public/index.html`.
+Keep historical benchmark versions intact. Verify the native bundle against
+[the registry manifest](packaging/mcp-registry/README.md). Confirm the tested
+commit and exact bytes before publishing. Never replace a released tag.

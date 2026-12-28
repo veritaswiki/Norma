@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use norma_core::compiler::atom_session_anchor;
 use norma_core::{
@@ -21,7 +21,7 @@ use crate::error::StoreError;
 use crate::projection::{egress_redact_atom, engine_blob_id, normalize_blob_id};
 
 use super::helpers_anchors::{
-    atom_files_drifted_from_batch, collect_file_anchor_paths, probe_file_anchors_batch,
+    FileProbes, atom_files_drifted_from_batch, collect_file_anchor_paths, probe_file_anchors_batch,
 };
 use super::score_table::{CandScore, RecallParams};
 use super::turn_role::atom_session_key;
@@ -137,7 +137,7 @@ pub(super) fn is_doc_eligible(
     req: &RecallParams<'_>,
     now_ms: i64,
     data_dir: &Path,
-    file_probes: &BTreeMap<PathBuf, Option<blake3::Hash>>,
+    file_probes: &FileProbes,
     has_non_global_scope: bool,
     has_leases: bool,
 ) -> bool {

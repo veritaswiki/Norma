@@ -13,13 +13,17 @@ Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. W
 
 **[Source preview](docs/source-preview.md).** Use synthetic data in a disposable store on a trusted, single-user Linux machine. The storage format and interfaces may change. Read [Security and privacy](SECURITY.md) before importing anything.
 
-**[Linux x86-64 Preview 0.4.3](https://github.com/veritaswiki/Norma/releases/tag/v0.4.3)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)
+**[Linux x86-64 Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)
 
-Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl and sha256sum. This verifies a fixed download, runs the port example in a temporary store and removes it. No root, compiler or client configuration changes. Tested on Debian 13. macOS Apple Silicon (`norma-0.4.3-darwin-arm64.pyz`) is also attached to the release (SHA-256 `9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7`).
+Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl and sha256sum. This verifies a fixed download, runs the port example in a temporary store and removes it. No root, compiler or client configuration changes. Tested on Debian 13.
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")
 ```
+
+**[macOS on Apple Silicon](docs/linux-preview.md#macos)** · `norma-0.4.4-darwin-arm64.pyz` SHA-256 `4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d`. Download the archive and its checksum from the same release. Use a native arm64 Python 3.9+ on macOS 13 or later.
+
+**[Native Linux MCP bundle](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · Choose the `.mcpb` file for a client with native bundle support. Codex users can follow the zipapp guide above.
 
 ## Try the CLI
 
@@ -64,6 +68,8 @@ The conflict group is now non-null. The CLI prints a line like this, with IDs an
 ```
 
 Use `norma recall 'svc:api port' --space default --limit 5 --json` to inspect hits and `norma doctor --json` to check store health. Remove only the disposable directory you created when finished.
+
+[Check a fact against a workspace file](docs/file-anchors.md) to exclude stale evidence when the file changes.
 
 ## Connect over MCP
 

@@ -64,7 +64,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-cd "$REPO_ROOT"
+# Cargo resolves symlinks (including macOS /var -> /private/var) before
+# displaying paths. Remap and strip the same physical prefix in both builds.
+cd -P "$REPO_ROOT"
 
 if [[ -n "$BINARY_PATH" ]]; then
   if [[ ! -f "$BINARY_PATH" ]]; then
@@ -114,12 +116,24 @@ if [[ -z "$BINARY_PATH" ]]; then
   export RUSTFLAGS="--remap-path-prefix=$PWD=/norma --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
   export CFLAGS="-ffile-prefix-map=$PWD=/norma"
 
-  NORMA_DISTRIBUTION=1 cargo build --release --locked --target "$RUST_TARGET" -p norma-cli
-  BINARY_PATH="$CARGO_TARGET_DIR/$RUST_TARGET/release/norma"
+  # Recent dyld requires LC_UUID. Delay ad hoc signing until the final
+  # stripped bytes determine the UUID. Only stamp our own fresh builds.
+  linker="$(rustc --print sysroot)/lib/rustlib/$RUST_TARGET/bin/gcc-ld/ld64.lld"
+  [[ -x "$linker" ]] || { echo "Missing Rust Mach-O linker: $linker" >&2; exit 1; }
+  export ZERO_AR_DATE=1
+  NORMA_DISTRIBUTION=1 cargo rustc --release --locked --target "$RUST_TARGET" \
+    -p norma-cli --bin norma -- -C "link-arg=-fuse-ld=$linker" -C link-arg=-Wl,-no_adhoc_codesign
+  staging=$(mktemp -d)
+  trap 'rm -rf -- "$staging"' EXIT
+  BINARY_PATH="$staging/norma"
+  python3 -B scripts/macos_uuid.py "$CARGO_TARGET_DIR/$RUST_TARGET/release/norma" "$BINARY_PATH"
+  codesign --sign - --identifier io.github.veritaswiki.norma --timestamp=none "$BINARY_PATH"
+  xcrun dwarfdump --uuid "$BINARY_PATH" | grep ' (arm64) '
+  codesign --verify --strict "$BINARY_PATH"
 
   if [[ -z "$DEPS_PATH" ]]; then
     DEPS_PATH="$CARGO_TARGET_DIR/dependencies-darwin-arm64.txt"
-    cargo tree --locked -p norma-cli --target "$RUST_TARGET" --prefix none --format '{p} {l}' \
+    cargo tree --color never --locked -p norma-cli --target "$RUST_TARGET" --prefix none --format '{p} {l}' \
       | sed "s| ($PWD/[^)]*)||g" > "$DEPS_PATH"
   fi
   if [[ -z "$RUST_DOC_PATH" ]]; then

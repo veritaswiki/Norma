@@ -15,6 +15,26 @@ use crate::commands::{
 };
 
 #[test]
+fn debug_summary_omits_cli_input_and_paths() {
+    let cli = Cli::try_parse_from([
+        "norma",
+        "--data-dir",
+        "private-store",
+        "recall",
+        "private-query",
+        "--space",
+        "private-space",
+    ])
+    .expect("parse synthetic recall");
+    for text in [format!("{cli:?}"), format!("{cli:#?}")] {
+        assert!(!text.contains("private-"));
+        assert!(text.contains("durability"));
+        assert!(text.contains("Recall"));
+    }
+    assert!(!format!("{:?}", cli.command).contains("private-"));
+}
+
+#[test]
 fn doctor_json_schema_and_uds_probe_parity() {
     let dir = IsolatedTempDir::create("norma-cli-parity-doctor").expect("create temp dir");
     let store = Arc::new(NormaStore::open(StoreConfig::new(dir.path())).expect("open store"));

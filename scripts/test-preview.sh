@@ -33,7 +33,7 @@ if command -v codex >/dev/null; then
     cp "$CODEX_HOME/config.toml" before
     if preview --codex-add; then exit 1; fi
     cmp before "$CODEX_HOME/config.toml"
-    timeout 30 python3 "$client" --write-test
+    timeout 30 python3 "$client" --all-tools-test
     timeout 30 python3 "$client" --read-test
     codex mcp remove norma-preview
     codex mcp list --json | python3 -c 'import json, sys; sys.exit(bool(json.load(sys.stdin)))'

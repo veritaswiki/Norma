@@ -26,7 +26,7 @@ fn default_session_id() -> String {
     "default".to_string()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RecallRequest {
     pub space_id: String,
     pub target_scope: ScopeKey,
@@ -42,6 +42,19 @@ pub struct RecallRequest {
     pub reference_timestamp_ms: Option<i64>,
     pub external_semantic_seeds: Vec<(String, u64)>,
     pub explain: bool,
+}
+
+// Allowlist operational settings only. Queries, identifiers, semantic seeds
+// and workspace paths can contain user input before any redaction.
+impl std::fmt::Debug for RecallRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecallRequest")
+            .field("limit", &self.limit)
+            .field("include_quarantine", &self.include_quarantine)
+            .field("check_file_anchors", &self.check_file_anchors)
+            .field("explain", &self.explain)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RecallRequest {
@@ -88,7 +101,7 @@ pub struct RecallResponse {
     pub explanation: Option<ExplainReport>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CompileRequest {
     pub space_id: String,
     pub session_id: String,
@@ -108,6 +121,18 @@ pub struct CompileRequest {
     pub reference_timestamp_ms: Option<i64>,
     pub external_semantic_seeds: Vec<(String, u64)>,
     pub hybrid_mode: bool,
+}
+
+impl std::fmt::Debug for CompileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompileRequest")
+            .field("budget_tokens", &self.budget_tokens)
+            .field("prefix_ratio_milli", &self.prefix_ratio_milli)
+            .field("include_quarantine", &self.include_quarantine)
+            .field("check_file_anchors", &self.check_file_anchors)
+            .field("hybrid_mode", &self.hybrid_mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CompileRequest {

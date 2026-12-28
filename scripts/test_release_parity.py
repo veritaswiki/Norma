@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 from pathlib import Path
 import shutil
@@ -35,6 +36,7 @@ class ReleaseParityTests(unittest.TestCase):
             "docs/linux-preview.md",
             "docs/preview-release.md",
             "docs/clients.md",
+            "packaging/mcp-registry/server.json",
             "site/public/index.html",
         ):
             src = REPO_ROOT / rel
@@ -48,6 +50,68 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertTrue(result["ok"], f"expected clean pass, got errors: {result['errors']}")
         self.assertIsNotNone(result["version"])
         self.assertIsNotNone(result["sha256"])
+        self.assertIsNotNone(result["darwin_sha256"])
+
+    def test_bundle_checksum_drift_fails(self) -> None:
+        tmp = self._copy_fixture()
+        site = tmp / "site/public/index.html"
+        text = site.read_text()
+        digest = MOD.MCPB_SHA_RE.search(text).group(2)
+        site.write_text(text.replace(digest, "0" * 64, 1))
+        self.assertTrue(any("mcpb-parity" in e for e in MOD.check_repo(tmp)["errors"]))
+
+    def test_missing_macos_checksum_command_fails(self) -> None:
+        tmp = self._copy_fixture()
+        guide = tmp / "docs/linux-preview.md"
+        guide.write_text(guide.read_text().replace("shasum -a 256 -c", "shasum -a 1 -c"))
+        self.assertTrue(any("commands:macos" in e for e in MOD.check_repo(tmp)["errors"]))
+
+    def test_darwin_checksum_drift_fails(self) -> None:
+        tmp = self._copy_fixture()
+        readme = tmp / "README.zh-CN.md"
+        text = readme.read_text()
+        digest = MOD.DARWIN_SHA_RE.search(text).group(2)
+        readme.write_text(text.replace(digest, "0" * 64, 1))
+        result = MOD.check_repo(tmp)
+        self.assertTrue(any("darwin-sha256-parity" in e for e in result["errors"]))
+
+    def test_darwin_version_drift_fails(self) -> None:
+        tmp = self._copy_fixture()
+        site = tmp / "site/public/index.html"
+        site.write_text(MOD.DARWIN_PYZ_RE.sub("norma-0.0.1-darwin-arm64.pyz", site.read_text(), count=1))
+        result = MOD.check_repo(tmp)
+        self.assertTrue(any("darwin-package:site" in e for e in result["errors"]))
+
+    def test_wrong_artifact_and_missing_sidecar_fail(self) -> None:
+        tmp = self._copy_fixture()
+        version = MOD.parse_workspace_version(tmp / "Cargo.toml")
+        pyz = tmp / f"norma-{version}-linux-x86_64.pyz"
+        pyz.write_bytes(b"unexpected")
+        # A matching checksum alongside unexpected bytes cannot override the docs.
+        digest = hashlib.sha256(pyz.read_bytes()).hexdigest()
+        pyz.with_suffix(".pyz.sha256").write_text(f"{digest}  {pyz.name}\n")
+        (tmp / f"norma-{version}-darwin-arm64.pyz").write_bytes(b"no checksum")
+        result = MOD.check_repo(tmp, tmp)
+        for target in ("linux-x86_64", "darwin-arm64"):
+            self.assertTrue(any(f"artifact:{target}" in e for e in result["errors"]))
+
+    def test_verified_artifacts_require_correct_filename_in_checksum(self) -> None:
+        tmp = self._copy_fixture()
+        metadata = MOD.check_repo(tmp)
+        for target, key in (("linux-x86_64", "sha256"), ("darwin-arm64", "darwin_sha256")):
+            pyz = tmp / f"norma-{metadata['version']}-{target}.pyz"
+            pyz.write_bytes(target.encode())
+            digest = hashlib.sha256(pyz.read_bytes()).hexdigest()
+            pyz.with_suffix(".pyz.sha256").write_text(f"{digest}  {pyz.name}\n")
+            for name in ("README.md", "README.zh-CN.md", "docs/preview-release.md", "site/public/index.html"):
+                path = tmp / name
+                path.write_text(path.read_text().replace(metadata[key], digest))
+        self.assertTrue(MOD.check_repo(tmp, tmp)["ok"])
+        sidecar = next(tmp.glob("*-darwin-arm64.pyz.sha256"))
+        sidecar.write_text(sidecar.read_text().replace("darwin-arm64", "linux-x86_64"))
+        errors = MOD.check_repo(tmp, tmp)["errors"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("artifact:darwin-arm64", errors[0])
 
     def test_corrupted_site_sha256_fails(self) -> None:
         tmp = self._copy_fixture()

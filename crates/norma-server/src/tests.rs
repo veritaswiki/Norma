@@ -17,9 +17,9 @@ use crate::auth_policy::{CallerContext, SpacePermission};
 use crate::firewall::ServerMetrics;
 use crate::mcp_dispatch::args::parse_compile_args;
 use crate::mcp_dispatch::{MAX_JSONRPC_BATCH_SIZE, McpDispatcher};
-use crate::service::NormaService;
 use crate::service::batch::MAX_UDS_ASSERT_BATCH_ITEMS;
 use crate::service::uds_ops::{run_assert_batch_op, run_status_op};
+use crate::service::{NormaService, ServiceError};
 use crate::stdio::{StdioConfig, run_stdio_io};
 use crate::sync_delta::SyncDeltaQuery;
 use crate::uds::{
@@ -112,6 +112,22 @@ fn assert_no_forbidden_schema_keywords(node: &JsonValue, path: &str, is_root: bo
         }
         _ => {}
     }
+}
+
+#[test]
+fn debug_summary_omits_service_error_payloads() {
+    let value = "private-detail";
+    let errors = [
+        ServiceError::BadRequest(value.into()),
+        ServiceError::BadJson(JsonValue::String(value.into())),
+        ServiceError::Forbidden(value.into()),
+        ServiceError::SecretRejected(value.into()),
+        ServiceError::Internal(value.into()),
+    ];
+    for error in errors {
+        assert!(!format!("{error:?}").contains(value));
+    }
+    assert!(format!("{:?}", ServiceError::BadRequest(value.into())).contains("BadRequest"));
 }
 
 #[test]

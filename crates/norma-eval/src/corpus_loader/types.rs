@@ -7,13 +7,22 @@ use norma_core::{AtomKind, ScopeKey};
 
 use crate::harness::{FIXED_SEED, json_obj, json_req};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct UltraStrictConfig {
     pub db_path: Option<PathBuf>,
 
     pub baseline_json: Vec<PathBuf>,
 
     pub seed: u64,
+}
+
+impl std::fmt::Debug for UltraStrictConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UltraStrictConfig")
+            .field("has_db_path", &self.db_path.is_some())
+            .field("baseline_count", &self.baseline_json.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for UltraStrictConfig {
@@ -26,7 +35,7 @@ impl Default for UltraStrictConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BaselineMetrics {
     pub loaded_files: Vec<String>,
 
@@ -58,6 +67,16 @@ pub struct BaselineMetrics {
     pub v010_g08_compile_p50_us: f64,
     pub v010_g08_compile_p99_us: f64,
     pub v010_seed_atoms_per_sec: f64,
+}
+
+impl std::fmt::Debug for BaselineMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BaselineMetrics")
+            .field("file_count", &self.loaded_files.len())
+            .field("v010_g08_compile_p50_us", &self.v010_g08_compile_p50_us)
+            .field("v010_g08_compile_p99_us", &self.v010_g08_compile_p99_us)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ToJson for BaselineMetrics {

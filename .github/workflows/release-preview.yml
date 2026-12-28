@@ -3,6 +3,20 @@ name: Preview Release Artifacts (Manual)
 on:
   workflow_dispatch:
     inputs:
+      platform:
+        description: "Platforms to build"
+        type: choice
+        options: [both, linux-x86_64, darwin-arm64]
+        default: both
+      macos_runner:
+        description: "Apple Silicon runner (ignored for Linux-only builds)"
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
+      stage_draft:
+        description: "Owner only. Stage tested files on the existing draft for this ref. Never publish or replace assets."
+        type: boolean
+        default: false
       toolchain:
         description: "Optional Rust toolchain override (defaults: 1.95.0 on linux-x86_64, stable on darwin-arm64)"
         required: false
@@ -18,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-preview-${{ github.ref }}
+  group: release-preview-${{ github.ref }}-${{ inputs.platform }}-${{ inputs.stage_draft && 'staging' || inputs.macos_runner }}
   cancel-in-progress: false
 
 env:
@@ -28,56 +42,65 @@ env:
 jobs:
   verify-registry-manifest:
     name: Verify MCP Registry Manifest
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      targets: ${{ steps.metadata.outputs.targets }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run MCP Registry manifest unit tests
         run: python3 -B -m unittest -v scripts/test_mcp_registry.py
 
       - name: Validate packaging/mcp-registry/server.json
-        run: python3 -B scripts/check-mcp-registry.py --repo . --json
+        id: metadata
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check-mcp-registry.py --repo . --json | tee "$RUNNER_TEMP/registry.json"
+          echo "version=$(jq -er .version "$RUNNER_TEMP/registry.json")" >> "$GITHUB_OUTPUT"
+
+          case "$PLATFORM" in
+            both) echo 'targets=["linux-x86_64","darwin-arm64"]' ;;
+            linux-x86_64|darwin-arm64) printf 'targets=["%s"]\n' "$PLATFORM" ;;
+            *) exit 1 ;;
+          esac >> "$GITHUB_OUTPUT"
 
   build-preview:
+    needs: verify-registry-manifest
     name: Build Preview (${{ matrix.target_name }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.target_name == 'linux-x86_64' && 'ubuntu-latest' || (inputs.macos_runner == 'macos-15' && 'macos-15' || 'macos-26') }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target_name: linux-x86_64
-            rust_target: x86_64-unknown-linux-gnu
-            default_toolchain: "1.95.0"
-            package_script: scripts/package-linux.sh
-            sha_check_cmd: sha256sum -c
-          - os: macos-15
-            target_name: darwin-arm64
-            rust_target: aarch64-apple-darwin
-            default_toolchain: "stable"
-            package_script: scripts/package-macos.sh
-            sha_check_cmd: shasum -a 256 -c
+        target_name: ${{ fromJSON(needs.verify-registry-manifest.outputs.targets) }}
+    env:
+      RUSTUP_TOOLCHAIN: ${{ inputs.toolchain || (matrix.target_name == 'linux-x86_64' && '1.95.0' || 'stable') }}
+      PACKAGE_SCRIPT: ${{ matrix.target_name == 'linux-x86_64' && 'scripts/package-linux.sh' || 'scripts/package-macos.sh' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: ${{ inputs.toolchain || matrix.default_toolchain }}
-          targets: ${{ matrix.rust_target }}
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: ${{ matrix.target_name == 'linux-x86_64' && 'x86_64-unknown-linux-gnu' || 'aarch64-apple-darwin' }}
           components: rust-docs
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: preview-${{ matrix.target_name }}-${{ inputs.toolchain || matrix.default_toolchain }}
+          key: preview-${{ matrix.target_name }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ runner.os == 'macOS' && inputs.macos_runner || 'linux' }}
 
       - name: Build preview zipapp and SHA-256
-        env:
-          RUSTUP_TOOLCHAIN: ${{ inputs.toolchain || matrix.default_toolchain }}
-        run: bash ${{ matrix.package_script }}
+        run: bash "$PACKAGE_SCRIPT"
 
       - name: Verify SHA-256 and inspect archive contents
         shell: bash
@@ -85,7 +108,8 @@ jobs:
           set -euo pipefail
           VERSION="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text())['workspace']['package']['version'])")"
           PYZ="norma-${VERSION}-${{ matrix.target_name }}.pyz"
-          (cd target && ${{ matrix.sha_check_cmd }} "${PYZ}.sha256")
+          (cd target && ${{ matrix.target_name == 'linux-x86_64' && 'sha256sum -c' || 'shasum -a 256 -c' }} "${PYZ}.sha256")
+          echo "::notice::$(cat "target/${PYZ}.sha256")"
           python3 -m zipfile -l "target/${PYZ}"
           echo "PYZ_PATH=target/${PYZ}" >> "$GITHUB_ENV"
           echo "SHA_PATH=target/${PYZ}.sha256" >> "$GITHUB_ENV"
@@ -95,12 +119,99 @@ jobs:
         shell: bash
         run: bash scripts/test-preview.sh "$PYZ_PATH"
 
+      - name: Check native bundle and prepare Linux artifacts
+        if: matrix.target_name == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          (cd target && sha256sum -c norma-*-linux-x64.mcpb.sha256)
+          echo "::notice::$(cat target/norma-*-linux-x64.mcpb.sha256)"
+          unzip -p target/*.mcpb server/norma | cmp - target/release/norma
+          cp docs/norma-45s.mp4 target/
+
+      - name: Compare a clean rebuild before staging
+        if: inputs.stage_draft && inputs.run_smoke_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          fresh=$(mktemp -d)
+          git archive HEAD | tar -xf - -C "$fresh"
+          (cd "$fresh" && bash "$PACKAGE_SCRIPT")
+          if ! cmp "$PYZ_PATH" "$fresh/$PYZ_PATH"; then
+            python3 - "$PYZ_PATH" "$fresh/$PYZ_PATH" <<'PY'
+          import sys
+          from zipfile import ZipFile
+          with ZipFile(sys.argv[1]) as first, ZipFile(sys.argv[2]) as second:
+              names = set(first.namelist()) | set(second.namelist())
+              changed = [name for name in sorted(names)
+                         if name not in first.namelist() or name not in second.namelist()
+                         or first.read(name) != second.read(name)]
+              print("::error::Clean rebuild differs in " + (", ".join(changed) or "ZIP metadata"))
+              if "norma" in changed and "norma" in first.namelist() and "norma" in second.namelist():
+                  a, b = first.read("norma"), second.read("norma")
+                  offsets = (i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1])
+                  start = next(offsets, min(len(a), len(b)))
+                  count = sum(x != y for x, y in zip(a, b)) + abs(len(a) - len(b))
+                  print(f"::error::Executable sizes {len(a)}, {len(b)}. First change at {start:#x}, {count} bytes differ.")
+          PY
+            exit 1
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cmp target/*.mcpb "$fresh"/target/*.mcpb
+          fi
+
       - name: Upload preview artifact for manual verification
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: norma-preview-${{ matrix.target_name }}
           path: |
             ${{ env.PYZ_PATH }}
             ${{ env.SHA_PATH }}
+            target/norma-*-linux-x64.mcpb
+            target/norma-*-linux-x64.mcpb.sha256
+            target/norma-45s.mp4
           if-no-files-found: error
           retention-days: 14
+
+  stage-draft:
+    name: Stage verified files on a matching draft
+    needs: [verify-registry-manifest, build-preview]
+    if: inputs.stage_draft && inputs.run_smoke_test && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: norma-preview-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify checksums and upload without replacing assets
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify-registry-manifest.outputs.version }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          gh release view "$tag" --json isDraft,targetCommitish |
+            jq -e --arg ref "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" \
+              '.isDraft and (.targetCommitish == $ref or .targetCommitish == $sha)'
+          files=()
+          if [[ "$PLATFORM" != darwin-arm64 ]]; then
+            files+=("norma-$VERSION-linux-x86_64.pyz" "norma-$VERSION-linux-x64.mcpb")
+          fi
+          if [[ "$PLATFORM" != linux-x86_64 ]]; then
+            files+=("norma-$VERSION-darwin-arm64.pyz")
+          fi
+          assets=()
+          for file in "${files[@]}"; do
+            sha256sum "$file" | cmp - "$file.sha256"
+            assets+=("$file" "$file.sha256")
+          done
+          if [[ "$PLATFORM" != darwin-arm64 ]]; then
+            assets+=(norma-45s.mp4)
+          fi
+          gh release upload "$tag" "${assets[@]}"

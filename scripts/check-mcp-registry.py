@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic validator for packaging/mcp-registry/server.json.
 
-Validates official MCP Registry schema conformance (2025-12-11), exact version
+Checks selected MCP Registry fields (2025-12-11), exact version
 parity with Cargo.toml, local stdio transport configuration, and absence of
 placeholders, secrets, or private paths. Uses only the Python standard library.
 """
@@ -9,11 +9,14 @@ placeholders, secrets, or private paths. Uses only the Python standard library.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import sys
 import tomllib
+import zipfile
 
 EXPECTED_NAME = "io.github.veritaswiki/norma"
 EXPECTED_REPO_URL = "https://github.com/veritaswiki/Norma"
@@ -54,11 +57,46 @@ def parse_workspace_version(cargo_toml: Path) -> str:
     return version
 
 
-def check_repo(repo_root: Path) -> dict[str, object]:
+def check_bundle_contents(bundle: Path, repo_root: Path, digest: str) -> None:
+    """Inspect the selected distribution without extracting or running it."""
+    checksum = bundle.with_suffix(".mcpb.sha256").read_text(encoding="ascii")
+    if checksum.split() != [digest, bundle.name]:
+        raise ValueError("bundle checksum file does not match its bytes and filename")
+    with zipfile.ZipFile(bundle) as archive:
+        names = archive.namelist()
+        source_files = {"manifest.json", "LICENSE", "NOTICE", "THIRD_PARTY.md", "Cargo.lock"}
+        source_files.update(p.relative_to(repo_root).as_posix() for p in (repo_root / "licenses").glob("*.txt"))
+        rust_licenses = {n for n in names if re.fullmatch(r"rust/licenses/[a-zA-Z0-9_.+-]+\.txt", n)}
+        notices = rust_licenses | {"rust/COPYRIGHT-library.html", "dependencies.txt"}
+        expected = source_files | notices | {"server/norma"}
+        if not rust_licenses or len(names) != len(expected) or set(names) != expected:
+            raise ValueError("missing, duplicate or unexpected file in native bundle")
+        if any(stat.S_ISLNK(info.external_attr >> 16) for info in archive.infolist()):
+            raise ValueError("native bundle contains a symlink")
+        if any(archive.getinfo(name).file_size == 0 for name in notices):
+            raise ValueError("empty dependency list or Rust notice")
+        for name in sorted(source_files):
+            source = repo_root / ("packaging/mcpb/manifest.json" if name == "manifest.json" else name)
+            expected = source.read_bytes()
+            if archive.getinfo(name).file_size != len(expected) or archive.read(name) != expected:
+                raise ValueError(f"bundled {name} differs from the release source")
+        executable = archive.getinfo("server/norma")
+        if executable.external_attr >> 16 != 0o100755:
+            raise ValueError("server/norma must be a regular executable with mode 0755")
+        with archive.open(executable) as stream:
+            header = stream.read(20)
+        if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+            raise ValueError("expected a little-endian x86-64 ELF executable")
+
+
+def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]:
     errors: list[str] = []
     checks: list[dict[str, object]] = []
 
     def record(name: str, ok: bool, detail: str) -> None:
+        for label, pattern in FORBIDDEN_PATTERNS:
+            if label in {"secret-token", "private-local-path"}:
+                detail = pattern.sub("[redacted]", detail)
         checks.append({"name": name, "ok": ok, "detail": detail})
         if not ok:
             errors.append(f"{name}: {detail}")
@@ -195,6 +233,13 @@ def check_repo(repo_root: Path) -> dict[str, object]:
             ident = pkg.get("identifier")
             if not isinstance(ident, str) or not ident.strip():
                 pkg_errors.append(f"{prefix}.identifier must be a non-empty string")
+            if reg_type == "mcpb":
+                filename = f"norma-{cargo_version}-linux-x64.mcpb"
+                url = f"{EXPECTED_REPO_URL}/releases/download/v{cargo_version}/{filename}"
+                if ident != url:
+                    pkg_errors.append(f"{prefix}.identifier must match the native bundle URL {url}")
+                if "runtimeHint" in pkg or "packageArguments" in pkg:
+                    pkg_errors.append(f"{prefix}: native MCPB launch settings belong in manifest.json")
             transport = pkg.get("transport")
             if not isinstance(transport, dict) or transport.get("type") != "stdio":
                 pkg_errors.append(f"{prefix}.transport.type must be 'stdio', got {transport!r}")
@@ -250,9 +295,51 @@ def check_repo(repo_root: Path) -> dict[str, object]:
         else "; ".join(pkg_errors),
     )
 
+    native = repo_root / "packaging/mcpb/manifest.json"
+    try:
+        manifest = json.loads(native.read_bytes())
+        if not isinstance(manifest, dict) or manifest.get("version") != cargo_version:
+            raise ValueError("native MCPB manifest version mismatch")
+        record("mcpb-version", True, cargo_version)
+    except (OSError, ValueError) as exc:
+        record("mcpb-version", False, str(exc))
+    else:
+        server = manifest.get("server")
+        config = manifest.get("user_config")
+        directory = config.get("data_dir") if isinstance(config, dict) else None
+        launch_ok = (
+            isinstance(server, dict) and server.get("type") == "binary"
+            and server.get("entry_point") == "server/norma"
+            and server.get("mcp_config") == {
+                "command": "${__dirname}/server/norma",
+                "args": ["--data-dir", "${user_config.data_dir}", "mcp"],
+            }
+            and isinstance(directory, dict) and directory.get("type") == "directory"
+            and directory.get("required") is True and "default" not in directory
+        )
+        record("mcpb-launch", launch_ok, "expected native stdio server and required private directory")
+
+    if bundle is not None:
+        try:
+            digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+            matches = any(
+                isinstance(pkg, dict) and pkg.get("registryType") == "mcpb"
+                and pkg.get("fileSha256") == digest
+                and pkg.get("identifier") == f"{EXPECTED_REPO_URL}/releases/download/v{cargo_version}/{bundle.name}"
+                for pkg in (packages if isinstance(packages, list) else [])
+            )
+            if not matches:
+                raise ValueError("bundle name or digest differs from server.json")
+            check_bundle_contents(bundle, repo_root, digest)
+            record("mcpb-artifact", True, f"{bundle.name} sha256={digest}")
+        except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
+            record("mcpb-artifact", False, str(exc))
+
     # 9. Hygiene scan across server.json and README.md (no placeholders, secrets, or private paths).
     hygiene_errors: list[str] = []
     scan_targets = [manifest_path]
+    if native.is_file():
+        scan_targets.append(native)
     readme_path = repo_root / "packaging" / "mcp-registry" / "README.md"
     if readme_path.is_file():
         scan_targets.append(readme_path)
@@ -263,7 +350,7 @@ def check_repo(repo_root: Path) -> dict[str, object]:
         for label, pattern in FORBIDDEN_PATTERNS:
             m = pattern.search(text)
             if m:
-                hygiene_errors.append(f"{rel}: matched forbidden {label} ({m.group(0)!r})")
+                hygiene_errors.append(f"{rel}: matched forbidden {label}")
 
     record(
         "hygiene-privacy",
@@ -296,9 +383,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+    parser.add_argument("--bundle", type=Path, help="Verify the exact native .mcpb name and digest.")
     args = parser.parse_args(argv)
 
-    result = check_repo(args.repo.resolve())
+    result = check_repo(args.repo.resolve(), args.bundle)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=False))
     else:

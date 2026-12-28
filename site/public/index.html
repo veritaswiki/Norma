@@ -766,9 +766,9 @@
         <div class="intro">
           <a
             class="eyebrow"
-            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
-            data-zh="Linux 预览版 · v0.4.3"
-            >Linux preview · v0.4.3</a
+            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
+            data-zh="Linux 与 macOS 预览版 · v0.4.4"
+            >Linux &amp; macOS preview · v0.4.4</a
           >
           <h1>
             <span data-zh="让智能体记住">Agent memory</span><br /><span
@@ -791,9 +791,9 @@
           </div>
           <div
             class="platform"
-            data-zh="Linux x86-64 · 无需编译 · 无需 API 密钥"
+            data-zh="Linux x86-64 与苹果芯片 Mac · 无需编译或 API 密钥"
           >
-            Linux x86-64 · No build · No API key
+            Linux x86-64 &amp; Apple Silicon · No build or API key
           </div>
         </div>
         <div class="lab">
@@ -879,36 +879,52 @@
           <small data-zh="01 / 快速试用">01 / Quick start</small>
           <h2 data-zh="试跑临时库">Try it locally.</h2>
           <p
-            data-zh="在 Bash 中运行。下载并校验固定版本，临时库退出即清理。不需要 root，不修改客户端。"
+            data-zh="Linux 用户可在 Bash 中下载并校验固定版本。退出后清理临时库。无需 root，不修改客户端。Mac 用户请展开下方的苹果芯片版说明。"
           >
-            Run in Bash to download and verify the pinned build. The demo cleans
-            up its temporary store on exit. No root or client changes.
+            On Linux, run this in Bash to download and verify the build.
+            The demo removes its temporary store on exit. No root or client
+            changes. On Mac, open the Apple Silicon instructions below.
           </p>
         </div>
         <div>
           <article>
             <div class="row">
-              <small>Bash · v0.4.3</small
+              <small>Linux x86-64 · Bash · v0.4.4</small
               ><button class="copy" data-zh="复制命令">Copy command</button>
             </div>
             <pre>
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")</pre>
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")</pre>
           </article>
           <p>
             <span
-              data-zh="上方一键命令适用于 Linux x86-64（实测 Debian 13，需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录）。请仅用模拟数据。macOS ARM64（norma-0.4.3-darwin-arm64.pyz）SHA-256：9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7。"
+              data-zh="上方一键命令适用于 Linux x86-64（实测 Debian 13，需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录）。请仅用模拟数据。"
               >Linux x86-64 one-liner above, tested on Debian 13. Requires
               Python 3.9+, glibc 2.39+, libgcc_s, curl, sha256sum, /proc and an
-              executable temp directory. Use synthetic data. macOS ARM64
-              (norma-0.4.3-darwin-arm64.pyz) SHA-256:
-              9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7.</span
+              executable temp directory. Use synthetic data.</span
             >
             <a
-              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
+              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
               data-zh="下载与校验 ↗"
               >Downloads &amp; checksums ↗</a
             >
           </p>
+          <details id="other-downloads">
+            <summary data-zh="macOS 苹果芯片版和 Linux 原生 MCP 包">Apple Silicon and native Linux MCP downloads</summary>
+            <p>
+              <a href="https://github.com/veritaswiki/Norma/blob/main/docs/linux-preview.md#macos"
+                data-zh="macOS 安装说明 ↗">macOS instructions ↗</a>
+              <span data-zh="需要 macOS 13+ 和原生 arm64 的 Python 3.9+。">Use macOS 13+ and native arm64 Python 3.9+.</span>
+            </p>
+            <pre>norma-0.4.4-darwin-arm64.pyz SHA-256
+4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d</pre>
+            <p>
+              <a href="https://github.com/veritaswiki/Norma/blob/main/docs/linux-preview.md#native-mcp-bundle--原生-mcp-包"
+                data-zh="Linux x86-64 原生 MCP 包 ↗">Linux x86-64 native MCP bundle ↗</a>
+              <span data-zh="需要客户端支持原生 MCP 包。请为每个客户端选择独立的私有目录。">Requires native bundle support. Choose a private directory for each client.</span>
+            </p>
+            <pre>norma-0.4.4-linux-x64.mcpb SHA-256
+7f56595275e047b1558912a55ad9828ff0ae09ce2fc4bab9168557b2679ecb23</pre>
+          </details>
         </div>
       </section>
       <section class="band" id="film">
@@ -926,7 +942,7 @@
           </p>
           <p>
             <a
-              href="https://github.com/veritaswiki/Norma/releases/download/v0.4.1/norma-45s.mp4"
+              href="https://github.com/veritaswiki/Norma/releases/download/v0.4.4/norma-45s.mp4"
               data-zh="下载视频 ↓"
               >Download MP4 ↓</a
             >
@@ -958,7 +974,7 @@
             </summary>
             <p>
               <a
-                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.3"
+                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
                 data-zh="下载 .pyz 与 .sha256"
                 >Download the .pyz and .sha256</a
               >
@@ -973,7 +989,7 @@
                 ><button class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
-sha256sum -c norma-0.4.3-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.3-linux-x86_64.pyz --install</pre>
+sha256sum -c norma-0.4.4-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.4-linux-x86_64.pyz --install</pre>
             </article>
           </details>
           <details>
@@ -993,7 +1009,7 @@ sha256sum -c norma-0.4.3-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.3-
                 ><button class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
-python3 norma-0.4.3-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
+python3 norma-0.4.4-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
             </article>
           </details>
           <details>
@@ -1013,14 +1029,14 @@ python3 norma-0.4.3-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-
               </div>
               <pre>
 codex mcp remove norma-preview
-python3 norma-0.4.3-linux-x86_64.pyz --uninstall</pre>
+python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
             </article>
           </details>
         </div>
       </section>
       <section class="band" id="clients">
         <div>
-          <small>04 / Linux x86-64 · v0.4.3</small>
+          <small>04 / Linux x86-64</small>
           <h2 data-zh="客户端实测">Client checks.</h2>
           <p
             data-zh="程序调用实测，不代表模型能自主选择工具。不同客户端默认使用独立库。"
@@ -1037,21 +1053,29 @@ python3 norma-0.4.3-linux-x86_64.pyz --uninstall</pre>
           </p>
         </div>
         <dl>
-          <dt>Codex · Pi · VS Code</dt>
+          <dt>v0.4.4 · Codex</dt>
+          <dd
+            data-zh="调用了全部 7 项工具，重启后可读回模拟记录。另用 MCPB SDK 解包并生成启动命令，复测通过。"
+          >
+            All seven tools worked and a restart preserved the test record.
+            The same checks passed with the launch command generated by the
+            MCPB SDK.
+          </dd>
+          <dt>v0.4.2 · Codex · Pi · VS Code</dt>
           <dd
             data-zh="各自跑通 7/7 工具。依次交接同一临时库，重启后仍能看到 9090 与 7070 的冲突。"
           >
             7/7 tools each. With one client at a time on a temporary store, all
             three retained the 9090 vs 7070 conflict after restart.
           </dd>
-          <dt>Amp · Claude Code</dt>
+          <dt>v0.4.2 · Amp · Claude Code</dt>
           <dd
             data-zh="Amp 发现 7 项工具，Claude Code 连接成功。未验证工具调用。"
           >
             Amp discovered 7 tools. Claude Code connected. Tool calls
             unverified.
           </dd>
-          <dt>Antigravity CLI · Cursor · T3 Code</dt>
+          <dt>v0.4.2 · Antigravity CLI · Cursor · T3 Code</dt>
           <dd
             data-zh="反重力仅确认配置已启用。Cursor 需要登录。T3 尚未验证提供方会话。"
           >

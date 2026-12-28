@@ -1,20 +1,66 @@
-# Linux preview release gates · 发布前检查
+# Linux and macOS preview release checks · 发布前检查
 
-Maintainer checklist. [0.4.3](https://github.com/veritaswiki/Norma/releases/tag/v0.4.3) Linux x86-64 preview bundle is prepared locally, and macOS Apple Silicon (`norma-0.4.3-darwin-arm64.pyz`) is attached with SHA-256 `9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7`. See [installation instructions](linux-preview.md). 0.4.3 Linux x86-64 预览包已完成本地构建准备，macOS Apple Silicon（`norma-0.4.3-darwin-arm64.pyz`）已上传至 Release，SHA-256 为 `9abc056d5720195f030e9be166a6872fa4663bc887e4e86c38015610285d2cf7`。以下为维护者验收清单。
+[Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) · [Installation and recovery](linux-preview.md) · [Native MCP bundle](../packaging/mcp-registry/README.md)
 
 1. Confirm the public source revision and version. Rebuild in two clean directories, compare digests and inspect notices. Check the executable's glibc symbols, architecture and dynamic dependencies. Run the preview tests with Codex in PATH. Test offline as a non-root user without Cargo or a C compiler and with `/proc` mounted. Confirm a broken upgrade preserves the old executable and uninstall preserves real test data.
 2. With separate approval, attach the exact `.pyz`, its `.sha256` and the recording to the fixed GitHub Release. Publish the digest separately. Verify anonymously from a fresh machine **before** offering this command to users. If any bytes change, regenerate the digest and repeat verification. Never reuse a released tag for changed bytes.
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.3-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.3/$f" -o "$f"; echo "c1a8754827f741b04541b51ccc8d782b999380b411dcfad1bc60936b8c337885  $f" | sha256sum -c -; python3 "$f")
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")
 ```
 
 先确认版本、复构摘要、运行库和许可，再用无编译器环境验证失败回退与保留数据。获得发布授权后上传固定版本和实拍，独立公布摘要，匿名验收通过才将上面命令移至用户入口。不要覆盖已发版本。
 
-## Registry requires a separate package · 目录需另行打包
+## Native MCP bundle · 原生 MCP 包
 
-`io.github.veritaswiki/norma` is a candidate only. GitHub lists `veritaswiki` as a user. The maintainer must authenticate as the namespace owner; a missing listing does not reserve the name. The [Registry](https://modelcontextprotocol.io/registry/quickstart) hosts metadata. Neither this Python zipapp nor a plain tarball is a supported server package.
+Build the Linux zipapp and MCPB together with `bash scripts/package-linux.sh`.
+Check that `server/norma` is executable and byte-identical to the zipapp's
+`norma`. Inspect the notices, validate the manifest, then test tool discovery,
+writes and reads across a restart using a private temporary directory.
+Run the [registry checks](../packaging/mcp-registry/README.md) on the selected
+MCPB. Upload each archive with its own SHA-256 file.
 
-Prefer a [native MCPB](https://modelcontextprotocol.io/registry/package-types#mcpb-packages) for a compatible Linux client. Include licenses, a manifest declaring Linux x64, the binary and stdio arguments `--data-dir`, a private absolute store path chosen for this client, and `mcp`. Verify install, restart and removal on the target client before releasing the `.mcpb` on GitHub. Use `registryType: mcpb`, the fixed release URL as `identifier`, the **MCPB's own** `fileSha256` and stdio transport. Run `mcp-publisher validate` on `server.json` before seeking publication approval. No directory submission is required for Codex stdio.
+Linux 两种包应包含同一份可执行文件和许可声明。用临时库验证工具发现、写入和重启读取，
+再逐包核对摘要。GitHub 发布与 MCP 目录上架分开处理。
 
-候选名不代表已取得命名权。由 GitHub 账号持有人验证归属；当前包不能直接上架。优先评估 Linux 原生 MCPB，实测支持该格式的目标客户端后再公开托管，以该包自身的摘要填写元数据并本地校验。注册目录与 Codex 本地接入互不依赖。
+## Apple Silicon · 苹果芯片
+
+`norma-0.4.4-darwin-arm64.pyz` SHA-256 `4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d`
+
+Dispatch the preview workflow for the candidate revision. Require the native
+macOS build, checksum and smoke test to pass before attaching the zipapp
+and its checksum. The default Apple Silicon runner is `macos-26`. Choose
+`macos-15` for another native installation test or if the default image is
+unavailable. Compare clean builds on the same image and toolchain. SDKs can
+change the bytes. Record which image produced the selected archive and put
+its digest in both READMEs and the site. If neither image is available, leave
+that platform pending and preserve prior assets.
+
+Native builds use Rust's bundled Mach-O linker. The packager derives a UUID
+from the stripped executable with the UUID field zeroed, then ad hoc signs
+and verifies the staged copy with `codesign`. The packager leaves prebuilt
+inputs supplied via `--binary` alone. Test the final signed archive on the
+selected runner. A valid ad hoc signature provides no publisher identity.
+
+macOS 包须由原生构建任务完成自测。默认使用 macOS 26，资源不足时可选 macOS 15。
+在同一系统镜像和工具链上对比两次构建，核验后按最终文件同步双语说明和网站。
+
+## Stage files for review · 暂存待审核文件
+
+Use **Preview Release Artifacts (Manual)** on the release branch. The default
+run builds both platforms and keeps the results as Actions artifacts. Choose
+one platform to test or retry it separately. The optional `stage_draft` input
+requires the repository owner, `run_smoke_test`, and an existing draft whose
+version and target match the selected revision. It verifies a clean rebuild
+before uploading. It never overwrites existing assets or publishes a release.
+
+Run `python3 -B scripts/check-release-parity.py --artifacts-dir target --json`
+with both zipapps and their checksum files in `target/`.
+Download the staged files and verify each checksum, including the MCPB digest
+against `server.json`. Use those exact digests for the docs and release notes.
+Different compilers, linkers or system libraries may yield different binaries.
+If only documentation and checksums change, confirm that build inputs still
+match the tested revision. If packaging or code changes, rebuild before tagging.
+
+默认任务只生成构建产物。仓库所有者可显式开启暂存，把通过自测和重复构建比对的
+文件上传到同一分支的发布草稿。重新下载核对后，再更新各入口的摘要并发布。

@@ -243,7 +243,7 @@ impl ToJson for TruthDecayTiming {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TruthDecayReport {
     pub benchmark: String,
     pub seed: String,
@@ -256,6 +256,18 @@ pub struct TruthDecayReport {
     pub echo_chamber: EchoChamberMetric,
     pub file_digest_drift: FileDigestDriftMetric,
     pub reproducibility_latency: ReproducibilityLatencyMetric,
+}
+
+impl std::fmt::Debug for TruthDecayReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TruthDecayReport")
+            .field("all_passed", &self.all_passed)
+            .field("slot_supersession", &self.slot_supersession.passed)
+            .field("contested_fork", &self.contested_fork.passed)
+            .field("echo_chamber", &self.echo_chamber.passed)
+            .field("file_digest_drift", &self.file_digest_drift.passed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ToJson for TruthDecayReport {
@@ -279,7 +291,7 @@ impl ToJson for TruthDecayReport {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct CanonicalProofSnapshot {
     pub(super) seed: u64,
     pub(super) slot_supersession: SlotSupersessionMetric,

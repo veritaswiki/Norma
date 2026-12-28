@@ -11,12 +11,22 @@ use norma_store::{DurabilityMode, StoreConfig};
 
 use crate::error::CliError;
 
-#[derive(Debug)]
 pub struct Cli {
     pub data_dir: Option<PathBuf>,
     pub durability: CliDurability,
     pub strict_reject_secrets: bool,
     pub command: Command,
+}
+
+// Arguments can contain raw queries, evidence, and local paths before redaction.
+impl fmt::Debug for Cli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cli")
+            .field("durability", &self.durability)
+            .field("strict_reject_secrets", &self.strict_reject_secrets)
+            .field("command", &self.command)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +110,6 @@ pub enum ImportFormat {
     Jsonl,
 }
 
-#[derive(Debug)]
 pub enum Command {
     Serve(ServeArgs),
     Mcp(McpArgs),
@@ -119,6 +128,31 @@ pub enum Command {
     Import(ImportArgs),
     IngestSessions(IngestSessionsArgs),
     Compact(CompactArgs),
+}
+
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Serve(args) => return f.debug_tuple("Serve").field(args).finish(),
+            Self::Mcp(_) => "Mcp",
+            Self::Compile(_) => "Compile",
+            Self::Recall(_) => "Recall",
+            Self::Explain(_) => "Explain",
+            Self::Diagnose(_) => "Diagnose",
+            Self::Assert(_) => "Assert",
+            Self::Transition(_) => "Transition",
+            Self::FeedbackNote(_) => "FeedbackNote",
+            Self::Deref(_) => "Deref",
+            Self::Inspect(_) => "Inspect",
+            Self::Doctor(_) => "Doctor",
+            Self::Bench(_) => "Bench",
+            Self::Export(_) => "Export",
+            Self::Import(_) => "Import",
+            Self::IngestSessions(_) => "IngestSessions",
+            Self::Compact(_) => "Compact",
+        };
+        f.debug_tuple(name).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -173,10 +207,10 @@ pub struct ServeArgs {
 impl fmt::Debug for ServeArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServeArgs")
-            .field("uds", &self.uds)
-            .field("uds_upstream", &self.uds_upstream)
-            .field("bind", &self.bind)
-            .field("allowed_hosts", &self.allowed_hosts)
+            .field("has_uds", &self.uds.is_some())
+            .field("has_uds_upstream", &self.uds_upstream.is_some())
+            .field("has_bind", &self.bind.is_some())
+            .field("allowed_host_count", &self.allowed_hosts.len())
             .field(
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
