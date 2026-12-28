@@ -116,8 +116,13 @@ if [[ -z "$BINARY_PATH" ]]; then
   export RUSTFLAGS="--remap-path-prefix=$PWD=/norma --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
   export CFLAGS="-ffile-prefix-map=$PWD=/norma"
 
-  NORMA_DISTRIBUTION=1 cargo build --release --locked --target "$RUST_TARGET" -p norma-cli
+  # Keep archive timestamps and the linker's build UUID out of the stripped
+  # preview. The arm64 executable still needs a valid platform signature.
+  export ZERO_AR_DATE=1
+  NORMA_DISTRIBUTION=1 cargo rustc --release --locked --target "$RUST_TARGET" \
+    -p norma-cli --bin norma -- -C link-arg=-Wl,-no_uuid
   BINARY_PATH="$CARGO_TARGET_DIR/$RUST_TARGET/release/norma"
+  codesign --verify --strict "$BINARY_PATH"
 
   if [[ -z "$DEPS_PATH" ]]; then
     DEPS_PATH="$CARGO_TARGET_DIR/dependencies-darwin-arm64.txt"

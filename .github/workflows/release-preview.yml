@@ -137,6 +137,12 @@ jobs:
                          if name not in first.namelist() or name not in second.namelist()
                          or first.read(name) != second.read(name)]
               print("::error::Clean rebuild differs in " + (", ".join(changed) or "ZIP metadata"))
+              if "norma" in changed and "norma" in first.namelist() and "norma" in second.namelist():
+                  a, b = first.read("norma"), second.read("norma")
+                  offsets = (i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1])
+                  start = next(offsets, min(len(a), len(b)))
+                  count = sum(x != y for x, y in zip(a, b)) + abs(len(a) - len(b))
+                  print(f"::error::Executable sizes {len(a)}, {len(b)}. First change at {start:#x}, {count} bytes differ.")
           PY
             exit 1
           fi
