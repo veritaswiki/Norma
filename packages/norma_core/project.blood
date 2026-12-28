@@ -1,0 +1,76 @@
+namespace norma_core
+
+@derive(Eq)
+pub struct ContestedNotice {
+    pub slot: str
+    pub conflict_id: str
+    pub count: u64
+    pub tips: Vec<Claim>
+}
+
+@derive(Eq)
+pub struct RankedClaim {
+    pub claim: Claim
+    pub score_milli: u64
+    pub channels: Vec<str>
+    pub blobs: Vec<BlobMeta>
+}
+
+@derive(Eq)
+pub struct ProjectInput {
+    pub space: str
+    pub target_scope: Scope
+    pub head_seq: u64
+    pub budget_tokens: u32 = DEFAULT_BUDGET_TOKENS
+    pub known_prefix_hash: Option<str> = .None
+    pub reveal_contested: bool = false
+    pub truth_table: Vec<Claim> = []
+    pub ranked_delta: Vec<RankedClaim> = []
+    pub contested: Vec<ContestedNotice> = []
+}
+
+@derive(Eq)
+pub struct ProjectedContext {
+    pub prefix_hash: str
+    pub prefix_unchanged: bool
+    pub prefix_block: str
+    pub handles_block: str
+    pub delta_block: str
+    pub full_text: str
+    pub tokens_used: u32
+    pub tokens_budget: u32
+    pub emitted_claim_ids: Vec<str>
+    pub emitted_blobs: Vec<str>
+    pub overflow_handles: Vec<str>
+    pub incomplete: bool
+}
+
+pub fn format_claim_line(claim: Claim) -> str { "" }
+
+pub fn format_conflict_line(notice: ContestedNotice, reveal: bool) -> str {
+    if reveal {
+        "[!CONFLICT slot=${notice.slot}] => PROBE_REQUIRED"
+    } else {
+        "[!CONFLICT slot=${notice.slot} status=CONTESTED count=${notice.count} => ARBITRATION_REQUIRED]"
+    }
+}
+
+pub fn format_blob_handle(blob: BlobMeta) -> str { "" }
+
+pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
+    let empty_hash = compute_blob_id(b"")
+    ProjectedContext {
+        prefix_hash: empty_hash,
+        prefix_unchanged: false,
+        prefix_block: "",
+        handles_block: "",
+        delta_block: "[SCOPED_DELTA]\n[/SCOPED_DELTA]",
+        full_text: "[SCOPED_DELTA]\n[/SCOPED_DELTA]",
+        tokens_used: 8u32,
+        tokens_budget: input.budget_tokens,
+        emitted_claim_ids: [],
+        emitted_blobs: [],
+        overflow_handles: [],
+        incomplete: false,
+    }
+}

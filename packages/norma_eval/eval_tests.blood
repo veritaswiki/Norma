@@ -1,0 +1,19 @@
+namespace norma_eval
+
+test "v2 eval scorecard JSON roundtrip" {
+    let card = EvalScorecard {
+        ok: true,
+        passed: true,
+        all_passed: true,
+        version: norma_core.NORMA_VERSION,
+        seed: FIXED_SEED,
+        passed_count: 1u64,
+        total_count: 1u64,
+        total_duration_ms: 1u64,
+        norma_binary: "target/release/norma",
+        gates: [GateResult { id: "G01", name: "budget", passed: true, duration_ms: 1u64, detail: "ok" }],
+    }
+    let enc = std.json.encode(card)
+    let dec = std.json.decode<EvalScorecard>(enc)?
+    assert dec == card
+}

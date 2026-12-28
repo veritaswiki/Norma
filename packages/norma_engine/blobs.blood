@@ -1,4 +1,0 @@
-namespace norma_engine
-
-// Content-addressed zstd blob pack implementation (owned by Wave 3 W2: engine-impl)
-priv const BLOB_MAGIC: str = "BLB1"

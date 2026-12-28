@@ -14,6 +14,7 @@ pub fn main() -> u8 {
         }
         let _ = run_truth_decay_benchmark(FIXED_SEED)
         let _ = run_gates([], FIXED_SEED, "")
+        let _ = run_crash_sweep_summary()
         0u8
     }
 }

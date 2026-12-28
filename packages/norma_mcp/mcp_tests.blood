@@ -1,0 +1,12 @@
+namespace norma_mcp
+
+test "v2 MCP tool arg structs derive JsonSchema cleanly" {
+    let _ = MemClaimArgs.json_schema()
+    let _ = MemProjectArgs.json_schema()
+    let _ = MemDerefArgs.json_schema()
+    let _ = MemInspectArgs.json_schema()
+    assert TOOL_MEM_CLAIM == "mem_claim"
+    assert TOOL_MEM_PROJECT == "mem_project"
+    assert TOOL_MEM_DEREF == "mem_deref"
+    assert TOOL_MEM_INSPECT == "mem_inspect"
+}

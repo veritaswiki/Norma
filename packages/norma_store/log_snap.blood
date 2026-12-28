@@ -1,0 +1,18 @@
+namespace norma_store
+
+@derive(Eq, Show, std.Json)
+pub struct StoreStats {
+    pub head_seq: u64
+    pub log_bytes: u64
+    pub snap_bytes: u64
+    pub blob_bytes: u64
+    pub total_claims: u64
+    pub total_blobs: u64
+    pub spaces_count: u64
+    pub root_hash_hex: str
+}
+
+// Hash-chained norma.log + zstd norma.snap + content-addressed norma.blobs (owned by v2-store)
+priv const LOG_MAGIC: str = "NLOG"
+priv const SNAP_MAGIC: str = "NSNP"
+priv const BLOB_MAGIC: str = "BLB1"

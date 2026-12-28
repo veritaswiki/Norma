@@ -2,7 +2,6 @@ Workspace {
     toolchain: "0.0.26"
     members: [
         "packages/norma_core"
-        "packages/norma_engine"
         "packages/norma_store"
         "packages/norma_mcp"
         "packages/norma_cli"

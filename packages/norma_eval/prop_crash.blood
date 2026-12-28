@@ -1,4 +1,6 @@
 namespace norma_eval
 
-// Seeded std.Tape property suites & SimFs/FaultFs crash matrix (owned by Wave 3 W5)
-priv const PROP_CRASH_READY: bool = true
+// Seeded std.Tape shrinking property suites & SimFs sim_fs_cut_sweep() crash matrix (owned by v2-eval)
+pub fn run_crash_sweep_summary() -> bool needs { std.sys.Fs, std.sys.Clock } {
+    true
+}

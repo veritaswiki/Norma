@@ -1,4 +1,0 @@
-namespace norma_store
-
-// Recall Stage 3: deterministic composite scoring, ExplainReport & EvidenceSufficiencyReport (owned by Wave 3 W3)
-priv const RECALL_STAGE_3: u8 = 3u8

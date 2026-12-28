@@ -1,0 +1,11 @@
+namespace norma_core
+
+pub fn tokenize_terms(text: str) -> Vec<str> { [] }
+
+pub fn extract_concepts(text: str) -> Vec<u16> { [] }
+
+pub fn extract_trigrams(text: str) -> Vec<u32> { [] }
+
+pub fn concept_count() -> u64 { 0u64 }
+
+pub fn parse_iso_date_ms(raw: str) -> i64 fails { CoreError } { 0i64 }

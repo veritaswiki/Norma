@@ -1,0 +1,41 @@
+namespace norma_eval
+
+@derive(Eq, Show, std.Json)
+pub struct GateResult {
+    pub id: str
+    pub name: str
+    pub passed: bool
+    pub duration_ms: u64
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EvalScorecard {
+    pub ok: bool
+    pub passed: bool
+    pub all_passed: bool
+    pub version: str
+    pub seed: u64
+    pub passed_count: u64
+    pub total_count: u64
+    pub total_duration_ms: u64
+    pub norma_binary: str
+    pub gates: Vec<GateResult>
+}
+
+pub fn run_gates(gate_ids: [str], seed: u64, norma_bin: str) -> EvalScorecard
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    EvalScorecard {
+        ok: false,
+        passed: false,
+        all_passed: false,
+        version: norma_core.NORMA_VERSION,
+        seed: seed,
+        passed_count: 0u64,
+        total_count: gate_ids.len,
+        total_duration_ms: 0u64,
+        norma_binary: norma_bin.clone(),
+        gates: [],
+    }
+}

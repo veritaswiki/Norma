@@ -1,4 +1,0 @@
-namespace norma_store
-
-// Recall Stage 4: single-pass norma_core.compile, frame lease cache, auto_deref_blobs (owned by Wave 3 W3)
-priv const RECALL_STAGE_4: u8 = 4u8

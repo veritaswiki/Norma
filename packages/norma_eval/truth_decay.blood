@@ -1,5 +1,25 @@
 namespace norma_eval
 
+pub const FIXED_SEED: u64 = 0x4E4F_524D_415F_3230u64
+pub const FIXED_BASE_MS: i64 = 1_750_000_000_000i64
+
+@derive(Eq, Show, std.Json)
+pub struct TruthDecayReport {
+    pub ok: bool
+    pub passed: bool
+    pub version: str
+    pub seed: u64
+    pub supersession_ok: bool
+    pub contested_forks_ok: bool
+    pub anti_laundering_ok: bool
+    pub file_anchor_drift_ok: bool
+    pub crdt_sync_ok: bool
+    pub deterministic_repro_ok: bool
+    pub proof_hash: str
+    pub latency_p50_us: u64
+    pub latency_p99_us: u64
+}
+
 pub fn run_truth_decay_benchmark(seed: u64) -> TruthDecayReport
     needs { std.sys.Fs, std.sys.Clock }
 {
@@ -12,6 +32,7 @@ pub fn run_truth_decay_benchmark(seed: u64) -> TruthDecayReport
         contested_forks_ok: false,
         anti_laundering_ok: false,
         file_anchor_drift_ok: false,
+        crdt_sync_ok: false,
         deterministic_repro_ok: false,
         proof_hash: "",
         latency_p50_us: 0u64,

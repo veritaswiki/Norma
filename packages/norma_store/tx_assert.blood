@@ -1,4 +1,0 @@
-namespace norma_store
-
-// Epistemic assert / assert_batch / causal supersession / ContestedFork (owned by Wave 3 W3: store-impl)
-priv const TX_ASSERT_READY: bool = true

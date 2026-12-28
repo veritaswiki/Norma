@@ -1,5 +1,8 @@
 namespace norma_mcp
 
+pub const MAX_REQUEST_BODY_BYTES: u64 = 262_144u64
+pub const MAX_JSONRPC_BATCH_SIZE: u64 = 32u64
+
 pub fn serve_stdio(mut s: McpSession)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
 {}

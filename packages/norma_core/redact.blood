@@ -1,15 +1,5 @@
 namespace norma_core
 
-@derive(Copy, Eq, Show, std.Json)
-@std.Json(rename_all: "snake_case")
-pub enum RedactMode { Redact, StrictReject }
-
-@derive(Eq, Show, std.Json)
-pub struct RedactHit {
-    pub rule_id: str
-    pub count: u64
-}
-
 pub struct Redactor {
     priv _ready: bool = true
 }
@@ -26,12 +16,12 @@ pub fn Redactor.redact_text(
     (text.clone(), [])
 }
 
-pub fn Redactor.redact_atom_kind(
+pub fn Redactor.redact_payload(
     r: Redactor,
-    kind: AtomKind,
+    payload: Payload,
     mode: RedactMode,
-) -> (AtomKind, Vec<RedactHit>) fails { CoreError } {
-    (kind.clone(), [])
+) -> (Payload, Vec<RedactHit>) fails { CoreError } {
+    (payload.clone(), [])
 }
 
 pub fn Redactor.self_test(r: Redactor) -> bool {

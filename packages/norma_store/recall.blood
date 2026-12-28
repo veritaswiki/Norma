@@ -1,0 +1,87 @@
+namespace norma_store
+
+@derive(Eq, std.Json)
+pub struct QueryHit {
+    pub claim: norma_core.Claim
+    pub line: str
+    pub score_milli: u64
+    pub channels: Vec<str>
+    pub blobs: Vec<norma_core.BlobMeta>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConflictSummary {
+    pub slot: str
+    pub conflict_id: str
+    pub tip_count: u64
+    pub tip_ids: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExplainCandidate {
+    pub claim_id: str
+    pub slot: str
+    pub score_milli: u64
+    pub selected: bool
+    pub reason: str
+    pub channels: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExplainReport {
+    pub space: str
+    pub total_candidates: u64
+    pub selected: Vec<ExplainCandidate>
+    pub excluded: Vec<ExplainCandidate>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EvidenceReport {
+    pub sufficient: bool
+    pub contested_count: u64
+    pub drifted_count: u64
+    pub coverage_gaps: Vec<str>
+    pub unexpanded_blobs: Vec<str>
+    pub arbitration_slots: Vec<ConflictSummary>
+}
+
+@derive(Eq, Show)
+pub struct ProjectRequest {
+    pub space: str = "default"
+    pub session: str = "default"
+    pub target_scope: norma_core.Scope = norma_core.Scope.global()
+    pub query: str = ""
+    pub active_entities: Vec<str> = []
+    pub max_tokens: u32 = norma_core.DEFAULT_BUDGET_TOKENS
+    pub limit: u64 = 12u64
+    pub known_prefix_hash: Option<str> = .None
+    pub include_tentative: bool = false
+    pub check_anchors: bool = false
+    pub workspace_dir: Option<str> = .None
+    pub reveal_contested: bool = false
+    pub include_evidence: bool = false
+    pub explain: bool = false
+    pub now_ms: Option<i64> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct ProjectResponse {
+    pub space: str
+    pub head_seq: u64
+    pub prefix_hash: str
+    pub prefix_unchanged: bool
+    pub tokens_used: u32
+    pub tokens_budget: u32
+    pub full_text: str
+    pub prefix_block: str
+    pub handles_block: str
+    pub delta_block: str
+    pub hits: Vec<QueryHit>
+    pub conflicts: Vec<ConflictSummary>
+    pub emitted_blobs: Vec<str>
+    pub overflow_handles: Vec<str>
+    @std.Json(omit_empty: true)
+    pub evidence: Option<EvidenceReport> = .None
+    @std.Json(omit_empty: true)
+    pub explanation: Option<ExplainReport> = .None
+}

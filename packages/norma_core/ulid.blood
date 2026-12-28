@@ -1,6 +1,0 @@
-namespace norma_core
-
-pub fn new_ulid(now_ms: i64, entropy_hi: u16, entropy_lo: u64) -> str {
-    let _ = (now_ms, entropy_hi, entropy_lo)
-    "00000000000000000000000000"
-}

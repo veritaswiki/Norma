@@ -1,4 +1,0 @@
-namespace norma_eval
-
-// Effectiveness gates G11-G17 (owned by Wave 3 W5: eval-scripts-impl)
-priv const GATES_EFFECT_READY: bool = true

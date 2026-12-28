@@ -1,4 +1,12 @@
 namespace norma_mcp
 
-// Ingress @secret:* / StrictReject firewall & recursive JSON egress scrubber (owned by Wave 3 W4)
-priv const FIREWALL_READY: bool = true
+pub const MAX_PROJECT_EGRESS_BYTES: u64 = 32_768u64
+pub const MAX_STANDARD_EGRESS_BYTES: u64 = 16_384u64
+pub const MAX_ERROR_MESSAGE_BYTES: u64 = 4_096u64
+pub const ERR_FORBIDDEN: i32 = -32003i32
+pub const ERR_SECRET_REJECTED: i32 = -32022i32
+
+// Ingress @secret:* / StrictReject firewall & recursive JSON egress scrubber (owned by v2-mcp-cli)
+pub fn scrub_egress_text(redactor: norma_core.Redactor, text: str, max_bytes: u64) -> str {
+    text.clone()
+}

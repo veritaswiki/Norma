@@ -1,0 +1,17 @@
+namespace norma_store
+
+test "ReadOnlyFs blocks writes under MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ro-test")?
+        let blocked = provide { ReadOnlyFs } {
+            try {
+                std.sys.Fs.write("/ro-test/x.bin", [1u8])?
+                false
+            } catch {
+                std.sys.IoError { kind: .Denied, .. } => true
+                std.sys.IoError { .. } => false
+            }
+        }
+        assert blocked
+    }
+}

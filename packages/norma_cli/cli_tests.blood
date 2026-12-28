@@ -1,0 +1,10 @@
+namespace norma_cli
+
+test "v2 CLI --version emits exact norma 2.0.0" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let rc = run_cli_args(["--version"])
+        assert rc == EXIT_OK
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "norma 2.0.0\n"
+    }
+}

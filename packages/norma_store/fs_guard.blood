@@ -1,4 +1,4 @@
-namespace norma_engine
+namespace norma_store
 
 priv fn is_readonly_open(how: std.sys.OpenHow) -> bool {
     match how {
@@ -18,6 +18,7 @@ priv fn is_readonly_flock(how: std.os.FlockMode) -> bool {
     }
 }
 
+// Structural zero-mutation Fs guard for read-only CLI & MCP queries.
 pub layer ReadOnlyFs: std.sys.Fs needs { std.sys.Fs } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
     fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
@@ -137,10 +138,10 @@ pub layer FaultFs(spec: FaultSpec): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-pub fn check_dir_security(data_dir: str) needs { std.sys.Fs } fails { EngineError } {}
+pub fn check_dir_security(data_dir: str) needs { std.sys.Fs } fails { StoreError } {}
 
 pub fn hash_file_anchor(path: str, workspace_dir: Option<str>) -> str
-    needs { std.sys.Fs } fails { EngineError }
+    needs { std.sys.Fs } fails { StoreError }
 {
     std.enc.hex_32(std.hash.blake3(b""))
 }

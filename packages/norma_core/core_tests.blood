@@ -9,32 +9,30 @@ priv fn zero_alloc_token_counter_check(a: [u8], b: [u8]) -> u32 {
     TokenCounter.merge(ca, cb).tokens()
 }
 
-test "AtomValue and AtomRef exact wire JSON parity" {
-    let kind = AtomKind.State {
-        subject: "svc:api",
-        slot: "port",
-        cardinality: .Single,
-        value: AtomValue.Literal("9090"),
+test "v2 Claim JSON roundtrip and redacted Show" {
+    let p = Payload.Fact { value: "9090", value_type: .Text, cardinality: .Single }
+    let c = Claim {
+        id: "c3:0123456789abcdef0123456789abcdef",
+        seq: 1u64,
+        space: "default",
+        scope: Scope.global(),
+        slot: "svc:api.port",
+        payload: p,
+        payload_hash: compute_payload_hash(Payload.Fact { value: "9090", value_type: .Text, cardinality: .Single }),
+        trust: .Verified,
+        session: "s1",
+        evidence: "tool:check",
+        created_ms: 1_750_000_000_000i64,
     }
-    let enc = std.json.encode(kind)
-    assert enc == "{\"state\":{\"subject\":\"svc:api\",\"slot\":\"port\",\"cardinality\":\"single\",\"value\":{\"literal\":\"9090\"}}}"
-    let dec = std.json.decode<AtomKind>(enc)?
-    assert dec == kind
-
-    let tup = AtomValue.Tuple([AtomValue.Int(7i64), AtomValue.Bool(true), AtomValue.BlobRef("b3:abcd")])
-    let t_enc = std.json.encode(tup)
-    assert t_enc == "{\"tuple\":[{\"int\":7},{\"bool\":true},{\"blob_ref\":\"b3:abcd\"}]}"
-    let t_dec = std.json.decode<AtomValue>(t_enc)?
-    assert t_dec == tup
-
-    let r = AtomRef { atom_id: "01J00000000000000000000001", rev: 3u64 }
-    let r_enc = std.json.encode(r)
-    assert r_enc == "[\"01J00000000000000000000001\",3]"
-    let r_dec = std.json.decode<AtomRef>(r_enc)?
-    assert r_dec == r
+    let enc = std.json.encode(c)
+    let dec = std.json.decode<Claim>(enc)?
+    assert dec == c
+    let shown = std.text.show(c)
+    assert !shown.contains("9090")
+    assert shown.contains("svc:api.port")
 }
 
-test "TokenCounter associative merge across punctuation boundaries (zero alloc)" {
+test "v2 TokenCounter associative zero-alloc merge" {
     let full = estimate_tokens_bytes(b"svc:api..port==9090")
     let split = zero_alloc_token_counter_check(b"svc:api.", b".port==9090")
     assert full == split

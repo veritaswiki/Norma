@@ -1,4 +1,0 @@
-namespace norma_engine
-
-// RadixMap symbol/prefix index, CsrUnGraph/CsrDiGraph links & O(1) atom_events index (owned by Wave 3 W2)
-priv const GRAPH_IDX_VERSION: u16 = 1u16

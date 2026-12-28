@@ -1,0 +1,126 @@
+namespace norma_mcp
+
+pub const MCP_PROTOCOL_VERSION: str = "2025-03-26"
+
+// Pure v2 4-tool SSOT constants (flat Draft 2020-12 JSON Schema, ~450 prompt tokens total)
+pub const TOOL_MEM_CLAIM: str = "mem_claim"
+pub const TOOL_MEM_PROJECT: str = "mem_project"
+pub const TOOL_MEM_DEREF: str = "mem_deref"
+pub const TOOL_MEM_INSPECT: str = "mem_inspect"
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MemClaimArgs {
+    pub space: str = "default"
+    pub slot: str
+    pub kind: str = "fact"
+    pub value: Option<std.json.Value> = .None
+    pub value_type: Option<str> = .None
+    pub cardinality: Option<str> = .None
+    pub forbid: bool = false
+    pub rule: Option<str> = .None
+    pub redirect: Option<str> = .None
+    pub pin: bool = false
+    pub triggers: Vec<str> = []
+    pub steps: Vec<str> = []
+    pub expect: Option<str> = .None
+    pub blob_data: Option<str> = .None
+    pub blob_kind: Option<str> = .None
+    pub hint: Option<str> = .None
+    pub reason: Option<str> = .None
+    pub trust: Option<str> = .None
+    pub session: Option<str> = .None
+    pub evidence: str = ""
+    pub causes: Vec<str> = []
+    pub read_cut_seq: Option<u64> = .None
+    pub anchor_file: Option<str> = .None
+    pub anchor_digest: Option<str> = .None
+    pub lease_seconds: Option<u64> = .None
+    pub override_stale: bool = false
+    pub workspace: Option<str> = .None
+    pub repo: Option<str> = .None
+    pub task: Option<str> = .None
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MemProjectArgs {
+    pub space: str = "default"
+    pub query: str = ""
+    pub active_entities: Vec<str> = []
+    pub max_tokens: u32 = norma_core.DEFAULT_BUDGET_TOKENS
+    pub limit: u64 = 12u64
+    pub known_prefix_hash: Option<str> = .None
+    pub include_tentative: bool = false
+    pub check_anchors: bool = false
+    pub workspace_dir: Option<str> = .None
+    pub reveal_contested: bool = false
+    pub include_evidence: bool = false
+    pub explain: bool = false
+    pub workspace: Option<str> = .None
+    pub repo: Option<str> = .None
+    pub task: Option<str> = .None
+    pub session: Option<str> = .None
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MemDerefArgs {
+    pub space: Option<str> = .None
+    pub ids: Vec<str> = []
+    pub byte_offset: u64 = 0u64
+    pub byte_limit: u64 = norma_core.MAX_DEREF_BYTES
+    pub include_provenance: bool = false
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MemInspectArgs {
+    pub space: Option<str> = .None
+    pub slot: Option<str> = .None
+    pub list_contested: bool = false
+    pub list_tentative: bool = false
+    pub list_drifted: bool = false
+    pub check_anchors: bool = false
+    pub workspace_dir: Option<str> = .None
+    pub include_doctor: bool = false
+    pub limit: u64 = 50u64
+}
+
+@derive(Eq, Show)
+pub struct McpConfig {
+    pub session: str = "default"
+    pub redact_mode: norma_core.RedactMode = .Redact
+}
+
+pub linear struct McpSession {
+    priv store: norma_store.Store
+    priv cfg: McpConfig
+}
+
+pub fn tool_definitions_json() -> Vec<std.json.Value> { [] }
+
+pub fn verify_flat_schema_hygiene(schema: std.json.Value) -> bool { true }
+
+pub fn McpSession.new(move store: norma_store.Store, cfg: McpConfig) -> McpSession {
+    McpSession { store: move store, cfg: cfg.clone() }
+}
+
+pub fn McpSession.into_store(move s: McpSession) -> norma_store.Store {
+    let McpSession { store, cfg } = move s
+    let _ = cfg
+    move store
+}
+
+pub fn McpSession.close(move s: McpSession) needs { std.sys.Fs } {
+    let McpSession { store, cfg } = move s
+    let _ = cfg
+    norma_store.Store.close(move store)
+}
+
+pub fn McpSession.handle_line_bytes(mut s: McpSession, line: [u8]) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    .None
+}

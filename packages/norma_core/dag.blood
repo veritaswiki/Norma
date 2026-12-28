@@ -1,0 +1,101 @@
+namespace norma_core
+
+@derive(Eq)
+pub struct RealityCheck {
+    pub now_ms: i64
+    pub check_files: bool = false
+    pub intact_files: Map<str, bool> = Map.new()
+}
+
+@derive(Eq)
+pub enum SlotFrontier {
+    Active { tips: Vec<Claim> }
+    Contested { conflict_id: str, tips: Vec<Claim> }
+    Tentative { tips: Vec<Claim> }
+    Drifted { tips: Vec<Claim> }
+    Retracted
+}
+
+@derive(Eq)
+pub struct FoldedSpace {
+    pub space: str
+    pub head_seq: u64
+    pub claims_by_id: Map<str, Claim>
+    pub frontiers: Map<str, SlotFrontier>
+    pub history_by_slot: Map<str, Vec<str>>
+    pub status_by_id: Map<str, DerivedStatus>
+    pub conflict_by_id: Map<str, str>
+    pub drifted_ids: Set<str>
+}
+
+pub fn slot_key(scope: Scope, slot: str) -> str {
+    let sc = scope.canonical_str()
+    "$sc|$slot"
+}
+
+pub fn compute_blob_id(bytes: [u8]) -> str {
+    let hex = std.enc.hex_32(std.hash.blake3(bytes))
+    "b3:$hex"
+}
+
+pub fn compute_payload_hash(payload: Payload) -> str {
+    let enc = std.json.encode(payload)
+    let hex = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(enc)))
+    hex[0..32].clone()
+}
+
+pub fn compute_claim_id(
+    space: str,
+    scope: Scope,
+    slot: str,
+    payload_hash: str,
+    trust: Trust,
+    session: str,
+    causes: [str],
+    anchors: [Anchor],
+    created_ms: i64,
+) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(b"norma.v2.claim\x00")
+    h.update(std.bytes.of_str(space))
+    h.update(b"\x00")
+    h.update(std.bytes.of_str(scope.canonical_str()))
+    h.update(b"\x00")
+    h.update(std.bytes.of_str(slot))
+    h.update(b"\x00")
+    h.update(std.bytes.of_str(payload_hash))
+    let hex = std.enc.hex_32(h.finish())
+    "c3:${hex[0..32]}"
+}
+
+pub fn compute_conflict_id(slot: str, tip_ids: [str]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(b"norma.v2.conflict\x00")
+    h.update(std.bytes.of_str(slot))
+    let hex = std.enc.hex_32(h.finish())
+    hex[0..16].clone()
+}
+
+pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedSpace {
+    FoldedSpace {
+        space: space.clone(),
+        head_seq: 0u64,
+        claims_by_id: Map.new(),
+        frontiers: Map.new(),
+        history_by_slot: Map.new(),
+        status_by_id: Map.new(),
+        conflict_by_id: Map.new(),
+        drifted_ids: Set.new(),
+    }
+}
+
+pub fn check_stale_resurrection(
+    folded: FoldedSpace,
+    scope: Scope,
+    slot: str,
+    payload_hash: str,
+    causes: [str],
+    override_stale: bool,
+) fails { CoreError } {}
+
+pub fn merge_claim_logs(a: [Claim], b: [Claim]) -> Vec<Claim> { [] }

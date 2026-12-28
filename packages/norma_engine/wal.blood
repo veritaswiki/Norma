@@ -1,4 +1,0 @@
-namespace norma_engine
-
-// Single CRC32C+BLAKE3 WALF implementation (owned by Wave 3 W2: engine-impl)
-priv const WAL_MAGIC: str = "WALF"

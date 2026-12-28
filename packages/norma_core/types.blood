@@ -1,45 +1,39 @@
 namespace norma_core
 
-pub const NORMA_VERSION: str = "0.4.4"
-pub const WIRE_FORMAT: str = "NORM/1"
+pub const NORMA_VERSION: str = "2.0.0"
+pub const WIRE_FORMAT: str = "NORM/2"
 pub const MIN_BUDGET_TOKENS: u32 = 64u32
-pub const MAX_BUDGET_TOKENS: u32 = 8192u32
-pub const DEFAULT_BUDGET_TOKENS: u32 = 1500u32
-pub const DEFAULT_PREFIX_RATIO_MILLI: u16 = 450u16
-pub const MAX_PREFIX_RATIO_MILLI: u16 = 800u16
+pub const MAX_BUDGET_TOKENS: u32 = 16_384u32
+pub const DEFAULT_BUDGET_TOKENS: u32 = 2048u32
 pub const MAX_COMPILE_BYTES: u64 = 32_768u64
-pub const MAX_ATOM_TOKENS: u32 = 256u32
-pub const MAX_OPERATOR_STEPS: u64 = 4u64
-pub const MAX_OVERFLOW_ATOM_HANDLES: u64 = 8u64
+pub const MAX_DEREF_BYTES: u64 = 16_384u64
+pub const MAX_CLAIM_TOKENS: u32 = 256u32
+pub const MAX_PROCEDURE_STEPS: u64 = 4u64
 
 @derive(Eq)
 pub enum CoreError {
-    InvalidAtom { reason: str }
-    PinkElephantGuard { target: str }
-    AtomTooLarge { tokens: u32, max_tokens: u32 }
+    InvalidClaim { field: str, reason: str }
+    PinkElephantGuard { slot: str }
+    ClaimTooLarge { tokens: u32, max_tokens: u32 }
     BudgetOutOfRange { tokens: u32 }
-    PrefixRatioOutOfRange { ratio_milli: u16 }
     BudgetTooSmall { min_needed: u32, budget: u32 }
     SecretRejected { rule_id: str }
-    AttributionBlocked { reason: str }
+    StaleResurrectionBlocked { slot: str }
     SelfPromotionBlocked { reason: str }
-    InvalidTransition { from: LifecycleState, to: LifecycleState }
     InvalidDate { reason: str }
 }
 
 impl std.Show for CoreError {
     fn show(x: CoreError, mut s: str) {
         match x {
-            .InvalidAtom { reason } => s.push("invalid atom: $reason")
-            .PinkElephantGuard { target } => s.push("forbid guard requires positive redirect for target '$target'")
-            .AtomTooLarge { tokens, max_tokens } => s.push("atom token length $tokens exceeds max $max_tokens")
+            .InvalidClaim { field, reason } => s.push("invalid $field: $reason")
+            .PinkElephantGuard { slot } => s.push("forbid rule on '$slot' requires a non-empty redirect")
+            .ClaimTooLarge { tokens, max_tokens } => s.push("claim tokens $tokens exceeds max $max_tokens")
             .BudgetOutOfRange { tokens } => s.push("budget $tokens out of range ($MIN_BUDGET_TOKENS..=$MAX_BUDGET_TOKENS)")
-            .PrefixRatioOutOfRange { ratio_milli } => s.push("prefix_ratio_milli $ratio_milli out of range (0..=$MAX_PREFIX_RATIO_MILLI)")
-            .BudgetTooSmall { min_needed, budget } => s.push("budget $budget too small (min needed $min_needed)")
+            .BudgetTooSmall { min_needed, budget } => s.push("budget $budget too small (need $min_needed)")
             .SecretRejected { rule_id } => s.push("secret rejected by rule $rule_id")
-            .AttributionBlocked { reason } => s.push("attribution blocked: $reason")
+            .StaleResurrectionBlocked { slot } => s.push("stale resurrection blocked for slot $slot")
             .SelfPromotionBlocked { reason } => s.push("self-promotion blocked: $reason")
-            .InvalidTransition { from, to } => s.push("invalid lifecycle transition: $from -> $to")
             .InvalidDate { reason } => s.push("invalid date: $reason")
         }
     }
@@ -47,22 +41,11 @@ impl std.Show for CoreError {
 
 @derive(Copy, Eq, Ord, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
-pub enum EpistemicTier {
-    E0Hypothesis
-    E1Corroborated
-    E2Verified
-    E3Axiom
-}
-
-@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.JsonSchema)
-@std.Json(rename_all: "snake_case")
-pub enum LifecycleState {
-    Quarantine
-    Active
-    Drifted
-    Contested
-    Superseded
-    Tombstone
+pub enum Trust {
+    Hypothesis
+    Corroborated
+    Verified
+    Axiom
 }
 
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
@@ -71,56 +54,28 @@ pub enum Cardinality { Single, Set }
 
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
-pub enum GuardPolarity { Require, Forbid }
+pub enum ValueType { Text, Int, Bool, Sym, BlobRef }
 
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
-pub enum WitnessKind {
-    ModelAssertion
-    OutcomeFeedback
-    Corroboration
-    ToolReceipt
-    TestPass
-    CommandExit
-    FileHash
-    PrincipalDirective
-    SystemGc
+pub enum DerivedStatus {
+    Active
+    Tentative
+    Contested
+    Historical
+    Drifted
 }
 
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
-pub enum AttributionVerdict { Attributed, Confounded, NoEntry }
+pub enum BlobKind { Json, Diff, Code, Log, Script, Text }
 
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
-pub enum OutcomeVerdict { VerifiedSuccess, VerifiedFailure, Contradicted }
-
-@derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
-@std.Json(rename_all: "snake_case")
-pub enum OutcomeKind { Hit, Miss, LateDerefRescue, FalseAbstention, StaleConflict }
-
-@derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
-@std.Json(rename_all: "snake_case")
-pub enum BlobKind { Json, UnifiedDiff, CodeSlice, DiagnosticLog, Script, TextUtf8 }
-
-@derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
-@std.Json(rename_all: "snake_case")
-pub enum EventType {
-    Assert
-    Corroborate
-    Promote
-    Quarantine
-    MarkDrifted
-    MarkContested
-    Supersede
-    TombstoneGc
-    BlobPut
-    CreditFeedback
-    AttentionRent
-}
+pub enum RedactMode { Redact, StrictReject }
 
 @derive(Eq, Hash, Show, std.Json, std.JsonSchema)
-pub struct ScopeKey {
+pub struct Scope {
     pub workspace: Option<str> = .None
     pub repo: Option<str> = .None
     pub task: Option<str> = .None
@@ -128,227 +83,44 @@ pub struct ScopeKey {
 }
 
 @derive(Eq, Show, std.Json, std.JsonSchema)
-pub struct CompactStep {
-    pub cmd: str
-    pub expect: Option<str> = .None
-}
-
-@derive(Eq, Show, std.Json, std.JsonSchema)
-pub struct LearningEdge {
-    pub failure_pattern: str
-    pub root_cause: str
-    pub splitter_rule_update: str
-}
-
-// Explicit `impl std.Json for AtomValue` -> {"int":n}, {"bool":b}, {"sym":s}, {"literal":s}, {"tuple":[...]}, {"blob_ref":s}
-@derive(Eq, Show)
-pub enum AtomValue {
-    Int(i64)
-    Bool(bool)
-    Sym(str)
-    Literal(str)
-    Tuple(Vec<AtomValue>)
-    BlobRef(str)
-}
-
-impl std.Json for AtomValue {
-    fn to_json(x: AtomValue, mut out: [u8], mut at: u64) {
-        match x {
-            .Int(n) => {
-                std.json.put(mut out, mut at, "{\"int\":")
-                std.Json.to_json(n, mut out, mut at)
-                std.json.put(mut out, mut at, "}")
-            }
-            .Bool(b) => {
-                std.json.put(mut out, mut at, "{\"bool\":")
-                std.Json.to_json(b, mut out, mut at)
-                std.json.put(mut out, mut at, "}")
-            }
-            .Sym(s) => {
-                std.json.put(mut out, mut at, "{\"sym\":")
-                std.Json.to_json(s, mut out, mut at)
-                std.json.put(mut out, mut at, "}")
-            }
-            .Literal(s) => {
-                std.json.put(mut out, mut at, "{\"literal\":")
-                std.Json.to_json(s, mut out, mut at)
-                std.json.put(mut out, mut at, "}")
-            }
-            .Tuple(items) => {
-                std.json.put(mut out, mut at, "{\"tuple\":")
-                std.Json.to_json(items, mut out, mut at)
-                std.json.put(mut out, mut at, "}")
-            }
-            .BlobRef(b) => {
-                std.json.put(mut out, mut at, "{\"blob_ref\":")
-                std.Json.to_json(b, mut out, mut at)
-                std.json.put(mut out, mut at, "}")
-            }
-        }
-    }
-
-    fn from_json(bytes: [u8], mut at: u64) -> AtomValue fails { std.json.Bad } {
-        std.Json.from_json_at(bytes, mut at, 0u64)?
-    }
-
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AtomValue fails { std.json.Bad } {
-        if depth >= 128u64 {
-            fail std.json.Bad { at: at, expected: "AtomValue depth < 128", found: .Other }
-        }
-        let p = std.json.skip_ws(bytes, at)
-        if p >= bytes.len || bytes[p] != '{' {
-            fail std.json.Bad { at: p, expected: "AtomValue object", found: .Other }
-        }
-        at = std.json.skip_ws(bytes, p + 1u64)
-        let key = std.json.get_str(bytes, mut at)?
-        at = std.json.skip_ws(bytes, at)
-        if at >= bytes.len || bytes[at] != ':' {
-            fail std.json.Bad { at: at, expected: "':'", found: .Other }
-        }
-        at = std.json.skip_ws(bytes, at + 1u64)
-        let val = match key {
-            "int" => AtomValue.Int(std.Json.from_json_at(bytes, mut at, depth + 1u64)?)
-            "bool" => AtomValue.Bool(std.Json.from_json_at(bytes, mut at, depth + 1u64)?)
-            "sym" => AtomValue.Sym(std.Json.from_json_at(bytes, mut at, depth + 1u64)?)
-            "literal" => AtomValue.Literal(std.Json.from_json_at(bytes, mut at, depth + 1u64)?)
-            "tuple" => AtomValue.Tuple(std.Json.from_json_at(bytes, mut at, depth + 1u64)?)
-            "blob_ref" => AtomValue.BlobRef(std.Json.from_json_at(bytes, mut at, depth + 1u64)?)
-            _ => fail std.json.Bad { at: at, expected: "AtomValue tag", found: .Str }
-        }
-        at = std.json.skip_ws(bytes, at)
-        if at >= bytes.len || bytes[at] != '}' {
-            fail std.json.Bad { at: at, expected: "'}'", found: .Other }
-        }
-        at += 1u64
-        val
-    }
-
-    fn absent() -> AtomValue fails { std.json.Bad } {
-        fail std.json.Bad { at: 0u64, expected: "AtomValue", found: .Missing }
-    }
+@std.Json(rename_all: "snake_case")
+pub enum Anchor {
+    FileDigest { path: str, blake3_hex: str }
+    LeaseUntilMs { unix_ms: i64 }
 }
 
 @derive(Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
-pub enum AtomKind {
-    State {
-        subject: str
-        slot: str
-        cardinality: Cardinality
-        value: AtomValue
-    }
-    Operator {
-        domain: str
-        match_terms: Vec<str>
-        steps: Vec<CompactStep>
-        postcondition: str
-    }
-    Guard {
-        target: str
-        polarity: GuardPolarity
-        rule: str
-        redirect: Option<str>
-        hard_pin: bool
-    }
-}
-
-@derive(Eq, Show, std.Json, std.JsonSchema)
-@std.Json(rename_all: "snake_case")
-pub enum Anchor {
-    FileDigest { path: str, blake3_hex: str }
-    VcsRevision { repo: str, oid: str }
-    ProbeHash { probe_key: str, expected_blake3_hex: str }
-    SchemaRev { target: str, rev: u64 }
-    LeaseUntilMs { unix_ms: i64 }
-}
-
-@derive(Copy, Eq, Show, std.Json)
-pub struct CreditStats {
-    pub alpha_milli: u64
-    pub beta_milli: u64
-    pub exposures: u64 = 0u64
-    pub citations: u64 = 0u64
-    pub ghost_exposures: u64 = 0u64
-    pub last_outcome_seq: u64 = 0u64
-}
-
-// Explicit `impl std.Json for AtomRef` -> ["<atom_id>", <rev>]
-@derive(Eq, Show)
-pub struct AtomRef {
-    pub atom_id: str
-    pub rev: u64
-}
-
-impl std.Json for AtomRef {
-    fn to_json(x: AtomRef, mut out: [u8], mut at: u64) {
-        std.json.put(mut out, mut at, "[")
-        std.Json.to_json(x.atom_id, mut out, mut at)
-        std.json.put(mut out, mut at, ",")
-        std.Json.to_json(x.rev, mut out, mut at)
-        std.json.put(mut out, mut at, "]")
-    }
-
-    fn from_json(bytes: [u8], mut at: u64) -> AtomRef fails { std.json.Bad } {
-        std.Json.from_json_at(bytes, mut at, 0u64)?
-    }
-
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AtomRef fails { std.json.Bad } {
-        if depth >= 128u64 {
-            fail std.json.Bad { at: at, expected: "AtomRef depth < 128", found: .Other }
-        }
-        let p = std.json.skip_ws(bytes, at)
-        if p >= bytes.len || bytes[p] != '[' {
-            fail std.json.Bad { at: p, expected: "'['", found: .Other }
-        }
-        at = std.json.skip_ws(bytes, p + 1u64)
-        let atom_id = std.json.get_str(bytes, mut at)?
-        at = std.json.skip_ws(bytes, at)
-        if at >= bytes.len || bytes[at] != ',' {
-            fail std.json.Bad { at: at, expected: "','", found: .Other }
-        }
-        at = std.json.skip_ws(bytes, at + 1u64)
-        let rev: u64 = std.Json.from_json_at(bytes, mut at, depth + 1u64)?
-        at = std.json.skip_ws(bytes, at)
-        if at >= bytes.len || bytes[at] != ']' {
-            fail std.json.Bad { at: at, expected: "']'", found: .Other }
-        }
-        at += 1u64
-        AtomRef { atom_id: atom_id, rev: rev }
-    }
-
-    fn absent() -> AtomRef fails { std.json.Bad } {
-        fail std.json.Bad { at: 0u64, expected: "AtomRef", found: .Missing }
-    }
+pub enum Payload {
+    Fact { value: str, value_type: ValueType, cardinality: Cardinality }
+    Rule { forbid: bool, rule: str, redirect: Option<str>, pin: bool }
+    Procedure { triggers: Vec<str>, steps: Vec<str>, expect: str }
+    Blob { blob_id: str, hint: str }
+    Retract { reason: str }
 }
 
 @derive(Eq, std.Json)
-pub struct Atom {
-    pub atom_id: str
-    pub space_id: str
-    pub revision: u64
-    pub scope: ScopeKey
-    pub kind: AtomKind
-    pub slot_key: Option<str> = .None
-    pub subjects: Vec<str> = []
-    pub body_hash: str
-    pub tier: EpistemicTier
-    pub status: LifecycleState
-    pub origin_seq: u64
-    pub verified_seq: Option<u64> = .None
-    pub superseded_by: Option<str> = .None
-    pub conflict_group: Option<str> = .None
+pub struct Claim {
+    pub id: str
+    pub seq: u64
+    pub space: str
+    pub scope: Scope
+    pub slot: str
+    pub payload: Payload
+    pub payload_hash: str
+    pub trust: Trust
+    pub session: str
+    pub evidence: str = ""
+    pub causes: Vec<str> = []
     pub anchors: Vec<Anchor> = []
-    pub credit: CreditStats
-    pub token_len: u16
-    pub deref_blobs: Vec<str> = []
-    pub created_at_ms: i64
-    pub updated_at_ms: i64
+    pub blobs: Vec<str> = []
+    pub created_ms: i64
 }
 
-impl std.Show for Atom {
-    fn show(a: Atom, mut s: str) {
-        let short = a.short_id()
-        s.push("Atom(id=$short, rev=${a.revision}, tier=${a.tier}, status=${a.status})")
+impl std.Show for Claim {
+    fn show(c: Claim, mut s: str) {
+        let short = c.short_id()
+        s.push("Claim(id=$short, slot=${c.slot}, trust=${c.trust})")
     }
 }
 
@@ -358,68 +130,14 @@ pub struct BlobMeta {
     pub kind: BlobKind
     pub byte_len: u64
     pub est_tokens: u32
-    pub ref_count: u64
-    pub created_seq: u64
     pub hint: str
-    pub created_at_ms: i64
+    pub created_ms: i64
 }
 
-@derive(Eq, std.Json)
-pub struct EventRecord {
-    pub seq: u64
-    pub event_id: str
-    pub space_id: str
-    pub atom_id: str
-    pub event_type: EventType
-    pub actor_harness: str
-    pub actor_session: str
-    pub read_cut_seq: u64
-    pub causal_parents: Vec<u64>
-    pub witness_kind: WitnessKind
-    pub witness_ref: str
-    pub expected_rev: Option<u64> = .None
-    pub resulting_rev: u64
-    pub payload_json: str
-    pub prev_hash: str
-    pub event_hash: str
-    pub hash_version: u8
-    pub payload_digest: str
-    pub created_at_ms: i64
-}
-
-impl std.Show for EventRecord {
-    fn show(e: EventRecord, mut s: str) {
-        let short = if e.atom_id.len() > 8u64 { e.atom_id[0..8].clone() } else { e.atom_id.clone() }
-        s.push("Event(seq=${e.seq}, type=${e.event_type}, atom=$short)")
-    }
-}
-
-@derive(Eq, std.Json)
-pub struct Frame {
-    pub frame_id: str
-    pub space_id: str
-    pub session_id: str
-    pub target_scope: ScopeKey
-    pub epoch_num: u32
-    pub epoch_base_seq: u64
-    pub read_seq: u64
-    pub prefix_hash: str
-    pub pinned_prefix: Vec<AtomRef>
-    pub delta_exposed: Vec<AtomRef>
-    pub budget_tokens: u32
-    pub used_tokens: u32
-    pub created_at_ms: i64
-    pub expires_at_ms: i64
-}
-
-impl std.Show for Frame {
-    fn show(f: Frame, mut s: str) {
-        s.push("Frame(id=${f.frame_id}, epoch=${f.epoch_num}, read_seq=${f.read_seq}, used=${f.used_tokens}/${f.budget_tokens})")
-    }
-}
-
-pub fn ScopeKey.global() -> ScopeKey {
-    ScopeKey {}
+@derive(Eq, Show, std.Json)
+pub struct RedactHit {
+    pub rule_id: str
+    pub count: u64
 }
 
 priv fn opt_str_subsumes(a: Option<str>, b: Option<str>) -> bool {
@@ -432,14 +150,16 @@ priv fn opt_str_subsumes(a: Option<str>, b: Option<str>) -> bool {
     }
 }
 
-pub fn ScopeKey.subsumes(a: ScopeKey, b: ScopeKey) -> bool {
+pub fn Scope.global() -> Scope { Scope {} }
+
+pub fn Scope.subsumes(a: Scope, b: Scope) -> bool {
     opt_str_subsumes(a.workspace, b.workspace)
         && opt_str_subsumes(a.repo, b.repo)
         && opt_str_subsumes(a.task, b.task)
         && opt_str_subsumes(a.session, b.session)
 }
 
-pub fn ScopeKey.specificity(s: ScopeKey) -> u8 {
+pub fn Scope.specificity(s: Scope) -> u8 {
     let n: u8 = 0u8
     if s.workspace.is_some() { n += 1u8 }
     if s.repo.is_some() { n += 1u8 }
@@ -448,73 +168,27 @@ pub fn ScopeKey.specificity(s: ScopeKey) -> u8 {
     n
 }
 
-pub fn ScopeKey.canonical_str(s: ScopeKey) -> str {
-    let _ = s
-    "global"
+pub fn Scope.canonical_str(s: Scope) -> str {
+    let out = ""
+    if s.workspace is .Some(v) { out.push("w:$v/") }
+    if s.repo is .Some(v) { out.push("r:$v/") }
+    if s.task is .Some(v) { out.push("t:$v/") }
+    if s.session is .Some(v) { out.push("s:$v/") }
+    if out.is_empty() { "global" } else { out }
 }
 
-pub fn Atom.short_id(a: Atom) -> str {
-    if a.atom_id.len() >= 8u64 {
-        a.atom_id[0..8].clone()
-    } else {
-        a.atom_id.clone()
-    }
+pub fn Claim.short_id(c: Claim) -> str {
+    if c.id.len() >= 11u64 { c.id[0..11].clone() } else { c.id.clone() }
 }
 
-pub fn Atom.cas_etag(a: Atom) -> str {
-    let h8 = if a.body_hash.len() >= 8u64 { a.body_hash[0..8].clone() } else { a.body_hash.clone() }
-    "v${a.revision}:$h8"
-}
+pub fn validate_payload(slot: str, payload: Payload) fails { CoreError } {}
 
-pub fn validate_atom_kind(kind: AtomKind) fails { CoreError } {
-    let _ = kind
-}
+pub fn extract_entities(slot: str, payload: Payload) -> Vec<str> { [] }
 
-pub fn has_visible_text(s: str) -> bool {
-    !s.trim().is_empty()
-}
+pub fn parse_trust(raw: str) -> Trust fails { CoreError } { .Verified }
 
-pub fn extract_subjects(kind: AtomKind) -> Vec<str> {
-    let _ = kind
-    []
-}
+pub fn parse_cardinality(raw: str) -> Cardinality fails { CoreError } { .Single }
 
-pub fn parse_tier(raw: str) -> EpistemicTier fails { CoreError } {
-    let _ = raw
-    .E0Hypothesis
-}
+pub fn parse_value_type(raw: str) -> ValueType fails { CoreError } { .Text }
 
-pub fn parse_witness(raw: str) -> WitnessKind fails { CoreError } {
-    let _ = raw
-    .ModelAssertion
-}
-
-pub fn parse_blob_kind(raw: str) -> BlobKind fails { CoreError } {
-    let _ = raw
-    .TextUtf8
-}
-
-pub fn parse_verdict(raw: str) -> OutcomeVerdict fails { CoreError } {
-    let _ = raw
-    .VerifiedSuccess
-}
-
-pub fn parse_cardinality(raw: str) -> Cardinality fails { CoreError } {
-    let _ = raw
-    .Single
-}
-
-pub fn parse_polarity(raw: str) -> GuardPolarity fails { CoreError } {
-    let _ = raw
-    .Require
-}
-
-pub fn parse_attribution(raw: str) -> AttributionVerdict fails { CoreError } {
-    let _ = raw
-    .Attributed
-}
-
-pub fn parse_outcome_kind(raw: str) -> OutcomeKind fails { CoreError } {
-    let _ = raw
-    .Hit
-}
+pub fn parse_blob_kind(raw: str) -> BlobKind fails { CoreError } { .Text }

@@ -1,0 +1,11 @@
+namespace norma_store
+
+@derive(Eq, Show)
+pub struct IndexHit {
+    pub claim_id: str
+    pub score_milli: u64
+    pub channels: Vec<str>
+}
+
+// In-memory inverted concept/surface/trigram postings (Roaring + RadixMap + CsrUnGraph + O(1) slot_history)
+priv const INDEX_VERSION: u16 = 2u16
