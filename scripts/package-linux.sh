@@ -11,7 +11,7 @@ cargo tree --locked -p norma-cli --prefix none --format '{p} {l}' | sed "s| ($PW
 RUST_DOC="$(rustc --print sysroot)/share/doc/rust"
 python3 -B scripts/package_preview.py \
   --repo "$PWD" \
-  --target linux-x86_64 \
+  --target linux-x86_64 --mcpb \
   --binary "$CARGO_TARGET_DIR/release/norma" \
   --dependencies "$CARGO_TARGET_DIR/dependencies.txt" \
   --rust-doc "$RUST_DOC"

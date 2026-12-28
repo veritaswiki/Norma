@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
+import zipfile
+
+from scripts.package_preview import package_preview
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check-mcp-registry.py"
@@ -32,6 +36,7 @@ class McpRegistryTests(unittest.TestCase):
         for rel in (
             "Cargo.toml",
             "packaging/mcp-registry/server.json",
+            "packaging/mcpb/manifest.json",
             "packaging/mcp-registry/README.md",
         ):
             src = REPO_ROOT / rel
@@ -50,7 +55,57 @@ class McpRegistryTests(unittest.TestCase):
     def test_current_repo_passes(self) -> None:
         result = MOD.check_repo(REPO_ROOT)
         self.assertTrue(result["ok"], f"expected clean pass, got errors: {result['errors']}")
-        self.assertEqual(result["version"], "0.4.3")
+        self.assertEqual(result["version"], MOD.parse_workspace_version(REPO_ROOT / "Cargo.toml"))
+
+    def test_native_bundle_contents_and_checksum(self) -> None:
+        tmp = self._copy_fixture()
+        version = MOD.parse_workspace_version(tmp / "Cargo.toml")
+        for name in ("LICENSE", "NOTICE", "THIRD_PARTY.md", "Cargo.lock", "scripts/preview.py"):
+            (tmp / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / name, tmp / name)
+        binary = tmp / "norma"
+        binary.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00" + bytes(44))
+        bundle = tmp / "target" / f"norma-{version}-linux-x64.mcpb"
+
+        def build() -> bytes:
+            package_preview(tmp, "linux-x86_64", binary, require_rust_doc=False, include_mcpb=True)
+            return bundle.read_bytes()
+
+        first = build()
+        self.assertEqual(first, build())
+        digest = hashlib.sha256(first).hexdigest()
+        self.assertEqual(bundle.with_suffix(".mcpb.sha256").read_text(), f"{digest}  {bundle.name}\n")
+        with zipfile.ZipFile(bundle) as archive:
+            self.assertEqual(archive.read("server/norma"), binary.read_bytes())
+            self.assertEqual((archive.getinfo("server/norma").external_attr >> 16) & 0o777, 0o755)
+            self.assertIn("NOTICE", archive.namelist())
+            self.assertNotIn("__main__.py", archive.namelist())
+            self.assertEqual(json.loads(archive.read("manifest.json"))["version"], version)
+        self._mutate_manifest(tmp, lambda d: d["packages"][0].__setitem__("fileSha256", digest))
+        self.assertTrue(MOD.check_repo(tmp, bundle)["ok"])
+        binary.write_bytes(b"wrong architecture")
+        with self.assertRaisesRegex(ValueError, "ELF"):
+            build()
+
+    def test_zipapp_is_not_a_native_bundle(self) -> None:
+        tmp = self._copy_fixture()
+        result = self._mutate_manifest(
+            tmp, lambda d: d["packages"][0].__setitem__("identifier", "https://github.com/veritaswiki/Norma/demo.pyz")
+        )
+        self.assertTrue(any("native bundle URL" in e for e in result["errors"]))
+
+    def test_wrong_bundle_bytes_fail(self) -> None:
+        tmp = self._copy_fixture()
+        version = MOD.parse_workspace_version(tmp / "Cargo.toml")
+        bundle = tmp / f"norma-{version}-linux-x64.mcpb"
+        bundle.write_bytes(b"unexpected")
+        result = MOD.check_repo(tmp, bundle)
+        self.assertTrue(any("mcpb-artifact" in e for e in result["errors"]))
+
+    def test_wrong_native_version_fails(self) -> None:
+        tmp = self._copy_fixture()
+        (tmp / "packaging/mcpb/manifest.json").write_text('{"version":"0.0.0"}')
+        self.assertTrue(any("mcpb-version" in e for e in MOD.check_repo(tmp)["errors"]))
 
     def test_top_level_version_drift_fails(self) -> None:
         tmp = self._copy_fixture()
@@ -116,7 +171,7 @@ class McpRegistryTests(unittest.TestCase):
         tmp = self._copy_fixture()
         result = self._mutate_manifest(
             tmp,
-            lambda d: d["packages"][0]["environmentVariables"][0].__setitem__(
+            lambda d: d.__setitem__(
                 "description", "TODO replace /home/alice/secret"
             ),
         )

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic validator for packaging/mcp-registry/server.json.
 
-Validates official MCP Registry schema conformance (2025-12-11), exact version
+Checks selected MCP Registry fields (2025-12-11), exact version
 parity with Cargo.toml, local stdio transport configuration, and absence of
 placeholders, secrets, or private paths. Uses only the Python standard library.
 """
@@ -9,6 +9,7 @@ placeholders, secrets, or private paths. Uses only the Python standard library.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -54,7 +55,7 @@ def parse_workspace_version(cargo_toml: Path) -> str:
     return version
 
 
-def check_repo(repo_root: Path) -> dict[str, object]:
+def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]:
     errors: list[str] = []
     checks: list[dict[str, object]] = []
 
@@ -195,6 +196,13 @@ def check_repo(repo_root: Path) -> dict[str, object]:
             ident = pkg.get("identifier")
             if not isinstance(ident, str) or not ident.strip():
                 pkg_errors.append(f"{prefix}.identifier must be a non-empty string")
+            if reg_type == "mcpb":
+                filename = f"norma-{cargo_version}-linux-x64.mcpb"
+                url = f"{EXPECTED_REPO_URL}/releases/download/v{cargo_version}/{filename}"
+                if ident != url:
+                    pkg_errors.append(f"{prefix}.identifier must match the native bundle URL {url}")
+                if "runtimeHint" in pkg or "packageArguments" in pkg:
+                    pkg_errors.append(f"{prefix}: native MCPB launch settings belong in manifest.json")
             transport = pkg.get("transport")
             if not isinstance(transport, dict) or transport.get("type") != "stdio":
                 pkg_errors.append(f"{prefix}.transport.type must be 'stdio', got {transport!r}")
@@ -250,9 +258,33 @@ def check_repo(repo_root: Path) -> dict[str, object]:
         else "; ".join(pkg_errors),
     )
 
+    native = repo_root / "packaging/mcpb/manifest.json"
+    try:
+        manifest = json.loads(native.read_bytes())
+        if not isinstance(manifest, dict) or manifest.get("version") != cargo_version:
+            raise ValueError("native MCPB manifest version mismatch")
+        record("mcpb-version", True, cargo_version)
+    except (OSError, ValueError) as exc:
+        record("mcpb-version", False, str(exc))
+
+    if bundle is not None:
+        try:
+            digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+            matches = any(
+                isinstance(pkg, dict) and pkg.get("registryType") == "mcpb"
+                and pkg.get("fileSha256") == digest
+                and pkg.get("identifier") == f"{EXPECTED_REPO_URL}/releases/download/v{cargo_version}/{bundle.name}"
+                for pkg in (packages if isinstance(packages, list) else [])
+            )
+            record("mcpb-artifact", matches, f"{bundle.name} sha256={digest}")
+        except OSError as exc:
+            record("mcpb-artifact", False, str(exc))
+
     # 9. Hygiene scan across server.json and README.md (no placeholders, secrets, or private paths).
     hygiene_errors: list[str] = []
     scan_targets = [manifest_path]
+    if native.is_file():
+        scan_targets.append(native)
     readme_path = repo_root / "packaging" / "mcp-registry" / "README.md"
     if readme_path.is_file():
         scan_targets.append(readme_path)
@@ -296,9 +328,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+    parser.add_argument("--bundle", type=Path, help="Verify the exact native .mcpb name and digest.")
     args = parser.parse_args(argv)
 
-    result = check_repo(args.repo.resolve())
+    result = check_repo(args.repo.resolve(), args.bundle)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=False))
     else:

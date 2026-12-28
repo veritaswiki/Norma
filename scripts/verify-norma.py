@@ -80,6 +80,16 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
             "l0",
             [sys.executable, "-B", "-m", "unittest", "scripts/test_release_parity.py"],
         ),
+        CheckSpec(
+            "mcp-registry",
+            "l0",
+            [sys.executable, "-B", "scripts/check-mcp-registry.py", "--repo", ".", "--json"],
+        ),
+        CheckSpec(
+            "mcp-registry-tests",
+            "l0",
+            [sys.executable, "-B", "-m", "unittest", "scripts/test_mcp_registry.py"],
+        ),
         CheckSpec("mcp-docs-subset", "l0", fn=check_mcp_docs_subset),
     ]
 
@@ -341,7 +351,9 @@ def main(argv: list[str] | None = None) -> int:
                 entry["warnings"] = warnings_count
         if not ok:
             overall_ok = False
-            tail_lines = (stdout + "\n" + stderr).splitlines()[-20:]
+            # Cargo reports failing assertions on stdout and progress on
+            # stderr. Keep both tails so a long test list cannot hide a failure.
+            tail_lines = stdout.splitlines()[-20:] + stderr.splitlines()[-20:]
             if ratchet_error is not None:
                 tail_lines.append(f"[RATCHET FAIL] {ratchet_error}")
             entry["error_tail"] = "\n".join(tail_lines)
@@ -360,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "tier": args.tier,
         "include_perf": args.include_perf,
+        "uring_disabled_by_env": env_base.get("NORMA_DISABLE_URING") == "1",
         "ok": overall_ok,
         "passed": sum(1 for r in results if r["ok"]),
         "failed": sum(1 for r in results if not r["ok"]),
