@@ -17,7 +17,7 @@ import time
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TIERS = ("l0", "l1", "l2", "l3")
 # Monotonic decreasing warning ratchet for scripts/check-rust-l1.sh (only tighten, never raise).
-RUST_L1_MAX_WARNINGS = 15
+RUST_L1_MAX_WARNINGS = 0
 RUST_L1_SUMMARY_RE = re.compile(r"Rust L1 Security Gate Summary:\s*(\d+)\s+error\(s\),\s*(\d+)\s+warning\(s\)")
 SCHEMA_TOOL_CONST_RE = re.compile(
     r'pub\s+const\s+TOOL_MEM_[A-Z0-9_]+\s*:\s*&str\s*=\s*"(mem_[a-z0-9_]+)"\s*;'
@@ -174,11 +174,13 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
         )
 
     if tier_idx >= 3:
-        eval_test_cmd = ["cargo", "test", "--locked", "--release", "-p", "norma-eval"]
+        # Keep the G08 worker clear of simultaneous corpus tests. Each gate
+        # still uses its own internal concurrency and original thresholds.
+        eval_test_cmd = [
+            "cargo", "test", "--locked", "--release", "-p", "norma-eval", "--", "--test-threads=1",
+        ]
         if not include_perf:
-            eval_test_cmd.extend(
-                ["--", "--skip", "tests::g11_to_g20_ultra_strict_full_suite_isolated"]
-            )
+            eval_test_cmd.extend(["--skip", "tests::g11_to_g20_ultra_strict_full_suite_isolated"])
         plan.append(CheckSpec("cargo-test-eval-release", "l3", eval_test_cmd, needs_norma_bin=True))
 
         if include_perf:
