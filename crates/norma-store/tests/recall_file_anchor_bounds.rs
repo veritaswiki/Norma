@@ -632,3 +632,46 @@ fn external_store_workspace_dir_resolves_relative_anchors_and_detects_drift() {
 
     let _ = fs::remove_file(&outside_file);
 }
+
+#[test]
+fn uppercase_file_digest_is_consistent_across_recall_compile_and_lint() {
+    let (_dir, store) = open_temp_store();
+    let ws = norma_store::TempDirGuard::new("anchor-case").expect("workspace");
+    let space = "anchor-case";
+    let file = ws.path().join("config.txt");
+    fs::write(&file, b"active").expect("write config");
+    let hex = blake3::hash(b"active").to_hex().to_ascii_uppercase();
+    let digest = format!("b3:{hex}");
+    norma_store::validate_file_anchor_path_and_digest("config.txt", &digest, Some(ws.path()))
+        .expect("uppercase hex input is valid");
+    assert_anchored_state(
+        &store,
+        space,
+        "svc:config",
+        "upper_case_value",
+        vec![Anchor::FileDigest {
+            path: "config.txt".into(),
+            blake3_hex: digest,
+        }],
+    );
+    let mut recall = RecallRequest::new(space, "upper_case_value");
+    recall.check_file_anchors = true;
+    recall.workspace_dir = Some(ws.path().to_owned());
+    let mut compile = CompileRequest::new(space);
+    compile.query = recall.query.clone();
+    compile.check_file_anchors = true;
+    compile.workspace_dir = recall.workspace_dir.clone();
+    for matches in [true, false] {
+        if !matches {
+            fs::write(&file, b"changed").expect("change config");
+        }
+        let hits = store.recall(&recall).expect("recall").hits;
+        assert_eq!(hits.len(), usize::from(matches));
+        let ctx = store.compile(compile.clone()).expect("compile");
+        assert_eq!(ctx.full_text.contains("upper_case_value"), matches);
+        let lint = store
+            .lint_workspace(ws.path(), Some(space), None)
+            .expect("lint");
+        assert_eq!(lint.file_anchor_drifts.len(), usize::from(!matches));
+    }
+}

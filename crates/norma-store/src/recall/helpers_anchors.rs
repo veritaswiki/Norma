@@ -68,27 +68,6 @@ pub(crate) fn resolve_safe_relative(base: &Path, rel: &Path) -> Option<PathBuf> 
     has_normal.then_some(cur)
 }
 
-fn check_relative_cwd_no_symlink(rel: &Path) -> Option<PathBuf> {
-    let mut cur = PathBuf::new();
-    let mut has_normal = false;
-    for comp in rel.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(part) => {
-                has_normal = true;
-                cur.push(part);
-                if let Ok(meta) = std::fs::symlink_metadata(&cur)
-                    && meta.file_type().is_symlink()
-                {
-                    return None;
-                }
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    has_normal.then_some(rel.to_path_buf())
-}
-
 pub(crate) fn check_absolute_no_symlink(p: &Path) -> Option<PathBuf> {
     let mut cur = PathBuf::new();
     let mut has_normal = false;
@@ -112,7 +91,7 @@ pub(crate) fn check_absolute_no_symlink(p: &Path) -> Option<PathBuf> {
     has_normal.then_some(cur)
 }
 
-pub(super) fn resolve_anchor_path(
+pub(crate) fn resolve_anchor_path(
     path: &str,
     workspace_dir: Option<&Path>,
     data_dir: &Path,
@@ -128,7 +107,7 @@ pub(super) fn resolve_anchor_path(
         return resolve_safe_relative(ws, p);
     }
     if std::fs::symlink_metadata(p).is_ok() {
-        check_relative_cwd_no_symlink(p)
+        resolve_safe_relative(Path::new(""), p)
     } else {
         resolve_safe_relative(data_dir, p)
     }
@@ -265,7 +244,7 @@ pub fn validate_file_anchor_path_and_digest(
                 "anchor_file '{trimmed}' escapes workspace or traverses a symlink"
             )));
         }
-    } else if check_relative_cwd_no_symlink(p).is_none() {
+    } else if resolve_safe_relative(Path::new(""), p).is_none() {
         return Err(StoreError::InvalidInput(format!(
             "anchor_file '{trimmed}' must not contain parent-dir traversal ('..') or traverse a symlink"
         )));
@@ -273,16 +252,17 @@ pub fn validate_file_anchor_path_and_digest(
     Ok(())
 }
 
-fn probe_single_file_anchor(path: &Path) -> Option<blake3::Hash> {
-    hash_regular_file_checked(path).ok()
-}
+// Encode once per unique file, even when many atoms share the same anchor.
+// Retain failed probes so they count against the same per-request budget.
+pub(super) type FileProbes = BTreeMap<PathBuf, Option<String>>;
 
-pub(super) fn probe_file_anchors_batch(
-    paths: &BTreeSet<PathBuf>,
-) -> BTreeMap<PathBuf, Option<blake3::Hash>> {
+pub(super) fn probe_file_anchors_batch(paths: &BTreeSet<PathBuf>) -> FileProbes {
     let mut out = BTreeMap::new();
     for path in paths.iter().take(MAX_FILE_ANCHOR_PROBES) {
-        out.insert(path.clone(), probe_single_file_anchor(path));
+        let digest = hash_regular_file_checked(path)
+            .ok()
+            .map(|h| h.to_hex().to_string());
+        out.insert(path.clone(), digest);
     }
     out
 }
@@ -291,7 +271,7 @@ pub(super) fn atom_files_drifted_from_batch(
     atom: &Atom,
     workspace_dir: Option<&Path>,
     data_dir: &Path,
-    probes: &BTreeMap<PathBuf, Option<blake3::Hash>>,
+    probes: &FileProbes,
 ) -> bool {
     atom.anchors.iter().any(|a| {
         let Anchor::FileDigest { path, blake3_hex } = a else {
@@ -303,8 +283,8 @@ pub(super) fn atom_files_drifted_from_batch(
         };
         probes
             .get(&resolved)
-            .and_then(Option::as_ref)
-            .is_none_or(|h| h.to_hex().as_str() != exp)
+            .and_then(Option::as_deref)
+            .is_none_or(|actual| !actual.eq_ignore_ascii_case(exp))
     })
 }
 
@@ -339,7 +319,7 @@ pub(super) fn collect_file_anchor_probes(
     ep: &EpistemicState,
     workspace_dir: Option<&Path>,
     data_dir: &Path,
-) -> BTreeMap<PathBuf, Option<blake3::Hash>> {
+) -> FileProbes {
     let paths = collect_file_anchor_paths(soa, ep, workspace_dir, data_dir);
     probe_file_anchors_batch(&paths)
 }

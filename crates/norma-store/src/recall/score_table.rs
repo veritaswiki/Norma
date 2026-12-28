@@ -33,7 +33,7 @@ pub(super) struct PreparedRecall {
     pub(super) keep: usize,
     pub(super) blob_tiles: Option<Arc<BlobTokenCache>>,
     pub(super) blob_tile_4mib_active: bool,
-    pub(super) file_probes: std::collections::BTreeMap<std::path::PathBuf, Option<blake3::Hash>>,
+    pub(super) file_probes: super::helpers_anchors::FileProbes,
     pub(super) bmp_scores_local: Vec<(u32, u32)>,
     pub(super) has_bmp_word_or_cjk: bool,
     pub(super) alias_targets: Vec<String>,

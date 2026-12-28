@@ -8,8 +8,7 @@ use crate::NormaStore;
 use crate::config::current_unix_ms;
 use crate::error::StoreError;
 use crate::recall::helpers_anchors::{
-    check_absolute_no_symlink, hash_regular_file_checked, resolve_safe_relative,
-    validate_workspace_dir,
+    hash_regular_file_checked, resolve_anchor_path, validate_workspace_dir,
 };
 
 #[path = "workspace_lint_md.rs"]
@@ -175,14 +174,8 @@ impl NormaStore {
                     }
                     Anchor::FileDigest { path, blake3_hex } => {
                         let expected = blake3_hex.strip_prefix("b3:").unwrap_or(blake3_hex);
-                        let p = Path::new(path);
-                        let resolved_opt = if path.trim().is_empty() || path.contains('\0') {
-                            None
-                        } else if p.is_absolute() {
-                            check_absolute_no_symlink(p)
-                        } else {
-                            resolve_safe_relative(workspace_dir, p)
-                        };
+                        let resolved_opt =
+                            resolve_anchor_path(path, Some(workspace_dir), &self.config.data_dir);
                         let Some(resolved) = resolved_opt else {
                             file_anchor_drifts.push(FileAnchorDriftIssue {
                                 atom_id: atom.atom_id.clone(),
@@ -198,7 +191,7 @@ impl NormaStore {
                             .entry(resolved.clone())
                             .or_insert_with(|| hash_regular_file(&resolved));
                         match res {
-                            Ok(actual) if actual.as_str() == expected => {}
+                            Ok(actual) if actual.eq_ignore_ascii_case(expected) => {}
                             Ok(actual) => {
                                 file_anchor_drifts.push(FileAnchorDriftIssue {
                                     atom_id: atom.atom_id.clone(),
