@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import sys
 import tomllib
+import zipfile
 
 EXPECTED_NAME = "io.github.veritaswiki/norma"
 EXPECTED_REPO_URL = "https://github.com/veritaswiki/Norma"
@@ -55,11 +56,37 @@ def parse_workspace_version(cargo_toml: Path) -> str:
     return version
 
 
+def check_bundle_contents(bundle: Path, repo_root: Path, digest: str) -> None:
+    """Inspect the selected distribution without extracting or running it."""
+    checksum = bundle.with_suffix(".mcpb.sha256").read_text(encoding="ascii")
+    if checksum.split() != [digest, bundle.name]:
+        raise ValueError("bundle checksum file does not match its bytes and filename")
+    with zipfile.ZipFile(bundle) as archive:
+        names = archive.namelist()
+        if len(names) != len(set(names)) or "__main__.py" in names:
+            raise ValueError("unexpected duplicate or zipapp entry in native bundle")
+        for name in ("manifest.json", "LICENSE", "NOTICE", "THIRD_PARTY.md", "Cargo.lock"):
+            source = repo_root / ("packaging/mcpb/manifest.json" if name == "manifest.json" else name)
+            expected = source.read_bytes()
+            if archive.getinfo(name).file_size != len(expected) or archive.read(name) != expected:
+                raise ValueError(f"bundled {name} differs from the release source")
+        executable = archive.getinfo("server/norma")
+        if executable.external_attr >> 16 != 0o100755:
+            raise ValueError("server/norma must be a regular executable with mode 0755")
+        with archive.open(executable) as stream:
+            header = stream.read(20)
+        if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+            raise ValueError("expected a little-endian x86-64 ELF executable")
+
+
 def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]:
     errors: list[str] = []
     checks: list[dict[str, object]] = []
 
     def record(name: str, ok: bool, detail: str) -> None:
+        for label, pattern in FORBIDDEN_PATTERNS:
+            if label in {"secret-token", "private-local-path"}:
+                detail = pattern.sub("[redacted]", detail)
         checks.append({"name": name, "ok": ok, "detail": detail})
         if not ok:
             errors.append(f"{name}: {detail}")
@@ -266,6 +293,21 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
         record("mcpb-version", True, cargo_version)
     except (OSError, ValueError) as exc:
         record("mcpb-version", False, str(exc))
+    else:
+        server = manifest.get("server")
+        config = manifest.get("user_config")
+        directory = config.get("data_dir") if isinstance(config, dict) else None
+        launch_ok = (
+            isinstance(server, dict) and server.get("type") == "binary"
+            and server.get("entry_point") == "server/norma"
+            and server.get("mcp_config") == {
+                "command": "${__dirname}/server/norma",
+                "args": ["--data-dir", "${user_config.data_dir}", "mcp"],
+            }
+            and isinstance(directory, dict) and directory.get("type") == "directory"
+            and directory.get("required") is True and "default" not in directory
+        )
+        record("mcpb-launch", launch_ok, "expected native stdio server and required private directory")
 
     if bundle is not None:
         try:
@@ -276,8 +318,11 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
                 and pkg.get("identifier") == f"{EXPECTED_REPO_URL}/releases/download/v{cargo_version}/{bundle.name}"
                 for pkg in (packages if isinstance(packages, list) else [])
             )
-            record("mcpb-artifact", matches, f"{bundle.name} sha256={digest}")
-        except OSError as exc:
+            if not matches:
+                raise ValueError("bundle name or digest differs from server.json")
+            check_bundle_contents(bundle, repo_root, digest)
+            record("mcpb-artifact", True, f"{bundle.name} sha256={digest}")
+        except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
             record("mcpb-artifact", False, str(exc))
 
     # 9. Hygiene scan across server.json and README.md (no placeholders, secrets, or private paths).
@@ -295,7 +340,7 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
         for label, pattern in FORBIDDEN_PATTERNS:
             m = pattern.search(text)
             if m:
-                hygiene_errors.append(f"{rel}: matched forbidden {label} ({m.group(0)!r})")
+                hygiene_errors.append(f"{rel}: matched forbidden {label}")
 
     record(
         "hygiene-privacy",

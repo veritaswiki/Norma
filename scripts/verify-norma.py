@@ -359,6 +359,12 @@ def main(argv: list[str] | None = None) -> int:
             if ratchet_error is not None:
                 tail_lines.append(f"[RATCHET FAIL] {ratchet_error}")
             entry["error_tail"] = "\n".join(tail_lines)
+            if env_base.get("GITHUB_ACTIONS") == "true":
+                # Surface failed checks on the PR without copying user input
+                # or arbitrary subprocess output into workflow commands.
+                failed = re.findall(r"^test ([\w:]+) \.\.\. FAILED$", stdout, re.MULTILINE)
+                detail = f" ({', '.join(failed[:5])})" if failed else ""
+                print(f"::error::{spec.name} failed{detail}", file=sys.stderr)
         results.append(entry)
 
         if not args.json:
@@ -391,6 +397,12 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"=== verify-norma --tier {args.tier} ({verdict}): "
             f"{report['passed']}/{report['planned']} passed in {total_ms} ms ==="
+        )
+    if env_base.get("GITHUB_ACTIONS") == "true":
+        print(
+            f"::notice::Norma {args.tier} passed {report['passed']}/{report['planned']}, "
+            f"uring_disabled_by_env={report['uring_disabled_by_env']}, include_perf={args.include_perf}",
+            file=sys.stderr,
         )
     return 0 if overall_ok else 1
 

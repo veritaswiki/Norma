@@ -83,6 +83,12 @@ class McpRegistryTests(unittest.TestCase):
             self.assertEqual(json.loads(archive.read("manifest.json"))["version"], version)
         self._mutate_manifest(tmp, lambda d: d["packages"][0].__setitem__("fileSha256", digest))
         self.assertTrue(MOD.check_repo(tmp, bundle)["ok"])
+        sidecar = bundle.with_suffix(".mcpb.sha256")
+        sidecar.write_text(f"{digest}  wrong-name.mcpb\n")
+        self.assertTrue(any("checksum file" in e for e in MOD.check_repo(tmp, bundle)["errors"]))
+        sidecar.write_text(f"{digest}  {bundle.name}\n")
+        (tmp / "NOTICE").write_text("changed notice\n")
+        self.assertTrue(any("bundled NOTICE" in e for e in MOD.check_repo(tmp, bundle)["errors"]))
         deps = tmp / "dependencies.txt"
         deps.write_bytes(b"dep \x1b[33m(*)\x1b[0m")
         with self.assertRaisesRegex(ValueError, "terminal escapes"):
@@ -105,6 +111,25 @@ class McpRegistryTests(unittest.TestCase):
         bundle.write_bytes(b"unexpected")
         result = MOD.check_repo(tmp, bundle)
         self.assertTrue(any("mcpb-artifact" in e for e in result["errors"]))
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        self._mutate_manifest(tmp, lambda d: d["packages"][0].__setitem__("fileSha256", digest))
+        bundle.with_suffix(".mcpb.sha256").write_text(f"{digest}  {bundle.name}\n")
+        result = MOD.check_repo(tmp, bundle)
+        self.assertTrue(any("mcpb-artifact" in e for e in result["errors"]))
+
+    def test_overridden_launch_or_shared_directory_fails(self) -> None:
+        tmp = self._copy_fixture()
+        path = tmp / "packaging/mcpb/manifest.json"
+        original = path.read_text()
+        for key in ("command", "directory"):
+            with self.subTest(key=key):
+                doc = json.loads(original)
+                if key == "command":
+                    doc["server"]["mcp_config"]["command"] = "other"
+                else:
+                    doc["user_config"]["data_dir"]["default"] = "shared"
+                path.write_text(json.dumps(doc))
+                self.assertTrue(any("mcpb-launch" in e for e in MOD.check_repo(tmp)["errors"]))
 
     def test_wrong_native_version_fails(self) -> None:
         tmp = self._copy_fixture()
@@ -184,6 +209,11 @@ class McpRegistryTests(unittest.TestCase):
             any("hygiene-privacy" in err for err in result["errors"]),
             f"expected hygiene-privacy error, got: {result['errors']}",
         )
+        self.assertNotIn("/home/alice", json.dumps(result))
+        marker = "ghp_" + "synthetic" * 4
+        result = self._mutate_manifest(tmp, lambda d: d.__setitem__("name", marker))
+        self.assertFalse(result["ok"])
+        self.assertNotIn(marker, json.dumps(result))
 
 
 if __name__ == "__main__":

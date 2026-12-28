@@ -24,6 +24,10 @@ version before building. Verify the archive and run the server from a temporary
 extraction before using its SHA-256 and fixed GitHub release URL in
 `server.json`. The zipapp has its own digest. Build tools and host libraries
 can affect the bytes, so compare the exact assets selected for distribution.
+For a hosted build, put the downloaded MCPB and its matching `.sha256` file
+in the same directory. Pass the downloaded path to `--bundle` from the tagged
+source tree. The check inspects the executable header and mode, embedded
+manifest, license notices and lockfile without launching the server.
 
 ## Registry submission is separate
 
