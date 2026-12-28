@@ -2,6 +2,16 @@
 
 The [source preview](docs/source-preview.md) already lets agents replace facts, flag conflicts and compile local context. The next questions concern how reliably those behaviors hold across clients, restarts and different inputs. These are proposed priorities, with no scheduled release dates.
 
+## Next milestones after 0.4.4
+
+[中文开发计划与验收标准](docs/development-plan.zh-CN.md)
+
+1. **Client consistency.** Exercise the same stale read, supersession and restart through the CLI and MCP. Test the active value and conflict group, including the expired frame case. Document a verified recovery sequence.
+2. **Upgrade safety.** Extend the synthetic 0.4.2 storage matrix with a 0.4.4 snapshot. Test both Linux I/O backends and read-only attachment. Record reproducible Linux and Apple Silicon release checks separately.
+3. **Retrieval quality.** Separate missing evidence, ranking errors and budget truncation in preference and multi-session examples. Compare paired English and Chinese queries with and without the optional lexicon. Keep the frozen 0.4.3 scores as a historical reference.
+
+## Existing work and acceptance criteria
+
 | Priority | What would count as progress |
 | --- | --- |
 | Make client updates easier to verify | Publish matching CLI and MCP examples for a stale read, a process restart and a confirmed replacement. Check the conflict group and final active value in each case. |

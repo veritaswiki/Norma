@@ -65,6 +65,8 @@ The conflict group is now non-null. The CLI prints a line like this, with IDs an
 
 Use `norma recall 'svc:api port' --space default --limit 5 --json` to inspect hits and `norma doctor --json` to check store health. Remove only the disposable directory you created when finished.
 
+[Check a fact against a workspace file](docs/file-anchors.md) to exclude stale evidence when the file changes.
+
 ## Connect over MCP
 
 For a local Model Context Protocol client, configure a stdio server with the absolute path to `target/release/norma` as the command. Pass `--data-dir`, the absolute path to a dedicated store, then `mcp` as three separate arguments. No HTTP listener is needed.

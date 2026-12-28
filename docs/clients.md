@@ -1,8 +1,12 @@
 # Local MCP clients · 本地 MCP 客户端
 
-Norma 0.4.2 is a local stdio server, not an editor plugin. [Verify and install the Linux preview](linux-preview.md) first. The one-shot demo deletes its temporary server. For [Codex](https://developers.openai.com/codex/mcp/), use the separate `--codex-add` step in that guide, then `codex mcp get norma-preview`. Remove with `codex mcp remove norma-preview`.
+Norma provides a local stdio MCP server. [Verify and install the Linux preview](linux-preview.md) first. The one-shot demo deletes its temporary server. For [Codex](https://developers.openai.com/codex/mcp/), use the separate `--codex-add` step in that guide, then `codex mcp get norma-preview`. Remove with `codex mcp remove norma-preview`.
 
-Norma 0.4.2 提供本地 stdio 服务，不需要 Norma 编辑器插件。先按[试用说明](linux-preview.md)校验并执行 `--install`，一次性演示不保留程序。Codex 另行执行 `--codex-add`，用上面的命令检查和移除。
+Norma 提供本地 stdio MCP 服务。先按[试用说明](linux-preview.md)校验并执行 `--install`，一次性演示不保留程序。Codex 另行执行 `--codex-add`，用上面的命令检查和移除。
+
+In the 0.4.4 Linux preview check, Codex app-server discovered seven tools. A temporary client wrote a synthetic port using `mem_assert`, then another process read it back using `mem_compile`. The earlier cross-client results below retain their original versions.
+
+0.4.4 Linux 预览版实测中，Codex app-server 发现了七个工具。一次性客户端通过 `mem_assert` 写入模拟端口，重启后通过 `mem_compile` 读回。下方历史客户端测试保留当时的版本号。
 
 ## Choose one client · 每次只选一个客户端
 

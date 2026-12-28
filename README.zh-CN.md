@@ -9,7 +9,7 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 - 如果你写入 `9090` 时明确指定要替换的旧记录，下次查询只会看到 `svc:api.port = "9090"`，不会再读到 `8080`。
 - 如果另一个工具直接写入 `7070`，没有说明它读过哪个版本，Norma 会标记 `!CONFLICT` 和 `PROBE_REQUIRED`。智能体应先核实服务状态，再决定连接哪个端口。
 
-[命令行示例](#命令行示例) · [接入 MCP](#接入-mcp) · [架构](#架构) · [复现实测结果](#复现实测结果) · [路线图](ROADMAP.md)
+[命令行示例](#命令行示例) · [接入 MCP](#接入-mcp) · [架构](#架构) · [复现实测结果](#复现实测结果) · [开发计划](docs/development-plan.zh-CN.md)
 
 **[源码预览版](docs/source-preview.md)**：请在可信的单用户 Linux 机器上，用临时目录和模拟数据试用。存储格式与接口可能变化。导入数据前，请阅读[安全与隐私说明](SECURITY.md)。
 
@@ -65,6 +65,8 @@ context
 
 用 `norma recall 'svc:api port' --space default --limit 5 --json` 查看检索结果，用 `norma doctor --json` 检查存储状态。试用完毕后，只清理本次创建的临时目录。
 
+[用工作区文件校验事实](docs/file-anchors.md)，在文件变化后排除过期证据。
+
 ## 接入 MCP
 
 在支持 Model Context Protocol 的客户端中，选择标准输入输出（stdio）。命令填写 `target/release/norma` 的绝对路径，依次传入三个参数：`--data-dir`、独立数据目录的绝对路径、`mcp`。无需开放 HTTP 端口。
@@ -118,6 +120,6 @@ CARGO_BUILD_JOBS=4 cargo run --release --locked -p norma-eval -- \
 
 ## 参与贡献与许可
 
-欢迎按[贡献指南](CONTRIBUTING.md)提交最小复现用例。[路线图](ROADMAP.md)列出后续验证方向，[预览版说明](docs/source-preview.md)列出兼容性限制。
+欢迎按[贡献指南](CONTRIBUTING.md)提交最小复现用例。[开发计划](docs/development-plan.zh-CN.md)列出后续验证方向，[预览版说明](docs/source-preview.md)列出兼容性限制。
 
 Norma 源码采用 [Apache-2.0](LICENSE) 许可。依赖项、内置数据和可选数据源的授权见[第三方声明](THIRD_PARTY.md)。
