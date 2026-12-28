@@ -4,9 +4,26 @@ Norma provides a local stdio MCP server. [Verify and install the Linux preview](
 
 Norma 提供本地 stdio MCP 服务。先按[试用说明](linux-preview.md)校验并执行 `--install`，一次性演示不保留程序。Codex 另行执行 `--codex-add`，用上面的命令检查和移除。
 
-In the 0.4.4 Linux preview check, Codex app-server discovered seven tools. A temporary client wrote a synthetic port using `mem_assert`, then another process read it back using `mem_compile`. The earlier cross-client results below retain their original versions.
+On Linux, Codex CLI 0.172.0-alpha.2 app-server called all seven tools in 0.4.4.
+In a temporary profile, the test stored a synthetic log and port, compiled
+the context, retrieved both records, promoted the fact, submitted feedback
+and checked status. A restarted process read the port back. Run
+`bash scripts/test-preview.sh target/norma-0.4.4-linux-x86_64.pyz` with
+Codex on PATH to repeat the check. The script skips Codex if it is absent.
 
-0.4.4 Linux 预览版实测中，Codex app-server 发现了七个工具。一次性客户端通过 `mem_assert` 写入模拟端口，重启后通过 `mem_compile` 读回。下方历史客户端测试保留当时的版本号。
+Linux 预览版 0.4.4 在临时 Codex 配置中实测了七项工具调用。测试写入模拟日志和端口、
+编译上下文、取回记录、提升事实等级、提交反馈并检查状态，重启后也能读回端口。
+复跑上面的脚本时，请确保 PATH 中有 Codex，否则脚本会跳过客户端测试。
+
+An additional upgrade test wrote a synthetic port with 0.4.3, backed up the
+closed store and installed 0.4.4. The registered client read the port after
+restart with unchanged configuration. After rollback, 0.4.3 read its offline
+backup. Uninstall left the synthetic store intact. This checks one upgrade
+scenario. Keep a backup even when the preview versions are close.
+
+升级测试先用 0.4.3 写入模拟端口，关闭客户端并离线备份。安装 0.4.4 后保留原注册，
+重启即可读回。回退后用 0.4.3 读取原备份成功，卸载后数据目录内容不变。
+该结果仅覆盖这组模拟数据。下方跨客户端结果保留各自测试时的版本号。
 
 ## Choose one client · 每次只选一个客户端
 

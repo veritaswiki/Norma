@@ -27,6 +27,8 @@ Map each user journey to the code that owns it and the deterministic check that 
 - **Verification:**
   - `bash scripts/package-linux.sh`
   - `bash scripts/test-preview.sh target/norma-<ver>-linux-x86_64.pyz`
+  - With Codex in PATH the script uses an isolated profile, calls the seven public tools, restarts and reads back the synthetic fact. Without Codex, report the client checks as skipped.
+  - Verify the actual release files with `python3 -B scripts/check-release-parity.py --artifacts-dir target --json` and `python3 -B scripts/check-mcp-registry.py --bundle target/norma-<ver>-linux-x64.mcpb --json`. Include both platform archives and all checksum files.
   - Inspect archive contents with `python3 -m zipfile -l target/norma-<ver>-linux-x86_64.pyz`
 
 ## 4. Release Parity & Static Site
