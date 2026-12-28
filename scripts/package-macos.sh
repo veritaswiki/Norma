@@ -64,7 +64,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-cd "$REPO_ROOT"
+# Cargo resolves symlinks (including macOS /var -> /private/var) before
+# displaying paths. Remap and strip the same physical prefix in both builds.
+cd -P "$REPO_ROOT"
 
 if [[ -n "$BINARY_PATH" ]]; then
   if [[ ! -f "$BINARY_PATH" ]]; then

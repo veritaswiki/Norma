@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd -P "$(dirname "$0")/.."
 [[ $(uname -sm) == 'Linux x86_64' ]]
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.95.0}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"

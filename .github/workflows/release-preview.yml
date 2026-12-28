@@ -100,6 +100,7 @@ jobs:
           VERSION="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text())['workspace']['package']['version'])")"
           PYZ="norma-${VERSION}-${{ matrix.target_name }}.pyz"
           (cd target && ${{ matrix.target_name == 'linux-x86_64' && 'sha256sum -c' || 'shasum -a 256 -c' }} "${PYZ}.sha256")
+          echo "::notice::$(cat "target/${PYZ}.sha256")"
           python3 -m zipfile -l "target/${PYZ}"
           echo "PYZ_PATH=target/${PYZ}" >> "$GITHUB_ENV"
           echo "SHA_PATH=target/${PYZ}.sha256" >> "$GITHUB_ENV"
@@ -114,6 +115,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd target && sha256sum -c norma-*-linux-x64.mcpb.sha256)
+          echo "::notice::$(cat target/norma-*-linux-x64.mcpb.sha256)"
           unzip -p target/*.mcpb server/norma | cmp - target/release/norma
           cp docs/norma-45s.mp4 target/
 
@@ -125,7 +127,19 @@ jobs:
           fresh=$(mktemp -d)
           git archive HEAD | tar -xf - -C "$fresh"
           (cd "$fresh" && bash "$PACKAGE_SCRIPT")
-          cmp "$PYZ_PATH" "$fresh/$PYZ_PATH"
+          if ! cmp "$PYZ_PATH" "$fresh/$PYZ_PATH"; then
+            python3 - "$PYZ_PATH" "$fresh/$PYZ_PATH" <<'PY'
+          import sys
+          from zipfile import ZipFile
+          with ZipFile(sys.argv[1]) as first, ZipFile(sys.argv[2]) as second:
+              names = set(first.namelist()) | set(second.namelist())
+              changed = [name for name in sorted(names)
+                         if name not in first.namelist() or name not in second.namelist()
+                         or first.read(name) != second.read(name)]
+              print("::error::Clean rebuild differs in " + (", ".join(changed) or "ZIP metadata"))
+          PY
+            exit 1
+          fi
           if [[ "$RUNNER_OS" == Linux ]]; then
             cmp target/*.mcpb "$fresh"/target/*.mcpb
           fi
