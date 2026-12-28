@@ -1,0 +1,41 @@
+namespace norma_core
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_token_counter_check(a: [u8], b: [u8]) -> u32 {
+    let ca = TokenCounter.new()
+    ca.extend_bytes(a)
+    let cb = TokenCounter.new()
+    cb.extend_bytes(b)
+    TokenCounter.merge(ca, cb).tokens()
+}
+
+test "AtomValue and AtomRef exact wire JSON parity" {
+    let kind = AtomKind.State {
+        subject: "svc:api",
+        slot: "port",
+        cardinality: .Single,
+        value: AtomValue.Literal("9090"),
+    }
+    let enc = std.json.encode(kind)
+    assert enc == "{\"state\":{\"subject\":\"svc:api\",\"slot\":\"port\",\"cardinality\":\"single\",\"value\":{\"literal\":\"9090\"}}}"
+    let dec = std.json.decode<AtomKind>(enc)?
+    assert dec == kind
+
+    let tup = AtomValue.Tuple([AtomValue.Int(7i64), AtomValue.Bool(true), AtomValue.BlobRef("b3:abcd")])
+    let t_enc = std.json.encode(tup)
+    assert t_enc == "{\"tuple\":[{\"int\":7},{\"bool\":true},{\"blob_ref\":\"b3:abcd\"}]}"
+    let t_dec = std.json.decode<AtomValue>(t_enc)?
+    assert t_dec == tup
+
+    let r = AtomRef { atom_id: "01J00000000000000000000001", rev: 3u64 }
+    let r_enc = std.json.encode(r)
+    assert r_enc == "[\"01J00000000000000000000001\",3]"
+    let r_dec = std.json.decode<AtomRef>(r_enc)?
+    assert r_dec == r
+}
+
+test "TokenCounter associative merge across punctuation boundaries (zero alloc)" {
+    let full = estimate_tokens_bytes(b"svc:api..port==9090")
+    let split = zero_alloc_token_counter_check(b"svc:api.", b".port==9090")
+    assert full == split
+}

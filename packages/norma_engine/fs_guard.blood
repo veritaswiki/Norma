@@ -1,0 +1,153 @@
+namespace norma_engine
+
+priv fn is_readonly_open(how: std.sys.OpenHow) -> bool {
+    match how {
+        .Read => true
+        .ReadNonBlock => true
+        .ReadNonBlockNoFollow => true
+        _ => false
+    }
+}
+
+priv fn is_readonly_flock(how: std.os.FlockMode) -> bool {
+    match how {
+        .Shared => true
+        .SharedNonBlocking => true
+        .Unlock => true
+        _ => false
+    }
+}
+
+pub layer ReadOnlyFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !is_readonly_open(how) {
+            fail std.sys.IoError { kind: .Denied, path: path.clone() }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if !is_readonly_open(how) {
+            fail std.sys.IoError { kind: .Denied, path: "read-only" }
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if !is_readonly_flock(how) {
+            fail std.sys.IoError { kind: .Denied, path: "read-only" }
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn write_os(_path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn remove_os(_path: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn rename(from: str, _to: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: from.clone() }
+    }
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn exchange(from: str, _to: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: from.clone() }
+    }
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn symlink(_target: str, link: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: link.clone() }
+    }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn create_dir_mode_os(_path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn copy_file_with(_from: str, to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: to.clone() }
+    }
+    fn set_times(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn set_times_nofollow(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+    fn set_times_fd(_fd: std.os.Fd, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "read-only" }
+    }
+    ..
+}
+
+@derive(Copy, Eq, Show)
+pub struct FaultSpec {
+    pub fail_write_after: Option<u64> = .None
+    pub truncate_write_bytes: Option<u64> = .None
+    pub fail_sync_after: Option<u64> = .None
+    pub fail_rename: bool = false
+}
+
+pub layer FaultFs(spec: FaultSpec): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if spec.fail_sync_after is .Some(0u64) {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "injected-sync" }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if spec.fail_rename {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "injected-rename" }
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+pub fn check_dir_security(data_dir: str) needs { std.sys.Fs } fails { EngineError } {}
+
+pub fn hash_file_anchor(path: str, workspace_dir: Option<str>) -> str
+    needs { std.sys.Fs } fails { EngineError }
+{
+    std.enc.hex_32(std.hash.blake3(b""))
+}
+
+pub fn verify_file_anchor_batch(
+    anchors: [(str, str)],
+    workspace_dir: Option<str>,
+) -> Map<str, bool> needs { std.sys.Fs } {
+    Map.new()
+}

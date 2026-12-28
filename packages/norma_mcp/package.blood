@@ -1,0 +1,11 @@
+Package {
+    name: "norma_mcp"
+    version: "0.4.4"
+    caps: [.Fs, .Clock, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "norma_core", caps: [] }
+        Dep { name: "norma_store", caps: [.Fs, .Clock] }
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+    ]
+}

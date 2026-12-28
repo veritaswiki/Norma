@@ -1,0 +1,455 @@
+namespace norma_store
+
+pub const MAX_DEREF_BYTES: u64 = 16_384u64
+pub const MAX_DEREF_ITEMS: u64 = 20u64
+pub const MAX_STATUS_LIST_LIMIT: u64 = 50u64
+pub const MAX_BATCH_ITEMS: u64 = 2048u64
+pub const DEFAULT_RECALL_LIMIT: u64 = 12u64
+pub const MAX_RECALL_LIMIT: u64 = 256u64
+pub const DEFAULT_FRAME_TTL_MS: i64 = 3_600_000i64
+
+@derive(Copy, Eq, Show)
+pub struct StoreConfig {
+    pub durability: norma_engine.Durability = .Normal
+    pub redact_mode: norma_core.RedactMode = .Redact
+    pub read_only: bool = false
+}
+
+@derive(Eq)
+pub enum StoreError {
+    Core(norma_core.CoreError)
+    Engine(norma_engine.EngineError)
+    InvalidInput { field: str, reason: str }
+    NotFound { kind: str, id: str }
+    CasConflict { atom_id: str, expected: u64, actual: u64 }
+    StaleResurrectionBlocked { slot_key: str }
+    SupersessionCycle { atom_id: str }
+    SlotOccupied { slot_key: str }
+    SelfPromotionBlocked { reason: str }
+    AttributionBlocked { reason: str }
+    SecretRejected { rule_id: str }
+    Forbidden { space_id: str }
+    ReadOnlyStore
+}
+
+impl std.Show for StoreError {
+    fn show(x: StoreError, mut s: str) {
+        match x {
+            .Core(e) => s.push("$e")
+            .Engine(e) => s.push("$e")
+            .InvalidInput { field, reason } => s.push("invalid $field: $reason")
+            .NotFound { kind, id } => s.push("$kind not found: $id")
+            .CasConflict { atom_id, expected, actual } => s.push("cas conflict on $atom_id: expected rev $expected, actual $actual")
+            .StaleResurrectionBlocked { slot_key } => s.push("stale resurrection blocked for slot $slot_key")
+            .SupersessionCycle { atom_id } => s.push("supersession cycle detected on $atom_id")
+            .SlotOccupied { slot_key } => s.push("slot occupied: $slot_key")
+            .SelfPromotionBlocked { reason } => s.push("self-promotion blocked: $reason")
+            .AttributionBlocked { reason } => s.push("attribution blocked: $reason")
+            .SecretRejected { rule_id } => s.push("secret rejected by rule $rule_id")
+            .Forbidden { space_id } => s.push("forbidden space: $space_id")
+            .ReadOnlyStore => s.push("store opened read-only")
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct AssertRequest {
+    pub space_id: str = "global"
+    pub scope: norma_core.ScopeKey = norma_core.ScopeKey.global()
+    pub kind: norma_core.AtomKind
+    pub witness_kind: norma_core.WitnessKind = .ModelAssertion
+    pub evidence_ref: str = ""
+    pub actor_harness: str = "cli"
+    pub actor_agent: str = "agent"
+    pub session_id: str = "default"
+    pub read_cut_seq: u64 = 0u64
+    pub frame_id: Option<str> = .None
+    pub causal_parents: Vec<u64> = []
+    pub anchors: Vec<norma_core.Anchor> = []
+    pub deref_blobs: Vec<str> = []
+    pub update_atom_id: Option<str> = .None
+    pub expected_rev: Option<u64> = .None
+    pub supersedes_id: Option<str> = .None
+    pub override_supersession: bool = false
+    pub attribution_verdict: Option<norma_core.AttributionVerdict> = .None
+    pub learning_edge: Option<norma_core.LearningEdge> = .None
+    pub auto_offload_blob: bool = true
+    pub feedback_note: bool = false
+    pub custom_atom_id: Option<str> = .None
+    pub now_ms: Option<i64> = .None
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct AssertResponse {
+    pub event_seq: u64
+    pub atom: norma_core.Atom
+    pub cas_etag: str
+    pub merged_existing: bool
+    pub superseded_ids: Vec<str>
+    pub contested_conflict_group: Option<str>
+    pub redact_hits: Vec<norma_core.RedactHit>
+}
+
+@derive(Eq, Show)
+pub struct PutBlobRequest {
+    pub space_id: str = "global"
+    pub kind: norma_core.BlobKind
+    pub hint: str = ""
+    pub data: Vec<u8>
+    pub actor_harness: str = "cli"
+    pub actor_agent: str = "agent"
+    pub session_id: str = "default"
+    pub now_ms: Option<i64> = .None
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BlobSlice {
+    pub meta: norma_core.BlobMeta
+    pub byte_offset: u64
+    pub byte_len: u64
+    pub total_bytes: u64
+    pub truncated: bool
+    @std.Json(omit_empty: true)
+    pub text_utf8: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub data_hex: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct DerefRequest {
+    pub space_id: Option<str> = .None
+    pub atom_ids: Vec<str> = []
+    pub blob_ids: Vec<str> = []
+    pub byte_offset: u64 = 0u64
+    pub byte_limit: u64 = MAX_DEREF_BYTES
+    pub include_provenance: bool = false
+    pub include_quarantined: bool = false
+    pub include_superseded: bool = false
+    pub neighbor_turn_radius: u8 = 0u8
+    pub section_id: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct DerefResponse {
+    pub atoms: Vec<norma_core.Atom>
+    pub blobs: Vec<BlobSlice>
+    pub provenance: Vec<norma_core.EventRecord>
+    pub excluded_ids: Vec<str>
+    pub not_found_ids: Vec<str>
+    pub total_bytes: u64
+    pub truncated: bool
+}
+
+@derive(Eq, Show)
+pub enum TransitionAction {
+    Promote { target_tier: norma_core.EpistemicTier }
+    Corroborate { source_event_seqs: Vec<u64> }
+    Drift
+    Reverify { refreshed_anchors: Vec<norma_core.Anchor> }
+    Quarantine
+    Supersede { new_atom_id: str }
+    Retract
+    GcCompact { retention_seq_delta: u64 }
+}
+
+@derive(Eq, Show)
+pub struct TransitionRequest {
+    pub space_id: str = "global"
+    pub atom_id: str = ""
+    pub expected_rev: Option<u64> = .None
+    pub action: TransitionAction
+    pub witness_kind: norma_core.WitnessKind = .ToolReceipt
+    pub evidence_ref: str = ""
+    pub reason: Option<str> = .None
+    pub actor_harness: str = "cli"
+    pub actor_agent: str = "agent"
+    pub session_id: str = "default"
+    pub read_cut_seq: u64 = 0u64
+    pub causal_parents: Vec<u64> = []
+    pub now_ms: Option<i64> = .None
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct TransitionResponse {
+    pub event_seq: u64
+    pub atom: Option<norma_core.Atom>
+    pub compressed_chains: u64
+    pub tombstoned_atoms: u64
+    pub swept_blobs: u64
+}
+
+@derive(Eq, Show)
+pub struct FeedbackRequest {
+    pub frame_id: str
+    pub cited_atoms: Vec<str> = []
+    pub verdict: norma_core.OutcomeVerdict
+    pub outcome_kind: Option<norma_core.OutcomeKind> = .None
+    pub evidence_ref: str = ""
+    pub actor_harness: str = "cli"
+    pub actor_agent: str = "agent"
+    pub session_id: str = "default"
+    pub now_ms: Option<i64> = .None
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedbackResponse {
+    pub event_seq: u64
+    pub frame_id: str
+    pub cited_updated: Vec<str>
+    pub rent_charged: Vec<str>
+    pub auto_quarantined: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExplainCandidate {
+    pub atom_id: str
+    pub rank: Option<u64> = .None
+    pub score_milli: u64
+    pub selected: bool
+    pub reason: str
+    pub channels: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExplainReport {
+    pub space_id: str
+    pub total_candidates: u64
+    pub selected: Vec<ExplainCandidate>
+    pub excluded: Vec<ExplainCandidate>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EpistemicProjectionSignal {
+    pub posture: str
+    pub active_evidence_count: u64
+    pub profile_partition_count: u64
+    pub rule_partition_count: u64
+    pub contested_count: u64
+    pub abstention_recommended: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecommendedDeref {
+    pub kind: str
+    pub target_id: str
+    pub byte_offset: u64 = 0u64
+    pub byte_limit: u64 = 0u64
+    pub neighbor_turn_radius: u8 = 0u8
+    pub section_id: Option<str> = .None
+    pub score_milli: u64 = 1000u64
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EvidenceSufficiencyReport {
+    pub sufficient: bool
+    pub effective_budget_tokens: u32
+    pub coverage_gaps: Vec<str>
+    pub unexpanded_blob_handles: Vec<str>
+    pub bridge_candidates: Vec<str>
+    pub suggested_followup_queries: Vec<str>
+    @std.Json(omit_empty: true)
+    pub epistemic_signal: Option<EpistemicProjectionSignal> = .None
+    pub subquery_coverage: Vec<str> = []
+    pub doctree_outline: Vec<str> = []
+    pub recommended_derefs: Vec<RecommendedDeref> = []
+}
+
+@derive(Eq, Show)
+pub struct RecallRequest {
+    pub space_id: str = "global"
+    pub target_scope: norma_core.ScopeKey = norma_core.ScopeKey.global()
+    pub query: str = ""
+    pub active_symbols: Vec<str> = []
+    pub limit: u64 = DEFAULT_RECALL_LIMIT
+    pub include_quarantine: bool = false
+    pub check_file_anchors: bool = false
+    pub workspace_dir: Option<str> = .None
+    pub explain: bool = false
+    pub question_date: Option<str> = .None
+    pub reference_timestamp_ms: Option<i64> = .None
+    pub now_ms: Option<i64> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct RecallHit {
+    pub atom: norma_core.Atom
+    pub clause: str
+    pub score_milli: u64
+    pub struct_score_milli: u64
+    pub trig_score_milli: u64
+    pub lex_score_milli: u64
+    pub sem_score_milli: u64
+    pub matched_channels: Vec<str>
+    pub blobs: Vec<norma_core.BlobMeta>
+}
+
+@derive(Eq, std.Json)
+pub struct RecallResponse {
+    pub space_id: str
+    pub snapshot_seq: u64
+    pub total_candidates: u64
+    pub hits: Vec<RecallHit>
+    @std.Json(omit_empty: true)
+    pub explanation: Option<ExplainReport> = .None
+}
+
+@derive(Eq, Show)
+pub struct CompileRequest {
+    pub space_id: str = "global"
+    pub session_id: str = "default"
+    pub target_scope: norma_core.ScopeKey = norma_core.ScopeKey.global()
+    pub query: str = ""
+    pub active_symbols: Vec<str> = []
+    pub budget_tokens: u32 = norma_core.DEFAULT_BUDGET_TOKENS
+    pub prefix_ratio_milli: u16 = norma_core.DEFAULT_PREFIX_RATIO_MILLI
+    pub prev_frame_id: Option<str> = .None
+    pub known_prefix_hash: Option<str> = .None
+    pub include_quarantine: bool = false
+    pub check_file_anchors: bool = false
+    pub workspace_dir: Option<str> = .None
+    pub conflict_mode: norma_core.ConflictWireMode = .ProbeRequired
+    pub auto_deref_blobs: bool = false
+    pub deref_byte_limit: Option<u64> = .None
+    pub include_evidence_report: bool = false
+    pub dynamic_budget: bool = false
+    pub max_compile_rounds: u8 = 1u8
+    pub verify_evidence: bool = false
+    pub explain: bool = false
+    pub frame_ttl_ms: Option<i64> = .None
+    pub question_date: Option<str> = .None
+    pub reference_timestamp_ms: Option<i64> = .None
+    pub now_ms: Option<i64> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct CompileResponse {
+    pub space_id: str
+    pub epoch_num: u32
+    pub epoch_base_seq: u64
+    pub prefix_hash: str
+    pub tokens_budget: u32
+    pub pinned_prefix: Vec<norma_core.AtomRef>
+    pub prefix_block: str
+    pub prefix_unchanged: bool
+    pub snapshot_seq: u64
+    pub tokens_used: u32
+    pub frame_id: str
+    pub handles_block: str
+    pub delta_block: str
+    pub delta_exposed: Vec<norma_core.AtomRef>
+    pub emitted_blobs: Vec<str>
+    pub overflow_handles: Vec<str>
+    pub full_text: str
+    @std.Json(omit_empty: true)
+    pub available_spaces: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub space_hint: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub dereferenced_blobs: Option<Vec<BlobSlice>> = .None
+    @std.Json(omit_empty: true)
+    pub deref_truncated: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub evidence_report: Option<EvidenceSufficiencyReport> = .None
+    @std.Json(omit_empty: true)
+    pub explanation: Option<ExplainReport> = .None
+}
+
+@derive(Eq, Show)
+pub struct StatusRequest {
+    pub space_id: Option<str> = .None
+    pub list_quarantined: bool = false
+    pub list_contested: bool = false
+    pub list_drifted: bool = false
+    pub limit: u64 = 20u64
+}
+
+@derive(Eq, std.Json)
+pub struct StatusResponse {
+    pub space_id: Option<str>
+    pub head_seq: u64
+    pub prefix_epoch: u32
+    pub prefix_hash: str
+    pub total_atoms: u64
+    pub total_events: u64
+    pub total_blobs: u64
+    pub counts_by_status: Map<str, u64>
+    pub counts_by_tier: Map<str, u64>
+    pub quarantined_atoms: Vec<norma_core.Atom>
+    pub contested_atoms: Vec<norma_core.Atom>
+    pub drifted_atoms: Vec<norma_core.Atom>
+    @std.Json(omit_empty: true)
+    pub available_spaces: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub space_hint: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorOutput {
+    pub healthy: bool
+    pub version: str
+    pub head_seq: u64
+    pub total_atoms: u64
+    pub total_events: u64
+    pub total_blobs: u64
+    pub chain_ok: bool
+    pub projection_ok: bool
+    pub redactor_ok: bool
+    pub permissions_ok: bool
+    pub checks: Vec<str>
+    pub errors: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompactReport {
+    pub dry_run: bool
+    pub before_bytes: u64
+    pub after_bytes: u64
+    pub reclaimed_bytes: u64
+    pub swept_blobs: u64
+    pub pruned_events: u64
+}
+
+@derive(Eq, std.Json)
+pub struct InspectOutput {
+    pub space_id: Option<str>
+    pub head_seq: u64
+    pub atoms: Vec<norma_core.Atom>
+    pub events: Vec<norma_core.EventRecord>
+    @std.Json(omit_empty: true)
+    pub chain_ok: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub projection_ok: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExportReport {
+    pub format: str
+    pub atoms_exported: u64
+    pub blobs_exported: u64
+    pub pages_exported: u64
+    pub sha256_or_blake3: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ImportReport {
+    pub verify_only: bool
+    pub dry_run: bool
+    pub atoms_imported: u64
+    pub blobs_imported: u64
+    pub skipped: u64
+    pub head_seq: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IngestReport {
+    pub turns_ingested: u64
+    pub eav_atoms_derived: u64
+    pub atoms_inserted: u64
+    pub atoms_superseded: u64
+    pub head_seq: u64
+}

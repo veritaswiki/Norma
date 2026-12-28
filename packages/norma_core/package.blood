@@ -1,0 +1,8 @@
+Package {
+    name: "norma_core"
+    version: "0.4.4"
+    caps: []
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+}

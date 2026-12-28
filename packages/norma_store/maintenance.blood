@@ -1,0 +1,4 @@
+namespace norma_store
+
+// Maintenance: status, doctor, inspect, compact, export, import, ingest_sessions (owned by Wave 3 W3)
+priv const MAINTENANCE_READY: bool = true

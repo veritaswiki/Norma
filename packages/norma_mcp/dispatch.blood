@@ -1,0 +1,36 @@
+namespace norma_mcp
+
+@derive(Eq, Show)
+pub struct McpConfig {
+    pub harness: str = "mcp"
+    pub agent: str = "agent"
+    pub session: str = "default"
+    pub redact_mode: norma_core.RedactMode = .Redact
+}
+
+pub linear struct McpSession {
+    priv store: norma_store.Store
+    priv cfg: McpConfig
+}
+
+pub fn McpSession.new(move store: norma_store.Store, cfg: McpConfig) -> McpSession {
+    McpSession { store: move store, cfg: cfg.clone() }
+}
+
+pub fn McpSession.into_store(move s: McpSession) -> norma_store.Store {
+    let McpSession { store, cfg } = move s
+    let _ = cfg
+    move store
+}
+
+pub fn McpSession.close(move s: McpSession) needs { std.sys.Fs } {
+    let McpSession { store, cfg } = move s
+    let _ = cfg
+    norma_store.Store.close(move store)
+}
+
+pub fn McpSession.handle_line_bytes(mut s: McpSession, line: [u8]) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    .None
+}

@@ -1,0 +1,268 @@
+namespace norma_store
+
+pub linear struct Store {
+    priv engine: norma_engine.Engine
+    priv cfg: StoreConfig
+    priv frame_cache: Map<str, norma_core.Frame>
+}
+
+pub fn Store.open(data_dir: str, cfg: StoreConfig) -> Store
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    let eng = try {
+        if cfg.read_only {
+            norma_engine.Engine.open_ro(data_dir)?
+        } else {
+            norma_engine.Engine.open_rw(data_dir, cfg.durability)?
+        }
+    } catch {
+        e => fail StoreError.Engine(e)
+    }
+    Store { engine: move eng, cfg: cfg, frame_cache: Map.new() }
+}
+
+pub fn Store.open_ro(data_dir: str) -> Store
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    Store.open(data_dir, StoreConfig { read_only: true })?
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { engine, cfg, frame_cache } = move s
+    let _ = (cfg, frame_cache)
+    norma_engine.Engine.close(move engine)
+}
+
+pub fn Store.assert_atom(mut s: Store, req: AssertRequest) -> AssertResponse
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    fail StoreError.InvalidInput { field: "store", reason: "not implemented" }
+}
+
+pub fn Store.assert_batch(mut s: Store, space_id: str, reqs: Vec<AssertRequest>) -> Vec<AssertResponse>
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    []
+}
+
+pub fn Store.put_blob(mut s: Store, req: PutBlobRequest) -> norma_core.BlobMeta
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    fail StoreError.InvalidInput { field: "blob", reason: "not implemented" }
+}
+
+pub fn Store.transition(mut s: Store, req: TransitionRequest) -> TransitionResponse
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    TransitionResponse {
+        event_seq: 0u64,
+        atom: .None,
+        compressed_chains: 0u64,
+        tombstoned_atoms: 0u64,
+        swept_blobs: 0u64,
+    }
+}
+
+pub fn Store.feedback(mut s: Store, req: FeedbackRequest) -> FeedbackResponse
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    FeedbackResponse {
+        event_seq: 0u64,
+        frame_id: req.frame_id.clone(),
+        cited_updated: [],
+        rent_charged: [],
+        auto_quarantined: [],
+    }
+}
+
+pub fn Store.recall(s: Store, req: RecallRequest) -> RecallResponse
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    RecallResponse {
+        space_id: req.space_id.clone(),
+        snapshot_seq: s.engine.head_seq(),
+        total_candidates: 0u64,
+        hits: [],
+        explanation: .None,
+    }
+}
+
+pub fn Store.compile(mut s: Store, req: CompileRequest) -> CompileResponse
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    let empty_hash = norma_core.compute_blob_id(b"")
+    CompileResponse {
+        space_id: req.space_id.clone(),
+        epoch_num: 1u32,
+        epoch_base_seq: s.engine.head_seq(),
+        prefix_hash: empty_hash,
+        tokens_budget: req.budget_tokens,
+        pinned_prefix: [],
+        prefix_block: "",
+        prefix_unchanged: false,
+        snapshot_seq: s.engine.head_seq(),
+        tokens_used: 8u32,
+        frame_id: "00000000000000000000000000",
+        handles_block: "",
+        delta_block: "[SCOPED_DELTA]\n[/SCOPED_DELTA]",
+        delta_exposed: [],
+        emitted_blobs: [],
+        overflow_handles: [],
+        full_text: "[SCOPED_DELTA]\n[/SCOPED_DELTA]",
+    }
+}
+
+pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    DerefResponse {
+        atoms: [],
+        blobs: [],
+        provenance: [],
+        excluded_ids: [],
+        not_found_ids: [],
+        total_bytes: 0u64,
+        truncated: false,
+    }
+}
+
+pub fn Store.status(s: Store, req: StatusRequest) -> StatusResponse
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    let statuses: Map<str, u64> = Map.new()
+    statuses.insert("active", 0u64)
+    statuses.insert("contested", 0u64)
+    statuses.insert("superseded", 0u64)
+    statuses.insert("quarantine", 0u64)
+    statuses.insert("drifted", 0u64)
+    statuses.insert("tombstone", 0u64)
+    let tiers: Map<str, u64> = Map.new()
+    tiers.insert("e0_hypothesis", 0u64)
+    tiers.insert("e1_corroborated", 0u64)
+    tiers.insert("e2_verified", 0u64)
+    tiers.insert("e3_axiom", 0u64)
+    StatusResponse {
+        space_id: req.space_id.clone(),
+        head_seq: s.engine.head_seq(),
+        prefix_epoch: 0u32,
+        prefix_hash: norma_core.compute_blob_id(b""),
+        total_atoms: 0u64,
+        total_events: 0u64,
+        total_blobs: 0u64,
+        counts_by_status: move statuses,
+        counts_by_tier: move tiers,
+        quarantined_atoms: [],
+        contested_atoms: [],
+        drifted_atoms: [],
+    }
+}
+
+pub fn Store.doctor(s: Store, workspace_dir: Option<str>) -> DoctorOutput
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    DoctorOutput {
+        healthy: true,
+        version: norma_core.NORMA_VERSION,
+        head_seq: s.engine.head_seq(),
+        total_atoms: 0u64,
+        total_events: 0u64,
+        total_blobs: 0u64,
+        chain_ok: true,
+        projection_ok: true,
+        redactor_ok: true,
+        permissions_ok: true,
+        checks: [],
+        errors: [],
+    }
+}
+
+pub fn Store.inspect(
+    s: Store,
+    space_id: Option<str>,
+    atom_id: Option<str>,
+    quarantined: bool,
+    contested: bool,
+    drifted: bool,
+    events_limit: u64,
+    verify_chain: bool,
+    verify_projection: bool,
+) -> InspectOutput needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    InspectOutput {
+        space_id: space_id.clone(),
+        head_seq: s.engine.head_seq(),
+        atoms: [],
+        events: [],
+    }
+}
+
+pub fn Store.compact(mut s: Store, dry_run: bool, keep_events: bool) -> CompactReport
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    CompactReport {
+        dry_run: dry_run,
+        before_bytes: 0u64,
+        after_bytes: 0u64,
+        reclaimed_bytes: 0u64,
+        swept_blobs: 0u64,
+        pruned_events: 0u64,
+    }
+}
+
+pub fn Store.export_jsonl(
+    s: Store,
+    out_path: str,
+    space_id: Option<str>,
+    include_superseded: bool,
+) -> ExportReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    ExportReport { format: "jsonl", atoms_exported: 0u64, blobs_exported: 0u64, pages_exported: 0u64, sha256_or_blake3: "" }
+}
+
+pub fn Store.export_backup(s: Store, out_dir: str) -> ExportReport
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
+{
+    ExportReport { format: "nmg1-backup", atoms_exported: 0u64, blobs_exported: 0u64, pages_exported: 0u64, sha256_or_blake3: "" }
+}
+
+pub fn Store.export_markdown_wiki(
+    s: Store,
+    out_dir: Option<str>,
+    space_id: Option<str>,
+    include_superseded: bool,
+    single_page: Option<str>,
+) -> (ExportReport, Map<str, str>) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    (
+        ExportReport { format: "markdown-wiki", atoms_exported: 0u64, blobs_exported: 0u64, pages_exported: 0u64, sha256_or_blake3: "" },
+        Map.new(),
+    )
+}
+
+pub fn Store.import_jsonl(
+    mut s: Store,
+    in_path: str,
+    verify_only: bool,
+    dry_run: bool,
+) -> ImportReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    ImportReport {
+        verify_only: verify_only,
+        dry_run: dry_run,
+        atoms_imported: 0u64,
+        blobs_imported: 0u64,
+        skipped: 0u64,
+        head_seq: s.engine.head_seq(),
+    }
+}
+
+pub fn Store.ingest_sessions(
+    mut s: Store,
+    space_id: str,
+    format: str,
+    in_path: str,
+) -> IngestReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    IngestReport {
+        turns_ingested: 0u64,
+        eav_atoms_derived: 0u64,
+        atoms_inserted: 0u64,
+        atoms_superseded: 0u64,
+        head_seq: s.engine.head_seq(),
+    }
+}

@@ -1,0 +1,4 @@
+namespace norma_mcp
+
+// Ingress @secret:* / StrictReject firewall & recursive JSON egress scrubber (owned by Wave 3 W4)
+priv const FIREWALL_READY: bool = true

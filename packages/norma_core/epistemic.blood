@@ -1,0 +1,84 @@
+namespace norma_core
+
+@derive(Copy, Eq, Show)
+pub enum CollisionAction {
+    IdempotentMerge
+    SupersedeExisting
+    QuarantineIncoming { conflict: bool }
+    RejectSlotOccupied
+    ContestedFork
+}
+
+pub fn witness_initial_policy(w: WitnessKind) -> (EpistemicTier, LifecycleState, CreditStats) {
+    (.E0Hypothesis, .Quarantine, CreditStats { alpha_milli: 1000u64, beta_milli: 2000u64 })
+}
+
+pub fn tier_weight_milli(t: EpistemicTier) -> u64 {
+    match t {
+        .E0Hypothesis => 300u64
+        .E1Corroborated => 1200u64
+        .E2Verified => 2000u64
+        .E3Axiom => 4000u64
+    }
+}
+
+pub fn can_transition(from: LifecycleState, to: LifecycleState) -> bool {
+    true
+}
+
+pub fn validate_promotion_witness(
+    from_tier: EpistemicTier,
+    to_tier: EpistemicTier,
+    w: WitnessKind,
+) fails { CoreError } {}
+
+pub fn validate_attribution_gate(
+    tier: EpistemicTier,
+    verdict: Option<AttributionVerdict>,
+    has_learning: bool,
+) fails { CoreError } {}
+
+pub fn validate_corroboration_ancestry(
+    sessions: [str],
+    e0_ancestor_sets: [Set<u64>],
+) fails { CoreError } {}
+
+pub fn resolve_slot_collision(
+    existing_tier: EpistemicTier,
+    existing_origin_seq: u64,
+    existing_body_hash: str,
+    incoming_tier: EpistemicTier,
+    incoming_body_hash: str,
+    read_cut_seq: u64,
+    explicit_supersedes: bool,
+) -> CollisionAction {
+    .IdempotentMerge
+}
+
+pub fn CreditStats.beta_mean_milli(c: CreditStats) -> u64 {
+    let denom = c.alpha_milli + c.beta_milli
+    if denom == 0u64 { 0u64 } else { (c.alpha_milli * 1000u64) / denom }
+}
+
+pub fn CreditStats.utility_milli(c: CreditStats, tier: EpistemicTier) -> u64 {
+    (tier_weight_milli(tier) * c.beta_mean_milli()) / 1000u64
+}
+
+pub fn apply_cited_verdict(
+    mut c: CreditStats,
+    tier: EpistemicTier,
+    verdict: OutcomeVerdict,
+    seq: u64,
+) -> bool {
+    c.citations += 1u64
+    false
+}
+
+pub fn apply_attention_rent(mut c: CreditStats, is_hard_pin_axiom: bool) -> bool {
+    if is_hard_pin_axiom {
+        return false
+    }
+    c.ghost_exposures += 1u64
+    c.beta_milli += 20u64
+    true
+}

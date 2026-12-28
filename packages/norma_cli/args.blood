@@ -1,0 +1,24 @@
+namespace norma_cli
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_ERROR: u8 = 1u8
+pub const EXIT_INVALID_ARG: u8 = 2u8
+
+@derive(Eq)
+pub enum CliError {
+    InvalidArgument { msg: str }
+    Store(norma_store.StoreError)
+    Io { msg: str }
+    CheckFailed
+}
+
+impl std.Show for CliError {
+    fn show(x: CliError, mut s: str) {
+        match x {
+            .InvalidArgument { msg } => s.push("invalid argument: $msg")
+            .Store(e) => s.push("$e")
+            .Io { msg } => s.push("io error: $msg")
+            .CheckFailed => s.push("check failed")
+        }
+    }
+}

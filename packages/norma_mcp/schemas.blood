@@ -1,0 +1,31 @@
+namespace norma_mcp
+
+pub const MCP_PROTOCOL_VERSION: str = "2025-03-26"
+pub const MAX_REQUEST_BODY_BYTES: u64 = 262_144u64
+pub const MAX_JSONRPC_BATCH_SIZE: u64 = 32u64
+pub const MAX_COMPILE_EGRESS_BYTES: u64 = 32_768u64
+pub const MAX_STANDARD_EGRESS_BYTES: u64 = 16_384u64
+pub const MAX_ERROR_MESSAGE_BYTES: u64 = 4_096u64
+
+pub const ERR_FORBIDDEN: i32 = -32003i32
+pub const ERR_SECRET_REJECTED: i32 = -32022i32
+
+// SSOT tool name constants (checked by scripts/verify-norma.py mcp-docs-subset)
+pub const TOOL_MEM_COMPILE: str = "mem_compile"
+pub const TOOL_MEM_DEREF: str = "mem_deref"
+pub const TOOL_MEM_ASSERT: str = "mem_assert"
+pub const TOOL_MEM_ASSERT_BATCH: str = "mem_assert_batch"
+pub const TOOL_MEM_BLOB_PUT: str = "mem_blob_put"
+pub const TOOL_MEM_TRANSITION: str = "mem_transition"
+pub const TOOL_MEM_FEEDBACK: str = "mem_feedback"
+pub const TOOL_MEM_STATUS: str = "mem_status"
+pub const TOOL_MEM_WIKI_EXPORT: str = "mem_wiki_export"
+
+pub fn tool_definitions_json() -> Vec<std.json.Value> {
+    []
+}
+
+pub fn verify_flat_schema_hygiene(schema: std.json.Value) -> bool {
+    let _ = schema
+    true
+}

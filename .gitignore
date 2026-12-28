@@ -1,4 +1,6 @@
 /target/
+.blood/
+*.profraw
 **/__pycache__/
 .local_cache/
 .env

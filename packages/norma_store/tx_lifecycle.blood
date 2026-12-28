@@ -1,0 +1,4 @@
+namespace norma_store
+
+// Lifecycle transitions, feedback credit/rent, blob_put & deref (owned by Wave 3 W3: store-impl)
+priv const TX_LIFECYCLE_READY: bool = true

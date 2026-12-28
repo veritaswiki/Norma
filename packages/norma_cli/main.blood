@@ -1,0 +1,7 @@
+namespace norma_cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli_args(std.os.args())
+    }
+}

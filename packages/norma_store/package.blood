@@ -1,0 +1,10 @@
+Package {
+    name: "norma_store"
+    version: "0.4.4"
+    caps: [.Fs, .Clock]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "norma_core", caps: [] }
+        Dep { name: "norma_engine", caps: [.Fs, .Clock] }
+    ]
+}

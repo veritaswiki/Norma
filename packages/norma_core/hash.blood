@@ -1,0 +1,29 @@
+namespace norma_core
+
+pub fn compute_slot_key(space_id: str, scope: ScopeKey, kind: AtomKind) -> Option<str> {
+    .None
+}
+
+pub fn compute_body_hash(kind: AtomKind) -> str {
+    std.enc.hex_32(std.hash.blake3(b""))
+}
+
+pub fn compute_conflict_group(slot_key: str, id_a: str, id_b: str) -> str {
+    "0000000000000000"
+}
+
+pub fn compute_event_hash_v2(
+    prev_hash: [u8; 32],
+    seq: u64,
+    space_id: str,
+    atom_id: str,
+    event_type: EventType,
+    canonical_payload_json: str,
+) -> ([u8; 32], [u8; 32]) {
+    ([0u8; 32], [0u8; 32])
+}
+
+pub fn compute_blob_id(bytes: [u8]) -> str {
+    let hex = std.enc.hex_32(std.hash.blake3(bytes))
+    "b3:$hex"
+}

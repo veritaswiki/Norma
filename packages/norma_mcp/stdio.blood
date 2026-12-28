@@ -1,0 +1,5 @@
+namespace norma_mcp
+
+pub fn serve_stdio(mut s: McpSession)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{}

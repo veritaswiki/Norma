@@ -1,0 +1,4 @@
+namespace norma_store
+
+// Recall Stage 1: candidate generation + explicit contested-slot matcher (owned by Wave 3 W3: store-impl)
+priv const RECALL_STAGE_1: u8 = 1u8

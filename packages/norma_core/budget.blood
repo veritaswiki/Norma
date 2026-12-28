@@ -1,0 +1,92 @@
+namespace norma_core
+
+@derive(Copy, Eq, Show, Default)
+pub struct TokenCounter {
+    pub raw_bytes: u64 = 0u64
+    pub effective_bytes: u64 = 0u64
+    pub punct_runs: u64 = 0u64
+    pub starts_with_punct: bool = false
+    pub ends_with_punct: bool = false
+}
+
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8)
+        || (b >= 58u8 && b <= 64u8)
+        || (b >= 91u8 && b <= 96u8)
+        || (b >= 123u8 && b <= 126u8)
+}
+
+pub fn TokenCounter.new() -> TokenCounter {
+    TokenCounter {}
+}
+
+pub fn TokenCounter.extend_bytes(mut c: TokenCounter, bytes: [u8]) {
+    if bytes.len == 0u64 {
+        return
+    }
+    let was_empty = c.raw_bytes == 0u64
+    c.raw_bytes += bytes.len
+    c.effective_bytes += bytes.len
+    let in_punct = c.ends_with_punct
+    for i in 0u64..bytes.len {
+        let b = bytes[i]
+        let punct = is_ascii_punct(b)
+        if was_empty && i == 0u64 {
+            c.starts_with_punct = punct
+        }
+        if b >= 0xE0u8 {
+            c.effective_bytes += 2u64
+            in_punct = false
+        } else if punct {
+            if !in_punct {
+                c.punct_runs += 1u64
+                in_punct = true
+            } else {
+                c.effective_bytes += 1u64
+            }
+        } else {
+            in_punct = false
+        }
+    }
+    c.ends_with_punct = in_punct
+}
+
+pub fn TokenCounter.merge(a: TokenCounter, b: TokenCounter) -> TokenCounter {
+    if a.raw_bytes == 0u64 {
+        return b
+    }
+    if b.raw_bytes == 0u64 {
+        return a
+    }
+    let eff = a.effective_bytes + b.effective_bytes
+    let runs = a.punct_runs + b.punct_runs
+    if a.ends_with_punct && b.starts_with_punct {
+        eff += 1u64
+        runs -= 1u64
+    }
+    TokenCounter {
+        raw_bytes: a.raw_bytes + b.raw_bytes,
+        effective_bytes: eff,
+        punct_runs: runs,
+        starts_with_punct: a.starts_with_punct,
+        ends_with_punct: b.ends_with_punct,
+    }
+}
+
+pub fn TokenCounter.tokens(c: TokenCounter) -> u32 {
+    if c.raw_bytes == 0u64 {
+        return 0u32
+    }
+    let base = (c.effective_bytes + 2u64) / 3u64
+    (base + (c.punct_runs / 2u64) + 2u64).to_u32()
+}
+
+pub fn estimate_tokens_bytes(bytes: [u8]) -> u32 {
+    let c = TokenCounter.new()
+    c.extend_bytes(bytes)
+    c.tokens()
+}
+
+pub fn estimate_tokens(text: str) -> u32 {
+    estimate_tokens_bytes(std.bytes.of_str(text))
+}

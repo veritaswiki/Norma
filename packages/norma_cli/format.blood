@@ -1,0 +1,33 @@
+namespace norma_cli
+
+@derive(Eq, std.Json)
+pub struct RecallHitOutput {
+    pub atom_id: str
+    pub revision: u64
+    pub tier: str
+    pub status: str
+    pub scope: str
+    pub blob_refs: Vec<str>
+    pub atom: norma_core.Atom
+    pub clause: str
+    pub score_milli: u64
+    pub struct_score_milli: u64
+    pub trig_score_milli: u64
+    pub lex_score_milli: u64
+    pub sem_score_milli: u64
+    pub matched_channels: Vec<str>
+    pub blobs: Vec<norma_core.BlobMeta>
+}
+
+@derive(Eq, std.Json)
+pub struct RecallCliOutput {
+    pub space_id: str
+    pub query: str
+    pub scope: str
+    pub snapshot_seq: u64
+    pub total_candidates: u64
+    pub elapsed_us: u64
+    pub hits: Vec<RecallHitOutput>
+    @std.Json(omit_empty: true)
+    pub explanation: Option<norma_store.ExplainReport> = .None
+}

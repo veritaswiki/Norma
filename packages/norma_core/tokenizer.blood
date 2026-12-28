@@ -1,0 +1,22 @@
+namespace norma_core
+
+@derive(Copy, Eq, Show)
+pub struct TokenSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn tokenize_terms(text: str) -> Vec<str> {
+    let _ = text
+    []
+}
+
+pub fn normalize_alias_terms(term: str) -> Vec<str> {
+    let _ = term
+    []
+}
+
+pub fn parse_question_date_ms(raw: str) -> i64 fails { CoreError } {
+    let _ = raw
+    0i64
+}

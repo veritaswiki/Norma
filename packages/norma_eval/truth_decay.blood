@@ -1,0 +1,20 @@
+namespace norma_eval
+
+pub fn run_truth_decay_benchmark(seed: u64) -> TruthDecayReport
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    TruthDecayReport {
+        ok: false,
+        passed: false,
+        version: norma_core.NORMA_VERSION,
+        seed: seed,
+        supersession_ok: false,
+        contested_forks_ok: false,
+        anti_laundering_ok: false,
+        file_anchor_drift_ok: false,
+        deterministic_repro_ok: false,
+        proof_hash: "",
+        latency_p50_us: 0u64,
+        latency_p99_us: 0u64,
+    }
+}

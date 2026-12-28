@@ -1,0 +1,4 @@
+namespace norma_eval
+
+// Seeded std.Tape property suites & SimFs/FaultFs crash matrix (owned by Wave 3 W5)
+priv const PROP_CRASH_READY: bool = true

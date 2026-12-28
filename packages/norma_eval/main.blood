@@ -1,0 +1,19 @@
+namespace norma_eval
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0u64 && (args[0] == "-V" || args[0] == "--version") {
+            let ver = "norma-eval ${norma_core.NORMA_VERSION}\n"
+            try {
+                std.sys.Stdio.write_out(std.bytes.of_str(ver))?
+                return 0u8
+            } catch {
+                std.sys.IoError { .. } => return 1u8
+            }
+        }
+        let _ = run_truth_decay_benchmark(FIXED_SEED)
+        let _ = run_gates([], FIXED_SEED, "")
+        0u8
+    }
+}
