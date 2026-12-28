@@ -31,7 +31,7 @@ pub(crate) const ENV_G20_OUT: &str = "NORMA_EVAL_G20_OUT";
 pub(crate) const ENV_G21_SPEC: &str = "NORMA_EVAL_G21_SPEC";
 pub(crate) const ENV_G21_OUT: &str = "NORMA_EVAL_G21_OUT";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct IsolatedBenchQuery {
     pub(super) space_id: String,
     scope: ScopeKey,
@@ -80,7 +80,7 @@ impl From<&BenchQuery> for IsolatedBenchQuery {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct IsolatedG18Spec {
     pub(super) work_dir: PathBuf,
     corpus_mode_label: String,
@@ -120,7 +120,7 @@ impl FromJson for IsolatedG18Spec {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct IsolatedG20Spec {
     pub(super) seed: u64,
     pub(super) v010_seed_atoms_per_sec: f64,
@@ -151,7 +151,7 @@ impl FromJson for IsolatedG20Spec {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct IsolatedG21Spec {
     pub(super) seed: u64,
     pub(super) prereq: EffectivenessPrerequisite,

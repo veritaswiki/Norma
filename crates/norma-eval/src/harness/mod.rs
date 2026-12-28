@@ -281,7 +281,7 @@ impl FromJson for GateResult {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EvalScorecard {
     pub seed: String,
     pub norma_binary: String,
@@ -293,6 +293,19 @@ pub struct EvalScorecard {
     pub timing: ScorecardTiming,
     pub environment: EvalEnvironment,
     pub gates: Vec<GateResult>,
+}
+
+// Use the explicit report format for details. A failed gate can include
+// unredacted input in its error message, metrics or command line.
+impl std::fmt::Debug for EvalScorecard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvalScorecard")
+            .field("all_passed", &self.all_passed)
+            .field("passed_count", &self.passed_count)
+            .field("total_count", &self.total_count)
+            .field("total_duration_ms", &self.total_duration_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EvalScorecard {

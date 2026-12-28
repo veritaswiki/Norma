@@ -61,7 +61,7 @@ pub struct SecretPatternIssue {
     pub hit_count: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WorkspaceLintReport {
     pub workspace_dir: PathBuf,
     pub space_filter: Option<String>,
@@ -75,6 +75,17 @@ pub struct WorkspaceLintReport {
     pub broken_wikilinks: Vec<BrokenWikilinkIssue>,
     pub secret_pattern_hits: Vec<SecretPatternIssue>,
     pub total_issues: usize,
+}
+
+impl std::fmt::Debug for WorkspaceLintReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceLintReport")
+            .field("clean", &self.clean)
+            .field("markdown_files_scanned", &self.markdown_files_scanned)
+            .field("contested_atom_count", &self.contested_atom_count)
+            .field("total_issues", &self.total_issues)
+            .finish_non_exhaustive()
+    }
 }
 
 fn collect_live_atoms_for_lint(

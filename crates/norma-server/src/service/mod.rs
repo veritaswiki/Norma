@@ -31,13 +31,26 @@ mod wire_compile;
 
 pub(crate) use wire_compile::WireCompilePayload;
 
-#[derive(Debug)]
 pub(crate) enum ServiceError {
     BadRequest(String),
     BadJson(JsonValue),
     Forbidden(String),
     SecretRejected(String),
     Internal(String),
+}
+
+// Error payloads may include the original JSON request or data from a store.
+impl std::fmt::Debug for ServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let variant = match self {
+            Self::BadRequest(_) => "BadRequest",
+            Self::BadJson(_) => "BadJson",
+            Self::Forbidden(_) => "Forbidden",
+            Self::SecretRejected(_) => "SecretRejected",
+            Self::Internal(_) => "Internal",
+        };
+        f.debug_tuple(variant).finish_non_exhaustive()
+    }
 }
 
 impl From<String> for ServiceError {

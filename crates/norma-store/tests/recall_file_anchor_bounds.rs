@@ -13,6 +13,25 @@ use norma_store::{
 const MAX_FILE_ANCHOR_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FILE_ANCHOR_PROBES: usize = 256;
 
+#[test]
+fn debug_summary_omits_queries_and_workspace_identifiers() {
+    let mut recall = RecallRequest::new("private-space", "private-query");
+    recall.workspace_dir = Some("private-path".into());
+    recall.session_id = Some("private-session".into());
+    recall
+        .external_semantic_seeds
+        .push(("private-seed".into(), 1));
+    let mut compile = CompileRequest::new(recall.space_id.clone());
+    compile.query = recall.query.clone();
+    compile.session_id = "private-session".into();
+    compile.workspace_dir = recall.workspace_dir.clone();
+    compile.external_semantic_seeds = recall.external_semantic_seeds.clone();
+    for text in [format!("{recall:?}"), format!("{compile:#?}")] {
+        assert!(!text.contains("private-"));
+        assert!(text.contains("check_file_anchors"));
+    }
+}
+
 fn open_temp_store() -> (norma_store::TempDirGuard, NormaStore) {
     let dir = norma_store::TempDirGuard::new("norma-store-test").expect("tempdir");
     let store =

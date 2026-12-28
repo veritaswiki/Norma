@@ -2,7 +2,7 @@ use crate::redact::RedactError;
 
 use super::{EpistemicTier, LifecycleState};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CoreError {
     AtomTooLarge {
         tokens: u32,
@@ -42,6 +42,45 @@ pub enum CoreError {
         max: u32,
     },
     InvalidInput(String),
+}
+
+// Keep diagnostic categories and numeric bounds without forwarding arbitrary
+// reasons, rule fields, or atom identifiers to debug logs.
+impl std::fmt::Debug for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::AtomTooLarge { tokens, max } => {
+                return f
+                    .debug_struct("AtomTooLarge")
+                    .field("tokens", tokens)
+                    .field("max", max)
+                    .finish();
+            }
+            Self::BudgetTooSmall { budget, min } => {
+                return f
+                    .debug_struct("BudgetTooSmall")
+                    .field("budget", budget)
+                    .field("min", min)
+                    .finish();
+            }
+            Self::BudgetTooLarge { budget, max } => {
+                return f
+                    .debug_struct("BudgetTooLarge")
+                    .field("budget", budget)
+                    .field("max", max)
+                    .finish();
+            }
+            Self::SecretRejected(_) => "SecretRejected",
+            Self::InvalidTransition { .. } => "InvalidTransition",
+            Self::SelfPromotionBlocked { .. } => "SelfPromotionBlocked",
+            Self::AttributionBlocked { .. } => "AttributionBlocked",
+            Self::SlotOccupied { .. } => "SlotOccupied",
+            Self::StaleResurrectionBlocked { .. } => "StaleResurrectionBlocked",
+            Self::SupersessionCycle { .. } => "SupersessionCycle",
+            Self::InvalidInput(_) => "InvalidInput",
+        };
+        f.debug_struct(name).finish_non_exhaustive()
+    }
 }
 
 impl From<RedactError> for CoreError {
@@ -107,5 +146,24 @@ impl std::error::Error for CoreError {
             Self::SecretRejected(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_summary_keeps_error_categories_and_omits_input() {
+        let err = CoreError::InvalidInput("private-input".into());
+        assert!(format!("{err:?}").contains("InvalidInput"));
+        assert!(!format!("{err:#?}").contains("private-input"));
+        assert_eq!(err.to_string(), "invalid input: private-input");
+        let err = CoreError::SecretRejected(RedactError::SecretRejected {
+            rule_id: "private-rule".into(),
+            field: "private-field".into(),
+        });
+        assert!(!format!("{err:?}").contains("private-"));
+        assert!(std::error::Error::source(&err).is_some());
     }
 }

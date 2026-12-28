@@ -11,12 +11,21 @@ use norma_store::{DurabilityMode, StoreConfig};
 
 use crate::error::CliError;
 
-#[derive(Debug)]
 pub struct Cli {
     pub data_dir: Option<PathBuf>,
     pub durability: CliDurability,
     pub strict_reject_secrets: bool,
     pub command: Command,
+}
+
+// Arguments can contain raw queries, evidence, and local paths before redaction.
+impl fmt::Debug for Cli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cli")
+            .field("durability", &self.durability)
+            .field("strict_reject_secrets", &self.strict_reject_secrets)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -61,7 +61,6 @@ impl PreparedRecall {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct RecallParams<'a> {
     pub(super) space_id: &'a str,
     pub(super) target_scope: &'a ScopeKey,
