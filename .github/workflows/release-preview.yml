@@ -8,6 +8,11 @@ on:
         type: choice
         options: [both, linux-x86_64, darwin-arm64]
         default: both
+      macos_runner:
+        description: "Apple Silicon runner (ignored for Linux-only builds)"
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
       stage_draft:
         description: "Owner only. Stage tested files on the existing draft for this ref. Never publish or replace assets."
         type: boolean
@@ -27,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-preview-${{ github.ref }}-${{ inputs.platform }}
+  group: release-preview-${{ github.ref }}-${{ inputs.platform }}-${{ inputs.stage_draft && 'staging' || inputs.macos_runner }}
   cancel-in-progress: false
 
 env:
@@ -68,7 +73,7 @@ jobs:
   build-preview:
     needs: verify-registry-manifest
     name: Build Preview (${{ matrix.target_name }})
-    runs-on: ${{ matrix.target_name == 'linux-x86_64' && 'ubuntu-latest' || 'macos-26' }}
+    runs-on: ${{ matrix.target_name == 'linux-x86_64' && 'ubuntu-latest' || (inputs.macos_runner == 'macos-15' && 'macos-15' || 'macos-26') }}
     strategy:
       fail-fast: false
       matrix:
@@ -92,7 +97,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: preview-${{ matrix.target_name }}-${{ env.RUSTUP_TOOLCHAIN }}
+          key: preview-${{ matrix.target_name }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ runner.os == 'macOS' && inputs.macos_runner || 'linux' }}
 
       - name: Build preview zipapp and SHA-256
         run: bash "$PACKAGE_SCRIPT"
