@@ -16,7 +16,7 @@ version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"
 bundle="norma-${version}-linux-x64.mcpb"
 (cd target && sha256sum -c "$bundle.sha256")
 python3 -B -m unittest -v scripts/test_mcp_registry.py
-python3 -B scripts/check-mcp-registry.py --repo . --bundle "target/$bundle" --json
+python3 -B scripts/check-mcp-registry.py --repo . --json
 ```
 
 For a new release, update `packaging/mcpb/manifest.json` with the workspace
@@ -25,18 +25,32 @@ extraction before using its SHA-256 and fixed GitHub release URL in
 `server.json`. The zipapp has its own digest. Build tools and host libraries
 can affect the bytes, so compare the exact assets selected for distribution.
 For a hosted build, put the downloaded MCPB and its matching `.sha256` file
-in the same directory. Pass the downloaded path to `--bundle` from the tagged
-source tree. The check inspects the executable header and mode, embedded
-manifest, license notices and lockfile without launching the server.
+in `dist/`. From the corresponding source revision, run the following check
+against the download. It checks the release digest, executable header and mode,
+embedded manifest, license notices and lockfile without launching the server.
+
+```bash
+python3 -B scripts/check-mcp-registry.py --repo . --bundle "dist/$bundle" --json
+```
 
 ## Registry submission is separate
 
-`server.json` is offline metadata for `io.github.veritaswiki/norma`. Local
+`server.json` describes [io.github.veritaswiki/norma](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.veritaswiki%2Fnorma/versions/latest). Local
 checks cover the version, URL, digest, stdio transport and common metadata
 errors. A GitHub preview does not register the server. Before a separately
 authorized registry publication, verify the namespace owner, check the
 [registry requirements](https://modelcontextprotocol.io/registry/quickstart),
-run `mcp-publisher validate packaging/mcp-registry/server.json` and test
-install, restart and removal on a compatible client. The namespace owner
-publishes through the official CLI and verifies the listing. Keep credentials
-out of the repository and do not publish from CI.
+test installation, restart and removal on a compatible client, and verify
+the public GitHub download anonymously. The namespace owner can then use the
+official CLI from the repository root. Complete the device login on GitHub.
+
+```bash
+mcp-publisher validate packaging/mcp-registry/server.json
+mcp-publisher login github
+mcp-publisher publish --skip-existing packaging/mcp-registry/server.json
+curl -fsS "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.veritaswiki%2Fnorma/versions/$version"
+```
+
+Confirm that the version is active and the package URL, SHA-256 and stdio
+transport match the manifest. Check the latest listing as well. Keep
+credentials out of the repository and do not publish from CI.

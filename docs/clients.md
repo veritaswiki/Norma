@@ -1,6 +1,6 @@
 # Local MCP clients · 本地 MCP 客户端
 
-Norma provides a local stdio MCP server. [Verify and install the Linux preview](linux-preview.md) first. The one-shot demo deletes its temporary server. For [Codex](https://developers.openai.com/codex/mcp/), use the separate `--codex-add` step in that guide, then `codex mcp get norma-preview`. Remove with `codex mcp remove norma-preview`.
+Norma provides a local stdio MCP server. [Verify and install the preview](linux-preview.md) first. The one-shot demo deletes its temporary server. For [Codex](https://developers.openai.com/codex/mcp/), use the separate `--codex-add` step in that guide, then `codex mcp get norma-preview`. Remove with `codex mcp remove norma-preview`.
 
 Norma 提供本地 stdio MCP 服务。先按[试用说明](linux-preview.md)校验并执行 `--install`，一次性演示不保留程序。Codex 另行执行 `--codex-add`，用上面的命令检查和移除。
 
@@ -14,6 +14,17 @@ Codex on PATH to repeat the check. The script skips Codex if it is absent.
 Linux 预览版 0.4.4 在临时 Codex 配置中实测了七项工具调用。测试写入模拟日志和端口、
 编译上下文、取回记录、提升事实等级、提交反馈并检查状态，重启后也能读回端口。
 复跑上面的脚本时，请确保 PATH 中有 Codex，否则脚本会跳过客户端测试。
+
+For the [Linux MCPB](linux-preview.md#native-mcp-bundle--原生-mcp-包), we used
+`@anthropic-ai/mcpb` 2.1.2 to unpack the bundle and generate the launch command.
+The SDK required a data directory. We passed its command and arguments to
+Codex over the standard registration interface. All seven calls and the
+restart check passed, including with spaces in the paths. Removing the
+registration and unpacked files preserved the synthetic store.
+
+Linux 原生包由 MCPB SDK 解包。指定私有数据目录后，SDK 生成启动命令，
+测试再把命令和参数交给 Codex 注册。路径含空格时，七项工具调用和重启读取
+也通过了。移除注册与解包文件后，模拟数据库保持原样。
 
 An additional upgrade test wrote a synthetic port with 0.4.3, backed up the
 closed store and installed 0.4.4. The registered client read the port after

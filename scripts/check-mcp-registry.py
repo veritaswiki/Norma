@@ -13,6 +13,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import sys
 import tomllib
 import zipfile
@@ -63,9 +64,18 @@ def check_bundle_contents(bundle: Path, repo_root: Path, digest: str) -> None:
         raise ValueError("bundle checksum file does not match its bytes and filename")
     with zipfile.ZipFile(bundle) as archive:
         names = archive.namelist()
-        if len(names) != len(set(names)) or "__main__.py" in names:
-            raise ValueError("unexpected duplicate or zipapp entry in native bundle")
-        for name in ("manifest.json", "LICENSE", "NOTICE", "THIRD_PARTY.md", "Cargo.lock"):
+        source_files = {"manifest.json", "LICENSE", "NOTICE", "THIRD_PARTY.md", "Cargo.lock"}
+        source_files.update(p.relative_to(repo_root).as_posix() for p in (repo_root / "licenses").glob("*.txt"))
+        rust_licenses = {n for n in names if re.fullmatch(r"rust/licenses/[a-zA-Z0-9_.+-]+\.txt", n)}
+        notices = rust_licenses | {"rust/COPYRIGHT-library.html", "dependencies.txt"}
+        expected = source_files | notices | {"server/norma"}
+        if not rust_licenses or len(names) != len(expected) or set(names) != expected:
+            raise ValueError("missing, duplicate or unexpected file in native bundle")
+        if any(stat.S_ISLNK(info.external_attr >> 16) for info in archive.infolist()):
+            raise ValueError("native bundle contains a symlink")
+        if any(archive.getinfo(name).file_size == 0 for name in notices):
+            raise ValueError("empty dependency list or Rust notice")
+        for name in sorted(source_files):
             source = repo_root / ("packaging/mcpb/manifest.json" if name == "manifest.json" else name)
             expected = source.read_bytes()
             if archive.getinfo(name).file_size != len(expected) or archive.read(name) != expected:
