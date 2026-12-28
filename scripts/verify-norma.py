@@ -78,7 +78,10 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
         CheckSpec(
             "release-parity-tests",
             "l0",
-            [sys.executable, "-B", "-m", "unittest", "scripts/test_release_parity.py"],
+            [
+                sys.executable, "-B", "-m", "unittest",
+                "scripts/test_release_parity.py", "scripts/test_macos_uuid.py",
+            ],
         ),
         CheckSpec(
             "mcp-registry",

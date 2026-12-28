@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
 
       - name: Run release parity unit tests
-        run: python3 -B -m unittest -v scripts/test_release_parity.py
+        run: python3 -B -m unittest -v scripts/test_release_parity.py scripts/test_macos_uuid.py
 
       - name: Verify release parity and static site integrity
         run: python3 -B scripts/check-release-parity.py --repo . --json

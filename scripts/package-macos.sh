@@ -116,14 +116,18 @@ if [[ -z "$BINARY_PATH" ]]; then
   export RUSTFLAGS="--remap-path-prefix=$PWD=/norma --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
   export CFLAGS="-ffile-prefix-map=$PWD=/norma"
 
-  # Recent dyld requires LC_UUID. Rust's bundled Mach-O linker derives the
-  # UUID from the output and signs arm64 binaries ad hoc by default.
+  # Recent dyld requires LC_UUID. Delay ad hoc signing until the final
+  # stripped bytes determine the UUID. Only stamp our own fresh builds.
   linker="$(rustc --print sysroot)/lib/rustlib/$RUST_TARGET/bin/gcc-ld/ld64.lld"
   [[ -x "$linker" ]] || { echo "Missing Rust Mach-O linker: $linker" >&2; exit 1; }
   export ZERO_AR_DATE=1
   NORMA_DISTRIBUTION=1 cargo rustc --release --locked --target "$RUST_TARGET" \
-    -p norma-cli --bin norma -- -C "link-arg=-fuse-ld=$linker"
-  BINARY_PATH="$CARGO_TARGET_DIR/$RUST_TARGET/release/norma"
+    -p norma-cli --bin norma -- -C "link-arg=-fuse-ld=$linker" -C link-arg=-Wl,-no_adhoc_codesign
+  staging=$(mktemp -d)
+  trap 'rm -rf -- "$staging"' EXIT
+  BINARY_PATH="$staging/norma"
+  python3 -B scripts/macos_uuid.py "$CARGO_TARGET_DIR/$RUST_TARGET/release/norma" "$BINARY_PATH"
+  codesign --sign - --identifier io.github.veritaswiki.norma --timestamp=none "$BINARY_PATH"
   xcrun dwarfdump --uuid "$BINARY_PATH" | grep ' (arm64) '
   codesign --verify --strict "$BINARY_PATH"
 
