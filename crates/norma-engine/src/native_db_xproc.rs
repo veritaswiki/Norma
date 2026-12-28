@@ -1,9 +1,8 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use arc_swap::ArcSwap;
 use norma_sys::shm::ShmEpochPage;
 
 use crate::epistemic::{EpistemicError, EpistemicResult};
@@ -27,8 +26,9 @@ pub(crate) struct CrossProcSync {
     state: Mutex<XProcState>,
     active_readers: AtomicUsize,
     held_mode_atomic: AtomicU8,
-    epoch_page: ArcSwap<ShmEpochPage>,
-    attached: AtomicBool,
+    // A reader opened before the first writer has no page. Attach once,
+    // after reloading under the shared file lock. Writers always start attached.
+    epoch_page: OnceLock<ShmEpochPage>,
     local_epoch: AtomicU64,
     instance_id: u64,
 }
@@ -40,6 +40,7 @@ pub(crate) struct XProcReadGuard<'a> {
 
 pub(crate) struct XProcWriteGuard<'a> {
     inner: &'a NativeDbInner,
+    epoch_page: &'a ShmEpochPage,
     mutated: bool,
 }
 
@@ -75,12 +76,11 @@ impl CrossProcSync {
         let instance_id = (u64::from(std::process::id()) << 32)
             | NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         if read_only {
-            let (file, epoch_page, held_mode, attached) = match Self::try_open_ro_epoch(&lock_path)?
-            {
-                Some((f, ep)) => (Some(f), ep, 1u8, true),
-                None => (None, ShmEpochPage::new_memfd()?, 0u8, false),
+            let (file, epoch_page, held_mode) = match Self::try_open_ro_epoch(&lock_path)? {
+                Some((f, ep)) => (Some(f), OnceLock::from(ep), 1u8),
+                None => (None, OnceLock::new(), 0u8),
             };
-            let local_epoch = epoch_page.load_epoch();
+            let local_epoch = epoch_page.get().map_or(0, ShmEpochPage::load_epoch);
             return Ok(Self {
                 lock_path,
                 state: Mutex::new(XProcState {
@@ -93,8 +93,7 @@ impl CrossProcSync {
                 }),
                 active_readers: AtomicUsize::new(0),
                 held_mode_atomic: AtomicU8::new(held_mode),
-                epoch_page: ArcSwap::from_pointee(epoch_page),
-                attached: AtomicBool::new(attached),
+                epoch_page,
                 local_epoch: AtomicU64::new(local_epoch),
                 instance_id,
             });
@@ -141,15 +140,14 @@ impl CrossProcSync {
             }),
             active_readers: AtomicUsize::new(0),
             held_mode_atomic: AtomicU8::new(1),
-            epoch_page: ArcSwap::from_pointee(epoch_page),
-            attached: AtomicBool::new(true),
+            epoch_page: OnceLock::from(epoch_page),
             local_epoch: AtomicU64::new(local_epoch),
             instance_id,
         })
     }
 
     pub(crate) fn load_epoch(&self) -> u64 {
-        self.epoch_page.load().load_epoch()
+        self.epoch_page.get().map_or(0, ShmEpochPage::load_epoch)
     }
 
     pub(crate) fn finish_open_lock(&self) {
@@ -173,10 +171,9 @@ impl CrossProcSync {
 impl NativeDbInner {
     #[inline]
     pub(crate) fn check_xproc_hot(&self) -> EpistemicResult<Option<XProcReadGuard<'_>>> {
-        if !self.xproc.attached.load(Ordering::Acquire) {
+        let Some(ep) = self.xproc.epoch_page.get() else {
             return Ok(Some(self.enter_xproc_read()?));
-        }
-        let ep = self.xproc.epoch_page.load();
+        };
         let disk_ep = ep.load_epoch();
         let local_ep = self.xproc.local_epoch.load(Ordering::Acquire);
         if disk_ep != local_ep && ep.load_writer_id() != self.xproc.instance_id {
@@ -186,8 +183,7 @@ impl NativeDbInner {
     }
 
     pub(crate) fn enter_xproc_read(&self) -> EpistemicResult<XProcReadGuard<'_>> {
-        if self.xproc.attached.load(Ordering::Acquire) {
-            let ep = self.xproc.epoch_page.load();
+        if let Some(ep) = self.xproc.epoch_page.get() {
             let disk_ep = ep.load_epoch();
             let local_ep = self.xproc.local_epoch.load(Ordering::Acquire);
             if disk_ep == local_ep || ep.load_writer_id() == self.xproc.instance_id {
@@ -204,20 +200,20 @@ impl NativeDbInner {
             }
         }
         let mut st = self.xproc.state.lock().map_err(|_| lock_err("xproc"))?;
-        if !self.xproc.attached.load(Ordering::Acquire) {
+        if self.xproc.epoch_page.get().is_none() {
             if let Some((f, ep)) = CrossProcSync::try_open_ro_epoch(&self.xproc.lock_path)? {
                 let disk_epoch = ep.load_epoch();
                 if let Err(err) = self.reload_from_disk_locked() {
                     let _ = f.unlock();
                     return Err(err);
                 }
-                self.xproc.epoch_page.store(Arc::new(ep));
                 st.file = Some(f);
                 st.local_epoch = disk_epoch;
                 self.xproc.local_epoch.store(disk_epoch, Ordering::Release);
-                self.xproc.attached.store(true, Ordering::Release);
                 st.held_mode = 1;
                 self.xproc.held_mode_atomic.store(1, Ordering::Release);
+                // Publish only once the state is ready for lock-free readers.
+                self.xproc.epoch_page.get_or_init(|| ep);
             } else {
                 self.xproc.active_readers.fetch_add(1, Ordering::AcqRel);
                 return Ok(XProcReadGuard {
@@ -229,7 +225,7 @@ impl NativeDbInner {
             if let Some(ref f) = st.file {
                 f.lock_shared().map_err(EpistemicError::from)?;
             }
-            let disk_epoch = self.xproc.epoch_page.load().load_epoch();
+            let disk_epoch = self.xproc.load_epoch();
             if disk_epoch != st.local_epoch {
                 if let Err(err) = self.reload_from_disk_locked() {
                     if let Some(ref f) = st.file {
@@ -256,13 +252,18 @@ impl NativeDbInner {
                 "cannot mutate a read-only database".into(),
             ));
         }
+        let epoch_page = self
+            .xproc
+            .epoch_page
+            .get()
+            .ok_or_else(|| lock_err("missing writer epoch page"))?;
         let mut st = self.xproc.state.lock().map_err(|_| lock_err("xproc"))?;
         match st.held_mode {
             0 => {
                 if let Some(ref f) = st.file {
                     f.lock().map_err(EpistemicError::from)?;
                 }
-                let disk_epoch = self.xproc.epoch_page.load().load_epoch();
+                let disk_epoch = epoch_page.load_epoch();
                 if disk_epoch != st.local_epoch {
                     if let Err(err) = self.reload_from_disk_locked() {
                         if let Some(ref f) = st.file {
@@ -280,7 +281,7 @@ impl NativeDbInner {
                 if let Some(ref f) = st.file {
                     f.lock().map_err(EpistemicError::from)?;
                 }
-                let disk_epoch = self.xproc.epoch_page.load().load_epoch();
+                let disk_epoch = epoch_page.load_epoch();
                 if disk_epoch != st.local_epoch {
                     if let Err(err) = self.reload_from_disk_locked() {
                         if let Some(ref f) = st.file {
@@ -301,6 +302,7 @@ impl NativeDbInner {
         st.active_writers = st.active_writers.saturating_add(1);
         Ok(XProcWriteGuard {
             inner: self,
+            epoch_page,
             mutated: false,
         })
     }
@@ -311,13 +313,18 @@ impl NativeDbInner {
                 "cannot flush WAL on a read-only database".into(),
             ));
         }
+        let epoch_page = self
+            .xproc
+            .epoch_page
+            .get()
+            .ok_or_else(|| lock_err("missing writer epoch page"))?;
         let mut st = self.xproc.state.lock().map_err(|_| lock_err("xproc"))?;
         if st.held_mode != 2 {
             let prev_mode = st.held_mode;
             if let Some(ref f) = st.file {
                 f.lock().map_err(EpistemicError::from)?;
             }
-            let disk_epoch = self.xproc.epoch_page.load().load_epoch();
+            let disk_epoch = epoch_page.load_epoch();
             if disk_epoch != st.local_epoch {
                 if self.wal_pending_bytes_total() > 0 {
                     if prev_mode == 1 && st.file.as_ref().is_none_or(|f| f.lock_shared().is_ok()) {
@@ -352,6 +359,7 @@ impl NativeDbInner {
         st.active_writers = st.active_writers.saturating_add(1);
         Ok(XProcWriteGuard {
             inner: self,
+            epoch_page,
             mutated: false,
         })
     }
@@ -402,7 +410,7 @@ impl Drop for XProcWriteGuard<'_> {
         if st.active_writers == 0 {
             if st.pending_bump {
                 let next_ep = st.local_epoch.saturating_add(1);
-                let ep = self.inner.xproc.epoch_page.load();
+                let ep = self.epoch_page;
                 ep.store_writer_id(st.instance_id);
                 ep.store_epoch(next_ep);
                 st.local_epoch = next_ep;
@@ -469,6 +477,22 @@ mod tests {
             engine_seq: 0,
             engine_event_count: 0,
         }
+    }
+
+    #[test]
+    fn detached_reader_needs_no_placeholder_page_or_lock_file() -> EpistemicResult<()> {
+        let dir = temp_dir("detached");
+        let reader = CrossProcSync::open_locked_with_mode(&dir, true)?;
+        assert!(reader.epoch_page.get().is_none());
+        assert_eq!(reader.load_epoch(), 0);
+        assert!(!dir.join(LOCK_FILE_NAME).exists());
+        let writer = CrossProcSync::open_locked_with_mode(&dir, false)?;
+        assert!(writer.epoch_page.get().is_some());
+        writer.finish_open_lock();
+        drop(writer);
+        drop(reader);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
