@@ -38,7 +38,8 @@ pub struct IoUringPool {
 impl IoUringPool {
     pub fn new(depth: u32, sqpoll: bool) -> Self {
         let d = depth.clamp(1, 64);
-        if std::env::var_os("NORMA_DISABLE_URING").as_deref() == Some(OsStr::new("1")) {
+        // The syscall numbers below belong to Linux. Other hosts use pread.
+        if !cfg!(target_os = "linux") || std::env::var_os("NORMA_DISABLE_URING").as_deref() == Some(OsStr::new("1")) {
             return Self { ring: None, depth: d };
         }
         let ring = Self::setup(d, sqpoll)
@@ -191,9 +192,15 @@ mod tests {
 
         for sqpoll in [false, true] {
             let mut pool = IoUringPool::new(16, sqpoll);
-            assert!(
+            // Keep native Linux verification strict. An explicit portable run
+            // must exercise the same requests through the public pread path.
+            let native = cfg!(target_os = "linux")
+                && std::env::var_os("NORMA_DISABLE_URING").as_deref()
+                    != Some(std::ffi::OsStr::new("1"));
+            assert_eq!(
                 pool.is_uring_active(),
-                "expected io_uring active on Linux 6.14"
+                native,
+                "unexpected I/O backend (sqpoll={sqpoll})"
             );
             assert!(pool.register_files(&[fd]).is_ok());
             assert!(pool.unregister_files().is_ok());
