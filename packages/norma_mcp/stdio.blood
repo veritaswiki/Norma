@@ -57,13 +57,14 @@ priv fn read_bounded_line(mut r: BoundedLineReader) -> LineRead
     .Eof
 }
 
-priv fn write_response_line(mut out: std.io.StdoutWriter, bytes: [u8]) -> bool
+priv fn write_response_line(mut out_buf: std.bytes.Bytes, bytes: [u8]) -> bool
     needs { std.sys.Stdio } fails { std.sys.IoError }
 {
+    out_buf.clear()
+    out_buf.push_bytes(bytes)
+    out_buf.push_byte(10u8)
     try {
-        out.write_bytes(bytes)?
-        out.write_byte(10u8)?
-        out.flush()?
+        std.sys.Stdio.write_out_no_sigpipe(out_buf.view_of())?
         true
     } catch {
         std.sys.IoError { kind, path } => {
@@ -80,7 +81,7 @@ pub fn serve_stdio(mut s: McpSession)
         pending: std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES),
         pos: 0u64, max_bytes: MAX_REQUEST_BODY_BYTES, eof: false,
     }
-    let out = std.io.StdoutWriter.new()
+    let out_buf = std.bytes.Bytes.with_capacity(4_096u64)
     while true {
         match read_bounded_line(mut reader)? {
             .Eof => break
@@ -88,18 +89,13 @@ pub fn serve_stdio(mut s: McpSession)
                 let buf = std.bytes.Bytes.new()
                 let err = jsonrpc.RpcError.invalid_request_msg("request body exceeds $MAX_REQUEST_BODY_BYTES byte limit")
                 jsonrpc.encode_error_into(.Null, err, mut buf)
-                if !write_response_line(mut out, buf.view_of())? { break }
+                if !write_response_line(mut out_buf, buf.view_of())? { break }
             }
             .Line { bytes } => {
                 if s.handle_line_bytes(bytes) is .Some(resp) {
-                    if !write_response_line(mut out, resp)? { break }
+                    if !write_response_line(mut out_buf, resp)? { break }
                 }
             }
-        }
-    }
-    try { out.finish()? } catch {
-        std.sys.IoError { kind, path } => {
-            if kind != .BrokenPipe { fail std.sys.IoError { kind: kind, path: path } }
         }
     }
 }

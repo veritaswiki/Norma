@@ -2,13 +2,15 @@ namespace norma_mcp
 
 pub const MCP_PROTOCOL_VERSION: str = "2025-03-26"
 
-// Pure v2 4-tool SSOT constants (flat Draft 2020-12 JSON Schema, ~450 prompt tokens total)
+// Pure v2 4-tool SSOT constants (flat Draft 2020-12 JSON Schema, < 8 KiB total)
 pub const TOOL_MEM_CLAIM: str = "mem_claim"
 pub const TOOL_MEM_PROJECT: str = "mem_project"
 pub const TOOL_MEM_DEREF: str = "mem_deref"
 pub const TOOL_MEM_INSPECT: str = "mem_inspect"
 
 priv const MAX_IDEMP_CACHE_ENTRIES: u64 = 4_096u64
+priv const MAX_WIRE_CACHE_ENTRIES: u64 = 256u64
+priv const WIRE_CACHE_TTL_MS: i64 = 500i64
 priv const MAX_LEASE_SECONDS: u64 = 31_536_000_000u64
 
 @derive(Eq, std.Json, std.JsonSchema)
@@ -38,11 +40,15 @@ pub struct MemClaimArgs {
     pub read_cut_seq: Option<u64> = .None
     pub anchor_file: Option<str> = .None
     pub anchor_digest: Option<str> = .None
+    pub workspace_dir: Option<str> = .None
+    pub region_start: Option<str> = .None
+    pub region_end: Option<str> = .None
     pub lease_seconds: Option<u64> = .None
     pub override_stale: bool = false
     pub workspace: Option<str> = .None
     pub repo: Option<str> = .None
     pub task: Option<str> = .None
+    pub scope_session: Option<str> = .None
     pub idempotency_key: Option<str> = .None
 }
 
@@ -55,6 +61,9 @@ pub struct MemProjectArgs {
     pub max_tokens: u32 = norma_core.DEFAULT_BUDGET_TOKENS
     pub limit: u64 = 12u64
     pub known_prefix_hash: Option<str> = .None
+    pub since_seq: Option<u64> = .None
+    pub as_of_ms: Option<i64> = .None
+    pub verbose: bool = false
     pub include_tentative: bool = false
     pub check_anchors: bool = false
     pub workspace_dir: Option<str> = .None
@@ -89,21 +98,32 @@ pub struct MemInspectArgs {
     pub workspace_dir: Option<str> = .None
     pub include_doctor: bool = false
     pub limit: u64 = 50u64
+    pub as_of_ms: Option<i64> = .None
 }
 
 @derive(Eq, Show)
 pub struct McpConfig {
     pub session: str = "default"
     pub redact_mode: norma_core.RedactMode = .Redact
+    pub workspace_dir: Option<str> = .None
+}
+
+priv struct WireCacheEntry {
+    head_seq: u64
+    expires_ms: i64
+    outcome_raw: str
 }
 
 pub linear struct McpSession {
     priv store: norma_store.Store
     priv cfg: McpConfig
-    priv redactor: Option<norma_core.Redactor>
+    priv redactor: norma_core.Redactor
     priv idemp_cache: Map<str, str>
     priv clean_ids: Set<str>
     priv clean_prefixes: Set<str>
+    priv clean_slots: Set<str>
+    priv wire_cache: Map<str, WireCacheEntry>
+    priv wire_cache_head: u64
     priv initialized: bool
 }
 
@@ -122,6 +142,103 @@ priv fn vec_to_json_list(xs: Vec<std.json.Value>) -> std.json.Value {
     let out: buf<std.json.Value> = std.buf.new()
     for x in xs { std.buf.push(mut out, x.clone()) }
     .List { items: move out }
+}
+
+priv fn prop_desc(k: str) -> str {
+    match k {
+        "space" => "Memory namespace"
+        "slot" => "Logical claim slot key"
+        "kind" => "Claim kind"
+        "value" => "Fact value or fallback text"
+        "value_type" => "Fact value type"
+        "cardinality" => "Single or set slot mode"
+        "forbid" => "Forbid rule (needs redirect)"
+        "rule" => "Rule constraint text"
+        "redirect" => "Approved alternative for forbid rule"
+        "pin" => "Pin rule in active prefix"
+        "triggers" => "Procedure trigger keywords"
+        "steps" => "Ordered procedure steps (1..4)"
+        "expect" => "Expected procedure outcome"
+        "blob_data" => "Inline UTF-8 blob content"
+        "blob_kind" => "Blob media classification"
+        "hint" => "Short searchable blob hint"
+        "reason" => "Retraction rationale"
+        "trust" => "Epistemic trust tier"
+        "session" => "Caller session ID"
+        "evidence" => "Source citation or proof"
+        "causes" => "Parent claim IDs to supersede/merge"
+        "read_cut_seq" => "Causal read-cut head seq"
+        "anchor_file" => "File path to anchor (needs workspace_dir)"
+        "anchor_digest" => "Explicit BLAKE3 hex digest"
+        "workspace_dir" => "Confined workspace root for anchors"
+        "region_start" => "Region anchor start marker or re:regex"
+        "region_end" => "Optional region end marker or re:regex"
+        "lease_seconds" => "Lease TTL in seconds"
+        "override_stale" => "Allow overriding stale ancestor"
+        "workspace" => "Scope workspace filter"
+        "repo" => "Scope repo filter"
+        "task" => "Scope task filter"
+        "scope_session" => "Scope session filter"
+        "idempotency_key" => "Dedup key for retries"
+        "query" => "Hybrid recall query"
+        "active_entities" => "Boosted entity tokens"
+        "max_tokens" => "Context token budget (64..16384)"
+        "limit" => "Max items to return"
+        "known_prefix_hash" => "Prior prefix_hash for KV cache hit"
+        "since_seq" => "Emit frontier delta since seq"
+        "as_of_ms" => "Point-in-time cutoff (unix ms)"
+        "verbose" => "Include full legacy JSON fields"
+        "include_tentative" => "Include uncorroborated E0 claims"
+        "check_anchors" => "Verify file/region/lease anchors live"
+        "reveal_contested" => "Show contested tip values"
+        "include_evidence" => "Include sufficiency evidence report"
+        "explain" => "Include scoring explanation"
+        "ids" => "Claim or blob IDs/handles"
+        "byte_offset" => "Blob read start offset"
+        "byte_limit" => "Max blob bytes to return"
+        "include_provenance" => "Include causal ancestor chain"
+        "list_contested" => "List contested slots"
+        "list_tentative" => "List tentative E0 claims"
+        "list_drifted" => "List drifted claims"
+        "include_doctor" => "Include store health report"
+        _ => ""
+    }
+}
+
+priv fn prop_enum(k: str) -> Vec<str> {
+    match k {
+        "kind" => ["fact", "rule", "procedure", "blob", "retract"]
+        "trust" => ["hypothesis", "corroborated", "verified", "axiom"]
+        "cardinality" => ["single", "set"]
+        "value_type" => ["text", "int", "bool", "sym", "blob_ref"]
+        "blob_kind" => ["json", "diff", "code", "log", "script", "text"]
+        _ => []
+    }
+}
+
+priv fn enrich_prop_schema(prop_name: str, val: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = val else { return val.clone() }
+    let ks = std.buf.view_of(keys); let vs = std.buf.view_of(values)
+    let ob = std.json.object()
+    let has_desc = false; let has_enum = false
+    for i in 0u64..ks.len {
+        if ks[i] == "description" { has_desc = true }
+        if ks[i] == "enum" { has_enum = true }
+        ob.push(ks[i], vs[i].clone())
+    }
+    if !has_desc {
+        let d = prop_desc(prop_name)
+        if !d.is_empty() { ob.push("description", .Str { value: d }) }
+    }
+    if !has_enum {
+        let evs = prop_enum(prop_name)
+        if !evs.is_empty() {
+            let list: buf<std.json.Value> = std.buf.new()
+            for e in evs { std.buf.push(mut list, .Str { value: e.clone() }) }
+            ob.push("enum", .List { items: move list })
+        }
+    }
+    ob.finish()
 }
 
 priv fn flatten_schema_node(val: std.json.Value) -> std.json.Value {
@@ -152,6 +269,15 @@ priv fn flatten_schema_node(val: std.json.Value) -> std.json.Value {
                     ob.push("type", .Str { value: picked })
                     continue
                 }
+                if k == "properties" && vs[i] is .Object { keys: pks, values: pvs } {
+                    let pk_v = std.buf.view_of(pks); let pv_v = std.buf.view_of(pvs)
+                    let pob = std.json.object()
+                    for j in 0u64..pk_v.len {
+                        pob.push(pk_v[j], enrich_prop_schema(pk_v[j], flatten_schema_node(pv_v[j])))
+                    }
+                    ob.push("properties", pob.finish())
+                    continue
+                }
                 ob.push(k, flatten_schema_node(vs[i]))
             }
             ob.finish()
@@ -171,7 +297,7 @@ priv fn make_tool_def<T: std.JsonSchema>(name: str, desc: str) -> std.json.Value
 pub fn tool_definitions_json() -> Vec<std.json.Value> {
     [
         make_tool_def<MemClaimArgs>(TOOL_MEM_CLAIM, "Assert, supersede, retract, or attach a blob claim in the Causal-DAG store."),
-        make_tool_def<MemProjectArgs>(TOOL_MEM_PROJECT, "Compile KV-cached active truth table and hybrid ranked memory within a token budget."),
+        make_tool_def<MemProjectArgs>(TOOL_MEM_PROJECT, "Compile KV-cached active truth table, causal delta, and hybrid ranked memory within a token budget."),
         make_tool_def<MemDerefArgs>(TOOL_MEM_DEREF, "Fetch bounded claim or blob payloads by ID with optional causal provenance chain."),
         make_tool_def<MemInspectArgs>(TOOL_MEM_INSPECT, "Inspect store frontier counts, contested/tentative/drifted slots, history, or doctor health."),
     ]
@@ -203,9 +329,11 @@ pub fn verify_flat_schema_hygiene(schema: std.json.Value) -> bool {
 }
 
 pub fn McpSession.new(move store: norma_store.Store, cfg: McpConfig) -> McpSession {
+    let head = store.head_seq()
     McpSession {
-        store: move store, cfg: cfg.clone(), redactor: .None,
-        idemp_cache: Map.new(), clean_ids: Set.new(), clean_prefixes: Set.new(), initialized: false,
+        store: move store, cfg: cfg.clone(), redactor: norma_core.Redactor.compiled(),
+        idemp_cache: Map.new(), clean_ids: Set.new(), clean_prefixes: Set.new(), clean_slots: Set.new(),
+        wire_cache: Map.new(), wire_cache_head: head, initialized: false,
     }
 }
 
@@ -219,13 +347,8 @@ pub fn McpSession.close(move s: McpSession) needs { std.sys.Fs } {
     norma_store.Store.close(move store)
 }
 
-priv fn ensure_redactor(mut s: McpSession) {
-    if s.redactor.is_none() { s.redactor = .Some(norma_core.Redactor.compiled()) }
-}
-
 priv fn sess_scrub_text(mut s: McpSession, msg: str, max_bytes: u64) -> str {
-    ensure_redactor(mut s)
-    if s.redactor is .Some(r) { scrub_egress_text(r, msg, max_bytes) } else { truncate_utf8_bytes(msg, max_bytes) }
+    scrub_egress_text(mut s.redactor, msg, max_bytes)
 }
 
 priv fn sess_rpc_err(mut s: McpSession, code: i32, msg: str) -> jsonrpc.RpcError {
@@ -233,16 +356,19 @@ priv fn sess_rpc_err(mut s: McpSession, code: i32, msg: str) -> jsonrpc.RpcError
     jsonrpc.RpcError.new(code, move safe)
 }
 
-priv fn tool_result_outcome(text: str, is_error: bool) -> jsonrpc.Outcome {
+priv fn tool_result_raw(text: str, is_error: bool) -> str {
     let enc = std.json.encode(text)
-    let raw = if is_error { "{\"content\":[{\"type\":\"text\",\"text\":$enc}],\"isError\":true}" } else { "{\"content\":[{\"type\":\"text\",\"text\":$enc}]}" }
-    .Result { raw: raw }
+    if is_error { "{\"content\":[{\"type\":\"text\",\"text\":$enc}],\"isError\":true}" } else { "{\"content\":[{\"type\":\"text\",\"text\":$enc}]}" }
+}
+
+priv fn tool_result_outcome(text: str, is_error: bool) -> jsonrpc.Outcome {
+    .Result { raw: tool_result_raw(text, is_error) }
 }
 
 priv fn store_err_to_outcome(mut s: McpSession, err: norma_store.StoreError) -> jsonrpc.Outcome {
     let msg = std.text.show(err)
     match err {
-        .RebuildRequired { .. } | .PermissionDenied { .. } | .ReadOnlyStore =>
+        .RebuildRequired { .. } | .PermissionDenied { .. } | .ReadOnlyStore | .Io { kind: .Denied, .. } =>
             .Error { error: sess_rpc_err(mut s, ERR_FORBIDDEN, msg) }
         .SecretRejected { .. } | .Core(.SecretRejected { .. }) =>
             .Error { error: sess_rpc_err(mut s, ERR_SECRET_REJECTED, msg) }
@@ -275,6 +401,38 @@ priv fn decode_tool_args<T: std.Json>(raw: [u8]) -> T fails { ToolFail } {
 
 priv fn resolve_session(opt: Option<str>, fallback: str) -> str {
     match opt { .Some(v) => if v.is_empty() { fallback.clone() } else { v.clone() }, .None => fallback.clone() }
+}
+
+priv fn opt_str_or(opt: Option<str>) -> str {
+    match opt { .Some(v) => v.clone(), .None => "" }
+}
+
+priv fn push_opt_field(mut b: std.text.Builder, opt: Option<str>) {
+    b.push_byte('\0')
+    if opt is .Some(v) { b.push_byte('\x01'); b.push_str(v) }
+}
+
+priv fn project_wire_key(a: MemProjectArgs, eff_session: str) -> str {
+    let b = std.text.Builder.with_capacity(128u64)
+    b.push_str(a.space); b.push_byte('\0'); b.push_str(eff_session); b.push_byte('\0')
+    b.push_str(a.query)
+    for e in a.active_entities { b.push_byte('\x01'); b.push_str(e) }
+    push_opt_field(mut b, a.workspace)
+    push_opt_field(mut b, a.repo)
+    push_opt_field(mut b, a.task)
+    push_opt_field(mut b, a.session)
+    push_opt_field(mut b, a.known_prefix_hash)
+    b.push_byte('\0'); b.push_str("${a.max_tokens}|${a.limit}|")
+    if a.since_seq is .Some(sq) { b.push_str("$sq") }
+    b.push_byte('|')
+    if a.as_of_ms is .Some(am) { b.push_str("$am") }
+    b.push_byte('|')
+    b.push_byte(if a.verbose { '1' } else { '0' })
+    b.push_byte(if a.include_tentative { '1' } else { '0' })
+    b.push_byte(if a.reveal_contested { '1' } else { '0' })
+    b.push_byte(if a.include_evidence { '1' } else { '0' })
+    b.push_byte(if a.explain { '1' } else { '0' })
+    b.finish()
 }
 
 priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
@@ -310,9 +468,9 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
             }
             .Rule { forbid: args.forbid, rule: rule_text, redirect: args.redirect.clone(), pin: args.pin }
         }
-        "procedure" => .Procedure { triggers: args.triggers.clone(), steps: args.steps.clone(), expect: match args.expect { .Some(e) => e.clone(), .None => "" } }
+        "procedure" => .Procedure { triggers: args.triggers.clone(), steps: args.steps.clone(), expect: opt_str_or(args.expect) }
         "blob" => {
-            let bhint = match args.hint { .Some(h) => h.clone(), .None => "" }
+            let bhint = opt_str_or(args.hint)
             if args.blob_data is .Some(raw) {
                 let bkind = match args.blob_kind { .Some(k) => core_ok(move (try norma_core.parse_blob_kind(k)))?, .None => norma_core.BlobKind.Text }
                 let meta = s.store.put_blob(norma_store.PutBlobRequest { kind: bkind, hint: bhint.clone(), data: std.bytes.of_str(raw) })?
@@ -329,14 +487,34 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     }
 
     let anchors: Vec<norma_core.Anchor> = []
-    if args.anchor_file is .Some(path) {
-        if !path.is_empty() {
-            let digest = match args.anchor_digest {
-                .Some(d) => if !d.is_empty() { try { std.text.strip_prefix(d, "b3:")? } catch { NotFound => d.clone() } } else { norma_store.hash_file_anchor(path, .None)? }
-                .None => norma_store.hash_file_anchor(path, .None)?
+    let rs_opt = opt_str_or(args.region_start)
+    if args.anchor_file is .Some(path) && !path.is_empty() {
+        let explicit_digest: Option<str> = match args.anchor_digest {
+            .Some(d) => if !d.is_empty() { .Some(try { std.text.strip_prefix(d, "b3:")? } catch { NotFound => d.clone() }) } else { .None }
+            .None => .None
+        }
+        if !rs_opt.is_empty() {
+            let re_end = opt_str_or(args.region_end)
+            let digest = match explicit_digest {
+                .Some(d) => d
+                .None => {
+                    let eff_ws = norma_store.confine_workspace_dir(s.cfg.workspace_dir, args.workspace_dir, true)?
+                    norma_store.hash_region_anchor(path, rs_opt, re_end, eff_ws)?
+                }
+            }
+            anchors.push(.RegionDigest { path: path.clone(), start_marker: rs_opt, end_marker: re_end, blake3_hex: digest })
+        } else {
+            let digest = match explicit_digest {
+                .Some(d) => d
+                .None => {
+                    let eff_ws = norma_store.confine_workspace_dir(s.cfg.workspace_dir, args.workspace_dir, true)?
+                    norma_store.hash_file_anchor(path, eff_ws)?
+                }
             }
             anchors.push(.FileDigest { path: path.clone(), blake3_hex: digest })
         }
+    } else if !rs_opt.is_empty() {
+        fail ToolFail.Tool { msg: "invalid region_start: requires anchor_file" }
     }
     if args.lease_seconds is .Some(secs) {
         if secs > MAX_LEASE_SECONDS { fail ToolFail.Tool { msg: "invalid lease_seconds: exceeds maximum" } }
@@ -344,13 +522,14 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     }
 
     let resp = s.store.claim(norma_store.ClaimRequest {
-        space: args.space, scope: norma_core.Scope { workspace: args.workspace, repo: args.repo, task: args.task, session: .None },
+        space: args.space, scope: norma_core.Scope { workspace: args.workspace, repo: args.repo, task: args.task, session: args.scope_session },
         slot: args.slot, payload: payload, trust: trust, session: resolve_session(args.session, s.cfg.session),
         evidence: args.evidence, causes: args.causes, read_cut_seq: args.read_cut_seq, anchors: anchors,
         blobs: blobs, override_stale: args.override_stale, idempotency_key: args.idempotency_key,
     })?
-    ensure_redactor(mut s)
-    if s.redactor is .Some(r) { scrub_claim_cached(r, mut resp.claim, mut s.clean_ids) }
+    s.wire_cache.clear()
+    s.wire_cache_head = s.store.head_seq()
+    let _ = scrub_claim_cached(mut s.redactor, mut resp.claim, mut s.clean_ids)
     let enc_claim = std.json.encode(resp)
     let json_text = cap_egress_json(move enc_claim, MAX_STANDARD_EGRESS_BYTES)
     if cache_key is .Some(ck) {
@@ -360,52 +539,73 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     json_text
 }
 
-priv fn dispatch_tool(mut s: McpSession, name: str, args_raw: [u8]) -> str
+priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> jsonrpc.Outcome
     needs { std.sys.Fs, std.sys.Clock } fails { ToolFail, norma_store.StoreError }
 {
     if name == TOOL_MEM_CLAIM {
         let a = decode_tool_args<MemClaimArgs>(args_raw)?
-        return exec_mem_claim(mut s, move a)?
+        return tool_result_outcome(exec_mem_claim(mut s, move a)?, false)
     }
     if name == TOOL_MEM_PROJECT {
         let a = decode_tool_args<MemProjectArgs>(args_raw)?
+        let eff_ws = if a.check_anchors { norma_store.confine_workspace_dir(s.cfg.workspace_dir, a.workspace_dir, true)? } else { a.workspace_dir.clone() }
+        provide { norma_store.ReadOnlyFs } { s.store.sync_from_disk_if_stale()? }
+        let cur_head = s.store.head_seq()
+        if cur_head != s.wire_cache_head { s.wire_cache.clear(); s.wire_cache_head = cur_head }
+        let eff_sess = resolve_session(a.session, s.cfg.session)
+        let can_cache = !a.check_anchors && a.as_of_ms.is_none()
+        let now_ms = if can_cache { std.time.wall_ns() / 1_000_000i64 } else { 0i64 }
+        let wkey = if can_cache { project_wire_key(a, eff_sess) } else { "" }
+        if can_cache && !wkey.is_empty() {
+            if s.wire_cache.get_view_str(wkey) is .Some(ent) {
+                if ent.head_seq == cur_head && now_ms < ent.expires_ms { return .Result { raw: ent.outcome_raw.clone() } }
+            }
+        }
+        let verbose = a.verbose; let reveal = a.reveal_contested
         let resp = provide { norma_store.ReadOnlyFs } {
             s.store.project(norma_store.ProjectRequest {
-                space: a.space, session: resolve_session(a.session, s.cfg.session),
+                space: a.space, session: eff_sess,
                 target_scope: norma_core.Scope { workspace: a.workspace, repo: a.repo, task: a.task, session: a.session },
                 query: a.query, active_entities: a.active_entities, max_tokens: a.max_tokens, limit: a.limit,
-                known_prefix_hash: a.known_prefix_hash, include_tentative: a.include_tentative, check_anchors: a.check_anchors,
-                workspace_dir: a.workspace_dir, reveal_contested: a.reveal_contested, include_evidence: a.include_evidence, explain: a.explain,
+                known_prefix_hash: a.known_prefix_hash, since_seq: a.since_seq, as_of_ms: a.as_of_ms, now_ms: a.as_of_ms,
+                include_tentative: a.include_tentative, check_anchors: a.check_anchors,
+                workspace_dir: eff_ws, reveal_contested: reveal, include_evidence: a.include_evidence, explain: a.explain,
             })?
         }
-        ensure_redactor(mut s)
-        if s.redactor is .Some(r) { scrub_project_resp(r, mut resp, mut s.clean_ids, mut s.clean_prefixes) }
-        let enc_proj = std.json.encode(resp)
-        return cap_egress_json(move enc_proj, MAX_PROJECT_EGRESS_BYTES)
+        scrub_project_resp(mut s.redactor, mut resp, mut s.clean_ids, mut s.clean_prefixes, mut s.clean_slots, reveal)
+        let json_text = encode_project_mcp(resp, verbose, MAX_PROJECT_EGRESS_BYTES)
+        let raw = tool_result_raw(json_text, false)
+        if can_cache && !wkey.is_empty() {
+            if s.wire_cache.len() >= MAX_WIRE_CACHE_ENTRIES { s.wire_cache = Map.new() }
+            s.wire_cache.insert(wkey, WireCacheEntry { head_seq: cur_head, expires_ms: now_ms + WIRE_CACHE_TTL_MS, outcome_raw: raw.clone() })
+        }
+        return .Result { raw: raw }
     }
     if name == TOOL_MEM_DEREF {
         let a = decode_tool_args<MemDerefArgs>(args_raw)?
         let resp = provide { norma_store.ReadOnlyFs } {
+            s.store.sync_from_disk_if_stale()?
             s.store.deref(norma_store.DerefRequest {
                 space: a.space, ids: a.ids, byte_offset: a.byte_offset, byte_limit: a.byte_limit, include_provenance: a.include_provenance,
             })?
         }
-        ensure_redactor(mut s)
-        if s.redactor is .Some(r) { scrub_deref_resp(r, mut resp, mut s.clean_ids) }
+        scrub_deref_resp(mut s.redactor, mut resp, mut s.clean_ids)
         let enc_deref = std.json.encode(resp)
-        return cap_egress_json(move enc_deref, MAX_STANDARD_EGRESS_BYTES)
+        return tool_result_outcome(cap_egress_json(move enc_deref, MAX_STANDARD_EGRESS_BYTES), false)
     }
     let a = decode_tool_args<MemInspectArgs>(args_raw)?
+    let eff_ws = if a.check_anchors { norma_store.confine_workspace_dir(s.cfg.workspace_dir, a.workspace_dir, true)? } else { a.workspace_dir.clone() }
     let (resp, doc_opt) = provide { norma_store.ReadOnlyFs } {
+        s.store.sync_from_disk_if_stale()?
         let r = s.store.inspect(norma_store.InspectRequest {
             space: a.space, slot: a.slot, list_contested: a.list_contested, list_tentative: a.list_tentative,
-            list_drifted: a.list_drifted, check_anchors: a.check_anchors, workspace_dir: a.workspace_dir, limit: a.limit,
+            list_drifted: a.list_drifted, check_anchors: a.check_anchors, workspace_dir: eff_ws, limit: a.limit,
+            now_ms: a.as_of_ms, as_of_ms: a.as_of_ms,
         })?
         let d: Option<norma_store.DoctorReport> = if a.include_doctor { .Some(s.store.doctor()) } else { .None }
         (r, d)
     }
-    ensure_redactor(mut s)
-    if s.redactor is .Some(r) { scrub_inspect_resp(r, mut resp, mut s.clean_ids) }
+    scrub_inspect_resp(mut s.redactor, mut resp, mut s.clean_ids, mut s.clean_slots)
     let encoded = std.json.encode(resp)
     if doc_opt is .Some(doc) {
         if encoded.len() >= 2u64 && std.text.byte(encoded, encoded.len() - 1u64) == '}' {
@@ -413,10 +613,10 @@ priv fn dispatch_tool(mut s: McpSession, name: str, args_raw: [u8]) -> str
             combined.push(",\"doctor\":")
             combined.push(std.json.encode(doc))
             combined.push("}")
-            return cap_egress_json(move combined, MAX_STANDARD_EGRESS_BYTES)
+            return tool_result_outcome(cap_egress_json(move combined, MAX_STANDARD_EGRESS_BYTES), false)
         }
     }
-    cap_egress_json(move encoded, MAX_STANDARD_EGRESS_BYTES)
+    tool_result_outcome(cap_egress_json(move encoded, MAX_STANDARD_EGRESS_BYTES), false)
 }
 
 priv fn handle_tools_call(mut s: McpSession, params_opt: Option<str>) -> jsonrpc.Outcome
@@ -450,16 +650,13 @@ priv fn handle_tools_call(mut s: McpSession, params_opt: Option<str>) -> jsonrpc
         return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_METHOD_NOT_FOUND, "unknown tool") }
     }
     if s.cfg.redact_mode == .StrictReject || bytes_may_have_secret_tag(args_raw) {
-        ensure_redactor(mut s)
         let args_val = try { std.json.Value.parse_bytes(args_raw)? } catch { std.json.Bad { .. } => return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "invalid arguments") } }
-        if s.redactor is .Some(r) {
-            try { check_ingress_value(r, args_val, s.cfg.redact_mode)? } catch {
-                IngressReject { rule_id } => return .Error { error: sess_rpc_err(mut s, ERR_SECRET_REJECTED, "secret rejected by rule $rule_id") }
-            }
+        try { check_ingress_value(mut s.redactor, args_val, s.cfg.redact_mode)? } catch {
+            IngressReject { rule_id } => return .Error { error: sess_rpc_err(mut s, ERR_SECRET_REJECTED, "secret rejected by rule $rule_id") }
         }
     }
     try {
-        tool_result_outcome(dispatch_tool(mut s, name, args_raw)?, false)
+        dispatch_tool_outcome(mut s, name, args_raw)?
     } catch {
         ToolFail.Rpc { code, msg } => .Error { error: sess_rpc_err(mut s, code, msg) }
         ToolFail.Tool { msg } => tool_result_outcome(sess_scrub_text(mut s, msg, MAX_ERROR_MESSAGE_BYTES), true)

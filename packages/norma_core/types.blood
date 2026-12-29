@@ -71,6 +71,7 @@ pub struct Scope {
 pub enum Anchor {
     FileDigest { path: str, blake3_hex: str }
     LeaseUntilMs { unix_ms: i64 }
+    RegionDigest { path: str, start_marker: str, end_marker: str, blake3_hex: str }
 }
 
 @derive(Eq, Show, std.Json)
@@ -136,6 +137,69 @@ pub fn Scope.canonical_str(s: Scope) -> str {
     if out.is_empty() { "global" } else { out }
 }
 pub fn Claim.short_id(c: Claim) -> str { if c.id.len() >= 11u64 { c.id[0..11].clone() } else { c.id.clone() } }
+
+pub fn anchor_check_key(a: Anchor) -> Option<str> {
+    match a {
+        .FileDigest { path, blake3_hex } => .Some("$path\x00$blake3_hex")
+        .RegionDigest { path, start_marker, end_marker, blake3_hex } => .Some("r:$path\x00$start_marker\x00$end_marker\x00$blake3_hex")
+        .LeaseUntilMs { .. } => .None
+    }
+}
+
+pub fn anchor_path(a: Anchor) -> Option<str> {
+    match a { .FileDigest { path, .. } | .RegionDigest { path, .. } => .Some(path.clone()), .LeaseUntilMs { .. } => .None }
+}
+
+priv fn compile_marker_re(marker: str) -> Option<Option<regex.Matcher>> {
+    if !marker.starts_with("re:") { return .Some(.None) }
+    if marker.len() <= 3u64 { return .None }
+    try { .Some(.Some(regex.Matcher.compile(marker[3..marker.len()].clone(), regex.CompileOptions { unicode: true })?)) } catch { regex.Refused => .None }
+}
+
+priv fn line_matches_marker(text: str, bs: [u8], lo: u64, hi: u64, marker: str, re_opt: Option<regex.Matcher>) -> bool {
+    match re_opt {
+        .Some(m) => m.find_bytes_at(bs[lo..hi], 0u64).is_some()
+        .None => { let line: view str = text[lo..hi]; std.text.contains(line, marker) }
+    }
+}
+
+pub fn hash_region_bytes(raw: [u8], start_marker: str, end_marker: str) -> Option<str> {
+    if start_marker.is_empty() { return .None }
+    let text = try { std.bytes.to_str(raw)? } catch { std.Malformed => return .None }
+    let .Some(start_re) = compile_marker_re(start_marker) else { return .None }
+    let end_opt: Option<Option<regex.Matcher>> = if end_marker.is_empty() { .Some(.None) } else { compile_marker_re(end_marker) }
+    let .Some(end_re) = end_opt else { return .None }
+    let bs = std.bytes.of_str(text); let lines: Vec<(u64, u64)> = []; let pos: u64 = 0u64
+    while pos < bs.len() {
+        let lo = pos
+        while pos < bs.len() && bs[pos] != '\n' { pos += 1u64 }
+        let hi = if pos > lo && bs[pos - 1u64] == '\r' { pos - 1u64 } else { pos }
+        lines.push((lo, hi))
+        if pos < bs.len() && bs[pos] == '\n' { pos += 1u64 }
+    }
+    let si: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        let (lo, hi) = lines[i]
+        if line_matches_marker(text, bs, lo, hi, start_marker, start_re) { si = .Some(i); break }
+    }
+    let .Some(start_i) = si else { return .None }
+    let ei: Option<u64> = if end_marker.is_empty() { .Some(start_i) } else {
+        let f: Option<u64> = .None
+        for j in start_i..lines.len() {
+            let (lo, hi) = lines[j]
+            if line_matches_marker(text, bs, lo, hi, end_marker, end_re) { f = .Some(j); break }
+        }
+        f
+    }
+    let .Some(end_i) = ei else { return .None }
+    let h = std.hash.Blake3.new(); h.update(b"norma.v2.region\x00")
+    for k in start_i..(end_i + 1u64) {
+        let (lo, end) = lines[k]
+        while end > lo && (bs[end - 1u64] == ' ' || bs[end - 1u64] == '\t' || bs[end - 1u64] == '\r') { end -= 1u64 }
+        h.update(bs[lo..end]); h.update(b"\n")
+    }
+    .Some(std.enc.hex_32(h.finish()))
+}
 
 priv fn is_invisible_scalar(cp: u32) -> bool {
     cp <= 0x20u32 || cp == 0x7Fu32 || cp == 0xA0u32 || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Fu32)

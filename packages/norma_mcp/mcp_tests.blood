@@ -275,9 +275,9 @@ test "MCP firewall rejects @secret: tags, StrictReject secrets, blob secrets, an
 
         // Egress text scrubber truncates UTF-8 safely
         let red = norma_core.Redactor.compiled()
-        let clipped = scrub_egress_text(red, "你好世界-1234567890-abcdef", 20u64)
+        let clipped = scrub_egress_text(mut red, "你好世界-1234567890-abcdef", 20u64)
         assert clipped.len() <= 20u64
-        let scrubbed_secret = scrub_egress_text(red, "token=$gh", 256u64)
+        let scrubbed_secret = scrub_egress_text(mut red, "token=$gh", 256u64)
         assert !std.text.contains(scrubbed_secret, gh)
 
         // Read-only store write returns -32003
@@ -372,3 +372,294 @@ test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadO
         assert ro_writes == 0u64
     }
 }
+
+test "v2.1 MCP rich flat schemas carry descriptions and enums under 7800 bytes" {
+    let tools = tool_definitions_json()
+    let list_json = std.json.Value.encode(vec_to_json_list(tools))
+    assert list_json.len() < 7_800u64
+    for t in tools {
+        let .Some(schema) = t.get_view("inputSchema") else { assert false; continue }
+        assert verify_flat_schema_hygiene(schema.clone())
+        let .Some(props) = schema.get_view("properties") else { assert false; continue }
+        match props {
+            .Object { keys, values } => {
+                let ks = std.buf.view_of(keys); let vs = std.buf.view_of(values)
+                assert ks.len > 0u64
+                for i in 0u64..ks.len {
+                    let .Some(dv) = vs[i].get_view("description") else { assert false; continue }
+                    let .Some(ds) = dv.as_str() else { assert false; continue }
+                    assert !ds.is_empty()
+                    let k = ks[i]
+                    if k == "kind" || k == "trust" || k == "cardinality" || k == "value_type" || k == "blob_kind" {
+                        let .Some(ev) = vs[i].get_view("enum") else { assert false; continue }
+                        assert ev.is_array() && ev.len() >= 2u64
+                    }
+                }
+            }
+            _ => { assert false }
+        }
+    }
+}
+
+test "v2.1 MCP handle bypass, since_seq delta, compact wire cache, and 16K structured egress" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = norma_store.Store.open("/mcp-wire", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig { session: "w1" })
+        defer McpSession.close(move sess)
+
+        // Seed 60 claims with realistic payloads to exercise overflow_handles + large 16K project
+        for i in 0u64..60u64 {
+            let v = "service-config-entry-$i-alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi"
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"w\",\"slot\":\"svc.cfg.$i\",\"value\":\"$v\",\"scope_session\":\"w1\"}}}"
+            let .Some(rb) = sess.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
+            let _ = assert_tool_ok_payload(assert_valid_json(rb)?)?
+        }
+
+        // Compact wire (verbose=false) omits prefix_block/delta_block/handles_block and returns frontier_hash + compact hits
+        let p_req = b"{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"w\",\"query\":\"svc cfg 1\",\"max_tokens\":512,\"session\":\"w1\"}}}"
+        let .Some(pb1) = sess.handle_line_bytes(p_req) else { assert false; return }
+        let p1 = assert_tool_ok_payload(assert_valid_json(pb1)?)?
+        assert p1.get_view("prefix_block").is_none()
+        assert p1.get_view("delta_block").is_none()
+        let .Some(fh1) = p1.get_view("frontier_hash") else { assert false; return }
+        assert std.text.starts_with(match fh1.as_str() { .Some(s) => s, .None => "" }, "b3:")
+        let .Some(hseq_v) = p1.get_view("head_seq") else { assert false; return }
+        let .Some(hseq) = hseq_v.as_u64() else { assert false; return }
+
+        // Wire cache hit returns identical payload
+        let .Some(pb2) = sess.handle_line_bytes(p_req) else { assert false; return }
+        assert pb2 == pb1
+
+        // Mutate one slot -> wire cache invalidates; since_seq emits [DELTA_SINCE ...]
+        let m_req = b"{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"w\",\"slot\":\"svc.new\",\"value\":\"fresh-delta-val\"}}}"
+        let .Some(mb) = sess.handle_line_bytes(m_req) else { assert false; return }
+        let _ = assert_tool_ok_payload(assert_valid_json(mb)?)?
+
+        let ds_req = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"w\",\"query\":\"fresh delta\",\"max_tokens\":512,\"since_seq\":$hseq}}}"
+        let .Some(dsb) = sess.handle_line_bytes(std.bytes.of_str(ds_req)) else { assert false; return }
+        let dsp = assert_tool_ok_payload(assert_valid_json(dsb)?)?
+        let .Some(ds_ft_v) = dsp.get_view("full_text") else { assert false; return }
+        let .Some(ds_ft) = ds_ft_v.as_str() else { assert false; return }
+        assert std.text.contains(ds_ft, "[DELTA_SINCE")
+        assert std.text.contains(ds_ft, "fresh-delta-val")
+
+        // Verbose=true still includes legacy prefix_block/delta_block
+        let v_req = b"{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"w\",\"query\":\"svc cfg\",\"max_tokens\":512,\"verbose\":true}}}"
+        let .Some(vb) = sess.handle_line_bytes(v_req) else { assert false; return }
+        let vp = assert_tool_ok_payload(assert_valid_json(vb)?)?
+        assert vp.get_view("delta_block").is_some()
+
+        // 16K budget egress stays valid structured JSON <= MAX_PROJECT_EGRESS_BYTES with full_text & prefix_hash
+        let big_req = b"{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"w\",\"query\":\"svc cfg\",\"max_tokens\":16384,\"explain\":true}}}"
+        let .Some(big_b) = sess.handle_line_bytes(big_req) else { assert false; return }
+        let big_p = assert_tool_ok_payload(assert_valid_json(big_b)?)?
+        assert big_p.get_view("space") == .Some(.Str { value: "w" })
+        assert big_p.get_view("full_text").is_some()
+        assert big_p.get_view("prefix_hash").is_some()
+        assert big_p.get_view("frontier_hash").is_some()
+
+        // Direct test of structured truncation at a tight byte cap (always valid structured JSON, never preview wrapper)
+        let red = norma_core.Redactor.compiled()
+        let aws = synthetic_aws_canary()
+        let safe_hdl = "@claim:c3:0123456789abcdef"
+        assert norma_core.is_safe_handle_token(safe_hdl)
+        assert !norma_core.is_safe_handle_token("token=$aws")
+        let mock_resp = norma_store.ProjectResponse {
+            space: "w", head_seq: 61u64, prefix_hash: "b3:0000", frontier_hash: "b3:1111", prefix_unchanged: false,
+            tokens_used: 500u32, tokens_budget: 16384u32, full_text: std.text.repeat("alpha beta gamma\n", 100u64),
+            prefix_block: "", delta_since_block: "", handles_block: "", delta_block: "",
+            hits: [], conflicts: [], emitted_blobs: [safe_hdl.clone()], overflow_handles: [safe_hdl.clone(), "key=$aws"],
+        }
+        let c_ids: Set<str> = Set.new(); let c_pref: Set<str> = Set.new(); let c_slots: Set<str> = Set.new()
+        scrub_project_resp(mut red, mut mock_resp, mut c_ids, mut c_pref, mut c_slots, false)
+        assert mock_resp.overflow_handles[0] == safe_hdl
+        assert !std.text.contains(mock_resp.overflow_handles[1], aws)
+        let tight = encode_project_mcp(mock_resp, false, 400u64)
+        assert tight.len() <= 400u64
+        let tight_v = std.json.Value.parse(tight)?
+        assert tight_v.get_view("space") == .Some(.Str { value: "w" })
+        assert tight_v.get_view("prefix_hash") == .Some(.Str { value: "b3:0000" })
+        assert tight_v.get_view("truncated") == .Some(.Bool { value: true })
+        assert tight_v.get_view("full_text").is_some()
+    }
+}
+
+test "v2.1 MCP workspace_dir confinement, RegionDigest anchors, as_of_ms time travel, lazy_lock RO+sync, and BrokenPipe" {
+    let spy = std.sync.Shared.new_mutex(McpWriteCount {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { std.sys.MemFs, McpWriteSpyFs(spy), std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+        std.sys.Fs.make_dir_all("/ws-ok")?
+        std.sys.Fs.make_dir_all("/ws-out")?
+        std.sys.Fs.write("/ws-ok/cfg.toml", std.bytes.of_str("# hdr\nMAX_CONN = 64\n# end\n"))?
+        std.sys.Fs.write("/ws-out/secret.txt", std.bytes.of_str("host-secret\n"))?
+
+        // Seed store with 2 timestamped claims + RegionDigest anchor
+        {
+            let seed_st = norma_store.Store.open("/mcp-lazy", norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move seed_st)
+            let r1 = seed_st.claim(norma_store.ClaimRequest {
+                space: "t", slot: "svc.ver", payload: .Fact { value: "v1-old", value_type: .Text, cardinality: .Single },
+                now_ms: .Some(1_000i64),
+            })?
+            let _r2 = seed_st.claim(norma_store.ClaimRequest {
+                space: "t", slot: "svc.ver", payload: .Fact { value: "v2-new", value_type: .Text, cardinality: .Single },
+                causes: [r1.claim.id.clone()], now_ms: .Some(3_000i64),
+            })?
+        }
+
+        // Open MCP with lazy_lock: true (0 writes on open + RO tools!) and server workspace confinement
+        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+        let st = norma_store.Store.open("/mcp-lazy", norma_store.StoreConfig { lazy_lock: true })?
+        let sess = McpSession.new(move st, McpConfig { workspace_dir: .Some("/ws-ok") })
+        defer McpSession.close(move sess)
+
+        // as_of_ms = 2000 returns v1-old (NOT v2-new) on mem_project and 1 active on mem_inspect
+        let pt_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"t\",\"query\":\"svc ver\",\"as_of_ms\":2000}}}"
+        let .Some(pt_b) = sess.handle_line_bytes(pt_req) else { assert false; return }
+        let pt_p = assert_tool_ok_payload(assert_valid_json(pt_b)?)?
+        let pt_ft = match pt_p.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+        assert std.text.contains(pt_ft, "v1-old")
+        assert !std.text.contains(pt_ft, "v2-new")
+
+        let it_req = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"space\":\"t\",\"slot\":\"svc.ver\",\"as_of_ms\":2000}}}"
+        let .Some(it_b) = sess.handle_line_bytes(it_req) else { assert false; return }
+        let it_p = assert_tool_ok_payload(assert_valid_json(it_b)?)?
+        let .Some(ih) = it_p.get_view("history") else { assert false; return }
+        assert ih.len() == 1u64
+
+        // Host oracle rejection: escape outside server workspace_dir -> -32003
+        let esc_req = b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"oracle\",\"value\":\"x\",\"anchor_file\":\"/ws-out/secret.txt\"}}}"
+        let .Some(esc_b) = sess.handle_line_bytes(esc_req) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(esc_b)?, -32003i64)
+
+        let esc_ws = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"oracle2\",\"value\":\"x\",\"anchor_file\":\"secret.txt\",\"workspace_dir\":\"/ws-out\"}}}"
+        let .Some(esc_ws_b) = sess.handle_line_bytes(esc_ws) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(esc_ws_b)?, -32003i64)
+
+        // Verify ZERO writes occurred across lazy_lock open + RO queries + rejected anchor claims!
+        assert spy.with { m => m.with { mut s => s.writes } } == 0u64
+
+        // External concurrent writer adds a claim -> lazy MCP sync_from_disk_if_stale sees it immediately!
+        {
+            let ext = norma_store.Store.open("/mcp-lazy", norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move ext)
+            let _ = ext.claim(norma_store.ClaimRequest {
+                space: "t", slot: "ext.note", payload: .Fact { value: "from-concurrent-cli", value_type: .Text, cardinality: .Single },
+            })?
+        }
+
+        let sync_q = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"t\",\"query\":\"ext note\"}}}"
+        let .Some(sq_b) = sess.handle_line_bytes(sync_q) else { assert false; return }
+        let sq_p = assert_tool_ok_payload(assert_valid_json(sq_b)?)?
+        let sq_ft = match sq_p.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+        assert std.text.contains(sq_ft, "from-concurrent-cli")
+
+        // RegionDigest anchor via MCP: unrelated trailing edit -> 0 drift; edit inside region -> drifts!
+        let reg_c = b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"t\",\"slot\":\"cfg.max_conn\",\"value\":\"64\",\"anchor_file\":\"cfg.toml\",\"region_start\":\"MAX_CONN\"}}}"
+        let .Some(rc_b) = sess.handle_line_bytes(reg_c) else { assert false; return }
+        let _ = assert_tool_ok_payload(assert_valid_json(rc_b)?)?
+
+        std.sys.Fs.write("/ws-ok/cfg.toml", std.bytes.of_str("# hdr\nMAX_CONN = 64\n# end\n# unrelated comment\n"))?
+        let rp1 = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"t\",\"query\":\"cfg max_conn\",\"check_anchors\":true}}}"
+        let .Some(rp1_b) = sess.handle_line_bytes(rp1) else { assert false; return }
+        let rp1_p = assert_tool_ok_payload(assert_valid_json(rp1_b)?)?
+        assert std.text.contains(match rp1_p.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }, "64")
+
+        std.sys.Fs.write("/ws-ok/cfg.toml", std.bytes.of_str("# hdr\nMAX_CONN = 128\n# end\n"))?
+        let .Some(rp2_b) = sess.handle_line_bytes(rp1) else { assert false; return }
+        let rp2_p = assert_tool_ok_payload(assert_valid_json(rp2_b)?)?
+        assert !std.text.contains(match rp2_p.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }, "= 64")
+
+        // Unconfined MCP session MUST reject anchor_file & check_anchors without workspace_dir (-32003)
+        let st2 = norma_store.Store.open("/mcp-lazy", norma_store.StoreConfig { lazy_lock: true })?
+        let sess2 = McpSession.new(move st2, McpConfig {})
+        defer McpSession.close(move sess2)
+        let no_ws_claim = b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"o\",\"value\":\"v\",\"anchor_file\":\"/ws-ok/cfg.toml\"}}}"
+        let .Some(nwc_b) = sess2.handle_line_bytes(no_ws_claim) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(nwc_b)?, -32003i64)
+        let no_ws_proj = b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"t\",\"check_anchors\":true}}}"
+        let .Some(nwp_b) = sess2.handle_line_bytes(no_ws_proj) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(nwp_b)?, -32003i64)
+
+        // Stdio.BrokenPipe exits serve_stdio cleanly with zero error
+        let buf = std.bytes.Bytes.new()
+        assert !write_response_line(mut buf, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")?
+    }
+}
+
+test "v2.1 MCP audit P1-1 split-secret clean_ids bypass and P1-2 metadata egress scrubbing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = norma_store.Store.open("/mcp-audit-sec", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig {})
+        defer McpSession.close(move sess)
+
+        // Fill [ACTIVE_TRUTHS] prefix at budget=128 so the split-secret claim lands in [SCOPED_DELTA]
+        for i in 0u64..12u64 {
+            let fill = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sec\",\"slot\":\"a.pad.$i\",\"value\":\"padding-entry-$i-for-prefix-cap-fill\"}}}"
+            let .Some(fb) = sess.handle_line_bytes(std.bytes.of_str(fill)) else { assert false; return }
+            let _ = assert_tool_ok_payload(assert_valid_json(fb)?)?
+        }
+
+        // P1-1: split secret across slot="api_key" and value="Ab12Cd34Ef56Gh78"
+        let split_val = "Ab12Cd34"
+        split_val.push("Ef56Gh78")
+        let sc_req = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sec\",\"slot\":\"api_key\",\"value\":\"$split_val\"}}}"
+        let .Some(sc_b) = sess.handle_line_bytes(std.bytes.of_str(sc_req)) else { assert false; return }
+        let _ = assert_tool_ok_payload(assert_valid_json(sc_b)?)?
+
+        // Compact mem_project MUST scrub split secret in full_text
+        let p_comp = b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"sec\",\"query\":\"api_key\",\"max_tokens\":128}}}"
+        let .Some(pc_b) = sess.handle_line_bytes(p_comp) else { assert false; return }
+        let pc_str = std.text.from_utf8_slice(pc_b)?
+        assert !std.text.contains(pc_str, split_val)
+
+        // Verbose mem_project MUST scrub split secret in full_text, delta_block, AND hits[].line
+        let p_verb = b"{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"sec\",\"query\":\"api_key\",\"max_tokens\":128,\"verbose\":true}}}"
+        let .Some(pv_b) = sess.handle_line_bytes(p_verb) else { assert false; return }
+        let pv_str = std.text.from_utf8_slice(pv_b)?
+        assert !std.text.contains(pv_str, split_val)
+
+        // P1-2: secret canaries in scope.workspace & causes across mem_claim and mem_inspect
+        let aws = synthetic_aws_canary()
+        let gh = synthetic_gh_canary()
+        let meta_req = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sec\",\"slot\":\"meta.test\",\"value\":\"ok\",\"workspace\":\"$aws\",\"causes\":[\"$gh\"]}}}"
+        let .Some(mr_b) = sess.handle_line_bytes(std.bytes.of_str(meta_req)) else { assert false; return }
+        let mr_str = std.text.from_utf8_slice(mr_b)?
+        assert !std.text.contains(mr_str, aws)
+        assert !std.text.contains(mr_str, gh)
+
+        let insp_req = b"{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"space\":\"sec\",\"slot\":\"meta.test\"}}}"
+        let .Some(ir_b) = sess.handle_line_bytes(insp_req) else { assert false; return }
+        let ir_str = std.text.from_utf8_slice(ir_b)?
+        assert !std.text.contains(ir_str, aws)
+        assert !std.text.contains(ir_str, gh)
+
+        // Direct firewall defense-in-depth unit check on Claim metadata, EvidenceReport.unexpanded_blobs & ExplainReport.space
+        let red = norma_core.Redactor.compiled()
+        let c_ids: Set<str> = Set.new(); let c_pref: Set<str> = Set.new(); let c_slots: Set<str> = Set.new()
+        let dirty_claim = norma_core.Claim {
+            id: "c3:deadbeef", seq: 1u64, space: "sec",
+            scope: norma_core.Scope { workspace: .Some(aws.clone()), repo: .Some(gh.clone()), task: .None, session: .None },
+            slot: "s", payload: .Fact { value: "ok", value_type: .Text, cardinality: .Single }, payload_hash: "p",
+            trust: .Verified, session: "s1", causes: [gh.clone()],
+            anchors: [.FileDigest { path: "/tmp/$aws", blake3_hex: "00" }], blobs: [aws.clone()], created_ms: 1i64,
+        }
+        assert scrub_claim_cached(mut red, mut dirty_claim, mut c_ids)
+        assert !c_ids.contains_str("c3:deadbeef")
+        assert !std.text.contains(std.json.encode(dirty_claim), aws)
+        assert !std.text.contains(std.json.encode(dirty_claim), gh)
+
+        let dirty_proj = norma_store.ProjectResponse {
+            space: "sec", head_seq: 1u64, prefix_hash: "b3:00", frontier_hash: "b3:01", prefix_unchanged: false,
+            tokens_used: 10u32, tokens_budget: 256u32, full_text: "ok", prefix_block: "", delta_since_block: "",
+            handles_block: "", delta_block: "", hits: [], conflicts: [], emitted_blobs: [], overflow_handles: [],
+            evidence: .Some(norma_store.EvidenceReport { sufficient: true, contested_count: 0u64, drifted_count: 0u64, coverage_gaps: [], unexpanded_blobs: [aws.clone()], arbitration_slots: [] }),
+            explanation: .Some(norma_store.ExplainReport { space: gh.clone(), total_candidates: 0u64, selected: [], excluded: [] }),
+        }
+        scrub_project_resp(mut red, mut dirty_proj, mut c_ids, mut c_pref, mut c_slots, false)
+        assert !std.text.contains(std.json.encode(dirty_proj), aws)
+        assert !std.text.contains(std.json.encode(dirty_proj), gh)
+    }
+}
+
+

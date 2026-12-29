@@ -3,6 +3,7 @@ namespace norma_core
 @derive(Eq)
 pub struct RealityCheck {
     pub now_ms: i64
+    pub as_of_ms: Option<i64> = .None
     pub check_files: bool = false
     pub intact_files: Map<str, bool> = Map.new()
 }
@@ -26,6 +27,11 @@ pub struct FoldedSpace {
     pub status_by_id: Map<str, DerivedStatus>
     pub conflict_by_id: Map<str, str>
     pub drifted_ids: Set<str>
+    pub corroborated_ids: Set<str> = Set.new()
+}
+
+pub fn effective_trust(c: Claim, corroborated: bool) -> Trust {
+    if corroborated && c.trust == .Hypothesis { .Corroborated } else { c.trust }
 }
 
 pub fn slot_key(scope: Scope, slot: str) -> str { "${scope.canonical_str()}|$slot" }
@@ -37,7 +43,11 @@ priv fn hash_len_str(mut h: std.hash.Blake3, s: str) {
 }
 priv fn trust_code(t: Trust) -> str { match t { .Hypothesis => "0", .Corroborated => "1", .Verified => "2", .Axiom => "3" } }
 priv fn canonical_anchor_str(a: Anchor) -> str {
-    match a { .FileDigest { path, blake3_hex } => "f:$path\x00$blake3_hex", .LeaseUntilMs { unix_ms } => "l:$unix_ms" }
+    match a {
+        .FileDigest { path, blake3_hex } => "f:$path\x00$blake3_hex"
+        .LeaseUntilMs { unix_ms } => "l:$unix_ms"
+        .RegionDigest { path, start_marker, end_marker, blake3_hex } => "r:$path\x00$start_marker\x00$end_marker\x00$blake3_hex"
+    }
 }
 
 pub fn compute_payload_hash(payload: Payload) -> str {
@@ -91,15 +101,29 @@ priv fn is_claim_drifted(c: Claim, reality: RealityCheck) -> bool {
     for anchor in c.anchors {
         match anchor {
             .LeaseUntilMs { unix_ms } => { if reality.now_ms >= unix_ms { return true } }
-            .FileDigest { path, blake3_hex } => {
+            .FileDigest { .. } | .RegionDigest { .. } => {
                 if reality.check_files {
-                    let ok = match reality.intact_files.get_view_str("$path\x00$blake3_hex") { .Some(v) => v, .None => false }
-                    if !ok { return true }
+                    if anchor_check_key(anchor) is .Some(key) {
+                        let ok = match reality.intact_files.get_view_str(key) { .Some(v) => v, .None => false }
+                        if !ok { return true }
+                    }
                 }
             }
         }
     }
     false
+}
+
+priv fn corroboration_hash(c: Claim) -> str {
+    match c.payload {
+        .Fact { value, value_type, cardinality } => {
+            let trimmed = std.text.trim(value)
+            if trimmed != value {
+                compute_payload_hash(Payload.Fact { value: move trimmed, value_type: value_type, cardinality: cardinality })
+            } else { c.payload_hash.clone() }
+        }
+        _ => c.payload_hash.clone()
+    }
 }
 
 priv fn compute_all_anc_e0(claims_by_id: Map<str, Claim>) -> Map<str, Vec<str>> {
@@ -154,12 +178,12 @@ priv fn group_corroborated(gids: [str], claims_by_id: Map<str, Claim>, anc_e0: M
     let empty: Vec<str> = []
     for i in 0u64..gids.len() {
         let .Some(ci) = claims_by_id.get_view_str(gids[i]) else { continue }
-        let si = std.text.trim(ci.session)
+        let si = std.text.ascii_lower_str(std.text.trim(ci.session))
         if si.is_empty() { continue }
         let ai = match anc_e0.get_view_str(ci.id) { .Some(v) => v.view_of(), .None => empty.view_of() }
         for j in (i + 1u64)..gids.len() {
             let .Some(cj) = claims_by_id.get_view_str(gids[j]) else { continue }
-            let sj = std.text.trim(cj.session)
+            let sj = std.text.ascii_lower_str(std.text.trim(cj.session))
             if sj.is_empty() || si == sj { continue }
             let aj = match anc_e0.get_view_str(cj.id) { .Some(v) => v.view_of(), .None => empty.view_of() }
             if sorted_disjoint(ai, aj) { return true }
@@ -198,6 +222,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
     let head_seq: u64 = 0u64
     for c in claims {
         if c.space != space { continue }
+        if reality.as_of_ms is .Some(cutoff) && c.created_ms > cutoff { continue }
         if c.seq > head_seq { head_seq = c.seq }
         put_claim_prefer(mut claims_by_id, c)
     }
@@ -209,6 +234,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
     let status_by_id: Map<str, DerivedStatus> = Map.new()
     let conflict_by_id: Map<str, str> = Map.new()
     let drifted_ids: Set<str> = Set.new()
+    let corroborated_ids: Set<str> = Set.new()
     let slot_keys = slot_groups.keys()
     slot_keys.sort()
 
@@ -221,7 +247,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
         let raw_slot_name = raw_list[0].slot.clone()
         for c in raw_list {
             hist.push(c.id.clone()); let _ = slot_set.insert(c.id.clone())
-            by_hash.push_entry(c.payload_hash.clone(), c.id.clone())
+            by_hash.push_entry(corroboration_hash(c), c.id.clone())
         }
         history_by_slot.insert(sk.clone(), move hist)
 
@@ -239,8 +265,12 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
                 .Corroborated => match anc_e0.get_view_str(c.id) { .Some(a) => !a.is_empty(), .None => false }
                 .Verified | .Axiom => false
             }
-            if !needs_corr || corr_hashes.contains_str(c.payload_hash) { let _ = trusted_set.insert(c.id.clone()) }
-            else { let _ = tent_set.insert(c.id.clone()) }
+            let ch = corroboration_hash(c)
+            let is_corr = corr_hashes.contains_str(ch)
+            if !needs_corr || is_corr {
+                let _ = trusted_set.insert(c.id.clone())
+                if c.trust == .Hypothesis && is_corr { let _ = corroborated_ids.insert(c.id.clone()) }
+            } else { let _ = tent_set.insert(c.id.clone()) }
         }
         let dom_t = dominated_in_slot(trusted_set, slot_set, claims_by_id)
         let trusted_tips: Vec<Claim> = []
@@ -288,7 +318,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
         let has_ret = false
         for t in live_tips {
             if !is_set_fact(t) { all_set = false }
-            let _ = hashes.insert(t.payload_hash.clone())
+            let _ = hashes.insert(corroboration_hash(t))
             if is_retract(t) { has_ret = true }
         }
         if all_set || (hashes.len() <= 1u64 && !has_ret) {
@@ -306,6 +336,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
         space: space.clone(), head_seq: head_seq, claims_by_id: move claims_by_id, frontiers: move frontiers,
         history_by_slot: move history_by_slot, status_by_id: move status_by_id,
         conflict_by_id: move conflict_by_id, drifted_ids: move drifted_ids,
+        corroborated_ids: move corroborated_ids,
     }
 }
 

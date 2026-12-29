@@ -249,9 +249,16 @@ def check_repo(
     native = repo_root / "packaging/mcpb/manifest.json"
     try:
         manifest = json.loads(native.read_bytes())
-        if not isinstance(manifest, dict) or manifest.get("version") != release_version:
-            raise ValueError("native MCPB manifest version mismatch")
-        record("mcpb-version", True, release_version)
+        mcpb_version = manifest.get("version") if isinstance(manifest, dict) else None
+        if not isinstance(mcpb_version, str) or mcpb_version != workspace_version:
+            raise ValueError(
+                f"native MCPB manifest version mismatch: {mcpb_version!r} != workspace {workspace_version!r}"
+            )
+        if (require_workspace_match or bundle is not None) and mcpb_version != release_version:
+            raise ValueError(
+                f"native MCPB manifest version mismatch: {mcpb_version!r} != server.json {release_version!r}"
+            )
+        record("mcpb-version", True, mcpb_version)
     except (OSError, ValueError) as exc:
         record("mcpb-version", False, str(exc))
     else:
@@ -273,7 +280,7 @@ def check_repo(
             and "default" not in directory
         )
         record("mcpb-launch", launch_ok, "expected native stdio server and required private directory")
-        if semver_tuple(release_version) >= (2, 0, 0):
+        if semver_tuple(mcpb_version) >= (2, 0, 0):
             declared_tools = {
                 t.get("name") for t in manifest.get("tools", []) if isinstance(t, dict)
             }

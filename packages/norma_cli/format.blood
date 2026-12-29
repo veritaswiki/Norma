@@ -28,7 +28,7 @@ pub fn emit_redacted_err(err: CliError, json_logs: bool) needs { std.sys.Stdio }
 priv fn write_stdout_line(text: str) needs { std.sys.Stdio } fails { CliError } {
     let out = text.clone()
     out.push("\n")
-    try { std.sys.Stdio.write_out(std.bytes.of_str(out))? } catch {
+    try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(out))? } catch {
         std.sys.IoError { kind, .. } => {
             if kind != .BrokenPipe { fail CliError.Io { msg: "stdout write failed" } }
         }
@@ -62,6 +62,96 @@ priv fn usage_text() -> str {
     """
 }
 
+priv fn usage_for(cmd: str) -> str {
+    match cmd {
+        "claim" => """
+Usage: norma claim --slot SLOT [options]
+
+Options:
+  --slot SLOT             Logical slot key (required)
+  --kind KIND             fact|rule|procedure|blob|retract (default: fact)
+  --value VAL             Fact value (or fallback rule/retract/blob text)
+  --value-type TYPE       text|int|bool|sym|blob_ref
+  --cardinality MODE      single|set (default: single)
+  --trust TIER            hypothesis|corroborated|verified|axiom (default: verified)
+  --rule TEXT             Rule text; --forbid requires --redirect TEXT; --pin pins in prefix
+  --triggers CSV          Procedure trigger keywords; --steps CSV (1..4); --expect TEXT
+  --blob-file PATH        Attach regular file as blob; or --blob-data STR; --blob-kind KIND; --hint STR
+  --reason TEXT           Retraction reason
+  --causes CSV            Parent claim IDs to supersede/merge; --read-cut-seq N; --override-stale
+  --anchor-file PATH      Anchor to file (--anchor-digest HEX, --region-start STR, --region-end STR, --workspace-dir DIR)
+  --lease-seconds SECS    Time-bounded lease anchor
+  --scope SPEC            Scope (workspace=W,repo=R,task=T,session=S) or --workspace/--repo/--task
+  --session ID            Caller session ID (env: NORMA_SESSION)
+  --evidence TEXT         Source citation; --idempotency-key KEY; --strict-secrets
+"""
+        "project" => """
+Usage: norma project [QUERY...] [options]
+
+Options:
+  --query TEXT            Hybrid recall query (or pass positional words)
+  --max-tokens N          Token budget 64..16384 (default: 2048)
+  --limit N               Max ranked hits (default: 12)
+  --known-prefix-hash H   Prior prefix_hash for KV-cache short-circuit
+  --since-seq N           Emit causal frontier delta since sequence N
+  --as-of-ms MS|ISO       Point-in-time causal cutoff (unix ms or YYYY-MM-DD)
+  --entity CSV            Boosted active entity tokens
+  --scope SPEC            Target scope (--workspace/--repo/--task/--session/--frame-id)
+  --check-anchors         Verify file/region/lease anchors live (--workspace-dir DIR)
+  --include-tentative     Include uncorroborated E0 claims; --reveal-contested
+  --evidence              Include sufficiency report; --explain for scoring breakdown
+"""
+        "deref" => """
+Usage: norma deref [ID|HANDLE...] [options]
+
+Options:
+  --id, --handle CSV      Claim or blob IDs/handles (@claim:..., @blob:..., c3:..., b3:...)
+  --byte-offset N         Blob read start offset (default: 0)
+  --byte-limit N          Max blob bytes to return (default: 16384)
+  --provenance            Include causal ancestor provenance chain
+"""
+        "inspect" => """
+Usage: norma inspect [options]
+
+Options:
+  --slot SLOT             Show causal history for a specific slot
+  --contested             List contested slots requiring arbitration
+  --tentative             List uncorroborated E0 claims
+  --drifted               List drifted claims
+  --check-anchors         Verify file/region/lease anchors live (--workspace-dir DIR)
+  --as-of-ms MS|ISO       Point-in-time causal cutoff (unix ms or YYYY-MM-DD)
+  --doctor                Run store integrity, permissions, and redactor health checks
+  --limit N               Max items per section (default: 50)
+"""
+        "admin" => """
+Usage: norma admin <compact|export|import|sync|bench> [options]
+
+Subcommands:
+  compact   Write chunked v3 snapshot, truncate WAL, and sweep unreferenced blobs
+  export    Export claims/blobs to jsonl, backup, or markdown
+  import    Import or verify a JSONL bundle
+  sync      CRDT merge from a remote store directory (claims+blobs) or JSONL file
+  bench     Run a synthetic claim/project/deref benchmark against --data-dir
+"""
+        "admin_compact" => "Usage: norma admin compact [--dry-run] [--data-dir PATH] [--json]"
+        "admin_export" => "Usage: norma admin export --out PATH|- [--format jsonl|backup|markdown] [--space SPACE] [--json]"
+        "admin_import" => "Usage: norma admin import <PATH> [--in PATH] [--verify-only] [--dry-run] [--json]"
+        "admin_sync" => "Usage: norma admin sync <REMOTE_DIR|REMOTE_JSONL> [--space SPACE] [--json]"
+        "admin_bench" => "Usage: norma admin bench [--count N] [--space SPACE] [--data-dir PATH] [--json]"
+        "mcp" => """
+Usage: norma mcp [options]
+
+Options:
+  --session ID            Default MCP session ID (env: NORMA_SESSION)
+  --durability MODE       normal|full|bulk (default: normal)
+  --workspace-dir PATH    Confine all MCP file/region anchor operations under PATH
+  --read-only             Open store strictly read-only (zero mutations)
+  --strict-secrets        Reject secret-bearing inputs instead of redacting
+"""
+        _ => usage_text()
+    }
+}
+
 priv fn format_claim_text(r: norma_store.ClaimResponse) -> str {
     let out = "id=${r.claim.id} seq=${r.claim.seq} slot=${r.claim.slot} status=${r.status}"
     if r.merged { out.push(" merged=true") }
@@ -73,8 +163,11 @@ priv fn format_claim_text(r: norma_store.ClaimResponse) -> str {
 
 priv fn format_project_text(r: norma_store.ProjectResponse) -> str {
     let out = if r.prefix_unchanged && r.full_text.is_empty() {
-        "prefix_unchanged=true prefix_hash=${r.prefix_hash} head_seq=${r.head_seq}"
+        "prefix_unchanged=true prefix_hash=${r.prefix_hash} frontier_hash=${r.frontier_hash} head_seq=${r.head_seq}"
     } else { r.full_text.clone() }
+    if !r.delta_since_block.is_empty() && !std.text.contains(out, r.delta_since_block) {
+        out.push("\n${r.delta_since_block}")
+    }
     if r.explanation is .Some(exp) {
         out.push("\n[EXPLAIN] space=${exp.space} candidates=${exp.total_candidates} selected=${exp.selected.len()} excluded=${exp.excluded.len()}")
         for c in exp.selected { out.push("\n  + ${c.claim_id} slot=${c.slot} score=${c.score_milli} reason=${c.reason}") }
@@ -130,6 +223,9 @@ priv fn format_doctor_text(r: norma_store.DoctorReport) -> str {
     let status = if r.healthy { "healthy" } else { "unhealthy" }
     let out = "doctor=$status version=${r.version} head_seq=${r.head_seq} claims=${r.total_claims} blobs=${r.total_blobs}"
     out.push(" log_chain=${r.log_chain_ok} redactor=${r.redactor_ok} perms=${r.permissions_ok}")
+    if r.had_torn_tail { out.push(" torn_tail=true") }
+    if r.orphan_tmp_count > 0u64 { out.push(" orphan_tmps=${r.orphan_tmp_count}") }
+    for w in r.warnings { out.push("\n  warning: $w") }
     for err in r.errors { out.push("\n  error: $err") }
     out
 }

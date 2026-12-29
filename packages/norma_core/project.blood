@@ -1,38 +1,42 @@
 namespace norma_core
 
+@derive(Copy, Eq, Show)
+pub enum ScopeSlotKind { Active, Contested, Retracted, Drifted }
+@derive(Eq, Show)
+pub struct SlotScopeEntry { pub slot: str, pub scope: Scope, pub kind: ScopeSlotKind }
 @derive(Eq)
 pub struct ContestedNotice { pub slot: str, pub conflict_id: str, pub count: u64, pub tips: Vec<Claim> }
-
 @derive(Eq)
 pub struct RankedClaim { pub claim: Claim, pub score_milli: u64, pub channels: Vec<str>, pub blobs: Vec<BlobMeta> }
-
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DeltaKind { Added, Superseded, Contested, Drifted, Retracted }
+@derive(Eq)
+pub struct FrontierDelta {
+    pub kind: DeltaKind, pub slot: str, pub claim: Option<Claim> = .None,
+    pub effective_trust: Option<Trust> = .None, pub conflict: Option<ContestedNotice> = .None,
+}
+@derive(Eq)
+pub struct CompiledPrefix {
+    pub prefix_hash: str, pub prefix_block: str, pub prefix_tc: TokenCounter, pub prefix_bytes: u64,
+    pub pref_ids: Vec<str>, pub overflow_handles: Vec<str>, pub incomplete: bool,
+}
 @derive(Eq)
 pub struct ProjectInput {
-    pub space: str
-    pub target_scope: Scope
-    pub head_seq: u64
-    pub budget_tokens: u32 = DEFAULT_BUDGET_TOKENS
-    pub known_prefix_hash: Option<str> = .None
-    pub reveal_contested: bool = false
-    pub truth_table: Vec<Claim> = []
-    pub ranked_delta: Vec<RankedClaim> = []
-    pub contested: Vec<ContestedNotice> = []
+    pub space: str, pub target_scope: Scope, pub head_seq: u64,
+    pub budget_tokens: u32 = DEFAULT_BUDGET_TOKENS, pub known_prefix_hash: Option<str> = .None,
+    pub since_seq: Option<u64> = .None, pub frontier_hash: str = "",
+    pub frontier_deltas: Vec<FrontierDelta> = [], pub shadowed_slots: Vec<SlotScopeEntry> = [],
+    pub corroborated_ids: Set<str> = Set.new(), pub precompiled_prefix: Option<CompiledPrefix> = .None,
+    pub reveal_contested: bool = false, pub truth_table: Vec<Claim> = [],
+    pub ranked_delta: Vec<RankedClaim> = [], pub contested: Vec<ContestedNotice> = [],
 }
-
 @derive(Eq)
 pub struct ProjectedContext {
-    pub prefix_hash: str
-    pub prefix_unchanged: bool
-    pub prefix_block: str
-    pub handles_block: str
-    pub delta_block: str
-    pub full_text: str
-    pub tokens_used: u32
-    pub tokens_budget: u32
-    pub emitted_claim_ids: Vec<str>
-    pub emitted_blobs: Vec<str>
-    pub overflow_handles: Vec<str>
-    pub incomplete: bool
+    pub prefix_hash: str, pub frontier_hash: str, pub prefix_unchanged: bool,
+    pub prefix_block: str, pub delta_since_block: str, pub handles_block: str, pub delta_block: str,
+    pub full_text: str, pub tokens_used: u32, pub tokens_budget: u32,
+    pub emitted_claim_ids: Vec<str>, pub emitted_blobs: Vec<str>, pub overflow_handles: Vec<str>, pub incomplete: bool,
 }
 
 priv fn trust_tag(t: Trust) -> str { match t { .Hypothesis => "E0", .Corroborated => "E1", .Verified => "E2", .Axiom => "E3" } }
@@ -53,8 +57,10 @@ priv fn sanitize_inline(raw: str, max_bytes: u64) -> str {
     b.finish()
 }
 
-pub fn format_claim_line(claim: Claim) -> str {
-    let sid = claim.short_id(); let et = trust_tag(claim.trust)
+pub fn format_claim_line(claim: Claim) -> str { format_claim_line_trust(claim, claim.trust) }
+
+pub fn format_claim_line_trust(claim: Claim, eff_trust: Trust) -> str {
+    let sid = claim.short_id(); let et = trust_tag(eff_trust)
     match claim.payload {
         .Fact { value, .. } => "[$sid $et] ${claim.slot} = \"${sanitize_inline(value, 320u64)}\""
         .Rule { forbid, rule, redirect, pin } => {
@@ -104,23 +110,47 @@ pub fn format_blob_handle(blob: BlobMeta) -> str {
     "@blob:${short_blob_id(blob.blob_id)} kind=${blob.kind} bytes=${blob.byte_len} est_tok=${blob.est_tokens} hint=\"${sanitize_inline(blob.hint, 120u64)}\""
 }
 
+pub fn resolve_winning_scopes(entries: [SlotScopeEntry], target_scope: Scope) -> Map<str, Vec<Scope>> {
+    let grouped: Map<str, Vec<Scope>> = Map.new()
+    for e in entries {
+        if !e.scope.subsumes(target_scope) { continue }
+        let added = false
+        if grouped.get_view_str(e.slot) is .Some(existing) {
+            for s in existing { if s == e.scope { added = true; break } }
+        }
+        if !added { grouped.push_entry(e.slot.clone(), e.scope.clone()) }
+    }
+    let winners: Map<str, Vec<Scope>> = Map.with_capacity(grouped.len())
+    for slot in grouped.keys() {
+        let .Some(cands) = grouped.get_view_str(slot) else { continue }
+        let kept: Vec<Scope> = []
+        for i in 0u64..cands.len() {
+            let shadowed = for j in 0u64..cands.len() { if i != j && cands[i].subsumes(cands[j]) { break true } } else { false }
+            if !shadowed { kept.push(cands[i].clone()) }
+        }
+        winners.insert(slot.clone(), move kept)
+    }
+    winners
+}
+
+pub fn scope_is_winner(winners: Map<str, Vec<Scope>>, slot: str, scope: Scope) -> bool {
+    let .Some(ws) = winners.get_view_str(slot) else { return false }
+    for s in ws { if s == scope { return true } }
+    false
+}
+
 priv fn is_pinned_priority(c: Claim) -> bool { c.trust == .Axiom || match c.payload { .Rule { pin, .. } => pin, _ => false } }
 priv fn is_set_payload(p: Payload) -> bool { match p { .Fact { cardinality, .. } => cardinality == .Set, _ => false } }
 priv fn tc_str(s: str) -> TokenCounter { let c = TokenCounter.new(); c.extend_bytes(std.bytes.of_str(s)); c }
 priv fn tc_line(s: str) -> TokenCounter { TokenCounter.merge(tc_str(s), tc_str("\n")) }
 priv fn push_overflow(mut ov: Vec<str>, handle: str) { if ov.len() < 64u64 { ov.push(handle.clone()) } }
 
-priv fn filter_and_sort_truths(truths: [Claim], target: Scope) -> Vec<Claim> {
-    let max_spec: Map<str, u8> = Map.new()
+priv fn filter_and_sort_truths(truths: [Claim], target: Scope, winners: Map<str, Vec<Scope>>, corroborated_ids: Set<str>) -> Vec<Claim> {
     let sorted_in: Vec<Claim> = Vec.with_capacity(truths.len())
     for c in truths {
         if !c.scope.subsumes(target) { continue }
+        if !is_set_payload(c.payload) && !scope_is_winner(winners, c.slot, c.scope) { continue }
         sorted_in.push(c.clone())
-        if !is_set_payload(c.payload) {
-            let sp = c.scope.specificity()
-            let prev = match max_spec.get_view_str(c.slot) { .Some(v) => v, .None => 0u8 }
-            if sp >= prev { max_spec.insert(c.slot.clone(), sp) }
-        }
     }
     sorted_in.sort_by { a, b =>
         let pa = is_pinned_priority(a); let pb = is_pinned_priority(b)
@@ -129,19 +159,71 @@ priv fn filter_and_sort_truths(truths: [Claim], target: Scope) -> Vec<Claim> {
         if sa != sb { return if sa > sb { .Less } else { .Greater } }
         let sc = std.text.cmp(a.slot, b.slot)
         if sc != .Equal { return sc }
-        if a.trust != b.trust { return if a.trust > b.trust { .Less } else { .Greater } }
+        let ta = effective_trust(a, corroborated_ids.contains_str(a.id))
+        let tb = effective_trust(b, corroborated_ids.contains_str(b.id))
+        if ta != tb { return if ta > tb { .Less } else { .Greater } }
         std.text.cmp(a.id, b.id)
     }
-    let picked: Vec<Claim> = []
-    let seen_single: Set<str> = Set.new()
+    let picked: Vec<Claim> = []; let seen_single: Set<str> = Set.new()
     for c in move sorted_in {
         if is_set_payload(c.payload) { picked.push(move c) }
-        else {
-            let best_sp = match max_spec.get_view_str(c.slot) { .Some(v) => v, .None => 0u8 }
-            if c.scope.specificity() == best_sp && seen_single.insert(c.slot.clone()) { picked.push(move c) }
-        }
+        else if seen_single.insert(c.slot.clone()) { picked.push(move c) }
     }
     picked
+}
+
+pub fn compile_prefix(
+    truths: [Claim], target_scope: Scope, budget_tokens: u32, shadowed: [SlotScopeEntry], corroborated_ids: Set<str>,
+) -> CompiledPrefix {
+    let combined: Vec<SlotScopeEntry> = Vec.with_capacity(shadowed.len() + truths.len())
+    for e in shadowed { combined.push(e.clone()) }
+    for c in truths { if !is_set_payload(c.payload) { combined.push(SlotScopeEntry { slot: c.slot.clone(), scope: c.scope.clone(), kind: .Active }) } }
+    let winners = resolve_winning_scopes(combined.view_of(), target_scope)
+    let picked = filter_and_sort_truths(truths, target_scope, winners, corroborated_ids)
+    let header_dummy = "=== NORM/2 prefix_hash=b3:0000000000000000 ===\n"
+    let delta_open = "[SCOPED_DELTA]\n"; let delta_close = "[/SCOPED_DELTA]"
+    let tc_hd = tc_str(header_dummy); let tc_empty_delta = TokenCounter.merge(tc_str(delta_open), tc_str(delta_close))
+    let base_bytes = header_dummy.len() + delta_open.len() + delta_close.len()
+    let pref_tok_cap = (budget_tokens * 65u32) / 100u32; let pref_byte_cap = (MAX_COMPILE_BYTES * 65u64) / 100u64
+    let pref_b = std.text.Builder.new(); let pref_ids: Vec<str> = []; let overflow_handles: Vec<str> = []; let incomplete = false
+    let tc_po = tc_str("[ACTIVE_TRUTHS]\n"); let tc_pc_nl = tc_str("[/ACTIVE_TRUTHS]\n"); let tc_pc = tc_str("[/ACTIVE_TRUTHS]")
+    let tc_pb = TokenCounter.new(); let pref_cnt: u64 = 0u64; let pref_bytes_with_nl: u64 = 33u64
+    for c in picked {
+        let line = format_claim_line_trust(c, effective_trust(c, corroborated_ids.contains_str(c.id)))
+        let next_pb = TokenCounter.merge(tc_pb, tc_line(line))
+        let total_tok = TokenCounter.merge(tc_hd, TokenCounter.merge(TokenCounter.merge(tc_po, TokenCounter.merge(next_pb, tc_pc_nl)), tc_empty_delta)).tokens()
+        let next_bytes = pref_bytes_with_nl + line.len() + 1u64
+        if total_tok <= pref_tok_cap && base_bytes + next_bytes <= pref_byte_cap {
+            if pref_cnt == 0u64 { pref_b.push_str("[ACTIVE_TRUTHS]\n") }
+            pref_b.push_str(line); pref_b.push_byte('\n')
+            tc_pb = next_pb; pref_bytes_with_nl = next_bytes; pref_cnt += 1u64; pref_ids.push(c.id.clone())
+        } else { incomplete = true; push_overflow(mut overflow_handles, "@claim:${c.short_id()}") }
+    }
+    let prefix_block = if pref_cnt > 0u64 { pref_b.push_str("[/ACTIVE_TRUTHS]"); pref_b.finish() } else { "" }
+    let prefix_tc = if pref_cnt > 0u64 { TokenCounter.merge(tc_po, TokenCounter.merge(tc_pb, tc_pc)) } else { TokenCounter.new() }
+    let prefix_bytes = prefix_block.len()
+    CompiledPrefix {
+        prefix_hash: compute_blob_id(std.bytes.of_str(prefix_block)), prefix_block: move prefix_block, prefix_tc: prefix_tc,
+        prefix_bytes: prefix_bytes, pref_ids: move pref_ids, overflow_handles: move overflow_handles, incomplete: incomplete,
+    }
+}
+
+priv fn delta_kind_rank(k: DeltaKind) -> u8 { match k { .Added => 0u8, .Superseded => 1u8, .Contested => 2u8, .Drifted => 3u8, .Retracted => 4u8 } }
+priv fn delta_claim_id(d: FrontierDelta) -> str {
+    match d.claim { .Some(c) => c.id.clone(), .None => match d.conflict { .Some(cn) => cn.conflict_id.clone(), .None => "" } }
+}
+priv fn format_delta_claim(c: Claim, eff_opt: Option<Trust>, corroborated_ids: Set<str>) -> str {
+    let et = match eff_opt { .Some(t) => t, .None => effective_trust(c, corroborated_ids.contains_str(c.id)) }
+    format_claim_line_trust(c, et)
+}
+priv fn format_delta_line(d: FrontierDelta, reveal_contested: bool, corroborated_ids: Set<str>) -> str {
+    match d.kind {
+        .Added => match d.claim { .Some(c) => "+ ${format_delta_claim(c, d.effective_trust, corroborated_ids)}", .None => "+ ADDED ${d.slot}" }
+        .Superseded => match d.claim { .Some(c) => "~ ${format_delta_claim(c, d.effective_trust, corroborated_ids)}", .None => "~ SUPERSEDED ${d.slot}" }
+        .Contested => match d.conflict { .Some(cn) => "! ${format_conflict_line(cn, reveal_contested)}", .None => "! CONTESTED ${d.slot}" }
+        .Drifted => match d.claim { .Some(c) => "^ DRIFTED [${c.short_id()}] ${d.slot}", .None => "^ DRIFTED ${d.slot}" }
+        .Retracted => match d.claim { .Some(c) => "- ${format_delta_claim(c, d.effective_trust, corroborated_ids)}", .None => "- RETRACTED ${d.slot}" }
+    }
 }
 
 pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
@@ -149,53 +231,84 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
         fail CoreError.BudgetOutOfRange { tokens: input.budget_tokens }
     }
     let budget = input.budget_tokens
-    let truths = filter_and_sort_truths(input.truth_table.view_of(), input.target_scope)
+    let all_entries: Vec<SlotScopeEntry> = Vec.with_capacity(input.shadowed_slots.len() + input.truth_table.len() + input.contested.len() + input.ranked_delta.len())
+    for e in input.shadowed_slots { all_entries.push(e.clone()) }
+    for c in input.truth_table { if !is_set_payload(c.payload) { all_entries.push(SlotScopeEntry { slot: c.slot.clone(), scope: c.scope.clone(), kind: .Active }) } }
+    for n in input.contested { if n.tips.get_view(0u64) is .Some(t0) { all_entries.push(SlotScopeEntry { slot: n.slot.clone(), scope: t0.scope.clone(), kind: .Contested }) } }
+    for rc in input.ranked_delta { if !is_set_payload(rc.claim.payload) { all_entries.push(SlotScopeEntry { slot: rc.claim.slot.clone(), scope: rc.claim.scope.clone(), kind: .Active }) } }
+    let winners = resolve_winning_scopes(all_entries.view_of(), input.target_scope)
+    let cp = match input.precompiled_prefix {
+        .Some(pre) => pre.clone()
+        .None => compile_prefix(input.truth_table.view_of(), input.target_scope, budget, all_entries.view_of(), input.corroborated_ids)
+    }
     let conflicts: Vec<ContestedNotice> = Vec.with_capacity(input.contested.len())
-    for n in input.contested { conflicts.push(n.clone()) }
-    conflicts.sort_by { a, b =>
-        let sc = std.text.cmp(a.slot, b.slot)
-        if sc != .Equal { sc } else { std.text.cmp(a.conflict_id, b.conflict_id) }
+    for n in input.contested {
+        let keep = match n.tips.get_view(0u64) { .Some(t0) => t0.scope.subsumes(input.target_scope) && scope_is_winner(winners, n.slot, t0.scope), .None => true }
+        if keep { conflicts.push(n.clone()) }
     }
-    let overflow_handles: Vec<str> = []; let incomplete = false
-    let header_dummy = "=== NORM/2 prefix_hash=b3:0000000000000000 ===\n"
-    let delta_open = "[SCOPED_DELTA]\n"; let delta_close = "[/SCOPED_DELTA]"
-    let tc_hd = tc_str(header_dummy); let tc_do = tc_str(delta_open); let tc_dc = tc_str(delta_close)
-    let tc_empty_delta = TokenCounter.merge(tc_do, tc_dc)
-    let base_bytes = header_dummy.len() + delta_open.len() + delta_close.len()
-    let has_extra = !input.ranked_delta.is_empty() || !conflicts.is_empty()
-    let pref_tok_cap = if has_extra { (budget * 65u32) / 100u32 } else { budget }
-    let pref_byte_cap = if has_extra { (MAX_COMPILE_BYTES * 65u64) / 100u64 } else { MAX_COMPILE_BYTES }
+    conflicts.sort_by { a, b => let sc = std.text.cmp(a.slot, b.slot); if sc != .Equal { sc } else { std.text.cmp(a.conflict_id, b.conflict_id) } }
 
-    let pref_b = std.text.Builder.new(); let pref_ids: Vec<str> = []
-    let tc_po = tc_str("[ACTIVE_TRUTHS]\n"); let tc_pc = tc_str("[/ACTIVE_TRUTHS]\n")
-    let tc_pb = TokenCounter.new(); let pref_cnt: u64 = 0u64; let pref_bytes: u64 = 33u64
-    for c in truths {
-        let line = format_claim_line(c)
-        let next_pb = TokenCounter.merge(tc_pb, tc_line(line))
-        let total_tok = TokenCounter.merge(tc_hd, TokenCounter.merge(TokenCounter.merge(tc_po, TokenCounter.merge(next_pb, tc_pc)), tc_empty_delta)).tokens()
-        let next_bytes = pref_bytes + line.len() + 1u64
-        if total_tok <= pref_tok_cap && base_bytes + next_bytes <= pref_byte_cap {
-            if pref_cnt == 0u64 { pref_b.push_str("[ACTIVE_TRUTHS]\n") }
-            pref_b.push_str(line); pref_b.push_byte('\n')
-            tc_pb = next_pb; pref_bytes = next_bytes; pref_cnt += 1u64; pref_ids.push(c.id.clone())
-        } else { incomplete = true; push_overflow(mut overflow_handles, "@claim:${c.short_id()}") }
-    }
-    let cand_prefix = if pref_cnt > 0u64 { pref_b.push_str("[/ACTIVE_TRUTHS]"); pref_b.finish() } else { "" }
-    let prefix_hash = compute_blob_id(std.bytes.of_str(cand_prefix))
-    let short_hash = prefix_hash[0..19].clone()
+    let overflow_handles = cp.overflow_handles.clone(); let incomplete = cp.incomplete
+    let prefix_hash = cp.prefix_hash.clone()
+    let short_hash = if prefix_hash.len() >= 19u64 { prefix_hash[0..19].clone() } else { prefix_hash.clone() }
     let header_line = "=== NORM/2 prefix_hash=$short_hash ===\n"
-    let prefix_unchanged = match input.known_prefix_hash { .Some(kh) => kh == prefix_hash || kh == short_hash, .None => false }
-    let emitted_prefix = if prefix_unchanged { "" } else { cand_prefix }
+    let delta_open = "[SCOPED_DELTA]\n"; let delta_close = "[/SCOPED_DELTA]"
+    let tc_nl = tc_str("\n"); let tc_do = tc_str(delta_open); let tc_dc = tc_str(delta_close)
+    let tc_empty_delta = TokenCounter.merge(tc_do, tc_dc)
 
+    let prefix_unchanged = input.since_seq.is_some() || match input.known_prefix_hash { .Some(kh) => kh == prefix_hash || kh == short_hash, .None => false }
+    let emitted_prefix = if prefix_unchanged { "" } else { cp.prefix_block.clone() }
     let emitted_claim_ids: Vec<str> = []; let emitted_set: Set<str> = Set.new()
-    if !prefix_unchanged { for id in pref_ids { if emitted_set.insert(id.clone()) { emitted_claim_ids.push(id.clone()) } } }
+    for id in cp.pref_ids { if emitted_set.insert(id.clone()) && !prefix_unchanged { emitted_claim_ids.push(id.clone()) } }
 
-    let tc_before = if emitted_prefix.is_empty() { tc_str(header_line) } else { TokenCounter.merge(tc_str(header_line), tc_line(emitted_prefix)) }
-    let before_bytes = header_line.len() + if emitted_prefix.is_empty() { 0u64 } else { emitted_prefix.len() + 1u64 }
+    let tc_before = tc_str(header_line); let before_bytes = header_line.len()
+    if !emitted_prefix.is_empty() { tc_before = TokenCounter.merge(tc_before, TokenCounter.merge(cp.prefix_tc, tc_nl)); before_bytes += cp.prefix_bytes + 1u64 }
+
+    let seen_cslots: Set<str> = Set.new(); let delta_since_block = ""
+    if input.since_seq is .Some(base_seq) {
+        if input.frontier_deltas.is_empty() {
+            let cand_ds = "[DELTA_SINCE seq=$base_seq head=${input.head_seq} unchanged=true]"
+            let cand_tc = tc_str(cand_ds)
+            let tok = TokenCounter.merge(tc_before, TokenCounter.merge(TokenCounter.merge(cand_tc, tc_nl), tc_empty_delta)).tokens()
+            if tok <= budget && before_bytes + cand_ds.len() + 1u64 + delta_open.len() + delta_close.len() <= MAX_COMPILE_BYTES {
+                delta_since_block = move cand_ds; tc_before = TokenCounter.merge(tc_before, TokenCounter.merge(cand_tc, tc_nl)); before_bytes += delta_since_block.len() + 1u64
+            } else { incomplete = true }
+        } else {
+            let sorted_d: Vec<FrontierDelta> = Vec.with_capacity(input.frontier_deltas.len())
+            for d in input.frontier_deltas { sorted_d.push(d.clone()) }
+            sorted_d.sort_by { a, b =>
+                let sc = std.text.cmp(a.slot, b.slot); if sc != .Equal { return sc }
+                let ra = delta_kind_rank(a.kind); let rb = delta_kind_rank(b.kind)
+                if ra != rb { return if ra < rb { .Less } else { .Greater } }
+                std.text.cmp(delta_claim_id(a), delta_claim_id(b))
+            }
+            let short_fh = if input.frontier_hash.len() >= 19u64 { input.frontier_hash[0..19].clone() } else if !input.frontier_hash.is_empty() { input.frontier_hash.clone() } else { short_hash.clone() }
+            let ds_open = "[DELTA_SINCE seq=$base_seq head=${input.head_seq} frontier=$short_fh]\n"; let ds_close = "[/DELTA_SINCE]"
+            let tc_dso = tc_str(ds_open); let tc_dsc = tc_str(ds_close); let tc_dsc_nl = TokenCounter.merge(tc_dsc, tc_nl)
+            let ds_b = std.text.Builder.new(); let tc_dsb = TokenCounter.new(); let dsb_bytes: u64 = 0u64; let ds_cnt: u64 = 0u64
+            let seen_ds_ids: Set<str> = Set.new()
+            for d in sorted_d {
+                let line = format_delta_line(d, input.reveal_contested, input.corroborated_ids)
+                let next_dsb = TokenCounter.merge(tc_dsb, tc_line(line))
+                let tok = TokenCounter.merge(tc_before, TokenCounter.merge(TokenCounter.merge(tc_dso, TokenCounter.merge(next_dsb, tc_dsc_nl)), tc_empty_delta)).tokens()
+                let cand_bytes = before_bytes + ds_open.len() + dsb_bytes + line.len() + 1u64 + ds_close.len() + 1u64 + delta_open.len() + delta_close.len()
+                if tok <= budget && cand_bytes <= MAX_COMPILE_BYTES {
+                    if ds_cnt == 0u64 { ds_b.push_str(ds_open) }
+                    ds_b.push_str(line); ds_b.push_byte('\n'); tc_dsb = next_dsb; dsb_bytes += line.len() + 1u64; ds_cnt += 1u64
+                    if d.claim is .Some(c) { let _ = emitted_set.insert(c.id.clone()); if seen_ds_ids.insert(c.id.clone()) { emitted_claim_ids.push(c.id.clone()) } }
+                    if d.kind == .Contested && d.conflict.is_some() { let _ = seen_cslots.insert(d.slot.clone()) }
+                } else { incomplete = true; if d.claim is .Some(c) { push_overflow(mut overflow_handles, "@claim:${c.short_id()}") } }
+            }
+            if ds_cnt > 0u64 {
+                ds_b.push_str(ds_close); delta_since_block = ds_b.finish()
+                tc_before = TokenCounter.merge(tc_before, TokenCounter.merge(TokenCounter.merge(tc_dso, TokenCounter.merge(tc_dsb, tc_dsc)), tc_nl))
+                before_bytes += delta_since_block.len() + 1u64
+            }
+        }
+    }
 
     let delta_b = std.text.Builder.new(); delta_b.push_str(delta_open)
     let tc_db = TokenCounter.new(); let db_bytes: u64 = 0u64
-    let seen_cslots: Set<str> = Set.new()
     for n in conflicts {
         if !seen_cslots.insert(n.slot.clone()) { continue }
         let line = format_conflict_line(n, input.reveal_contested)
@@ -207,9 +320,11 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
     }
     let blob_map: Map<str, BlobMeta> = Map.new()
     for rc in input.ranked_delta {
+        if !rc.claim.scope.subsumes(input.target_scope) { continue }
+        if !is_set_payload(rc.claim.payload) && !scope_is_winner(winners, rc.claim.slot, rc.claim.scope) { continue }
         for bm in rc.blobs { if !blob_map.contains_str(bm.blob_id) { blob_map.insert(bm.blob_id.clone(), bm.clone()) } }
         if emitted_set.contains_str(rc.claim.id) { continue }
-        let line = format_claim_line(rc.claim)
+        let line = format_claim_line_trust(rc.claim, effective_trust(rc.claim, input.corroborated_ids.contains_str(rc.claim.id)))
         let next_db = TokenCounter.merge(tc_db, tc_line(line))
         let tok = TokenCounter.merge(tc_before, TokenCounter.merge(tc_do, TokenCounter.merge(next_db, tc_dc))).tokens()
         if tok <= budget && before_bytes + delta_open.len() + db_bytes + line.len() + 1u64 + delta_close.len() <= MAX_COMPILE_BYTES {
@@ -217,8 +332,7 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
             if emitted_set.insert(rc.claim.id.clone()) { emitted_claim_ids.push(rc.claim.id.clone()) }
         } else { incomplete = true; push_overflow(mut overflow_handles, "@claim:${rc.claim.short_id()}") }
     }
-    delta_b.push_str(delta_close)
-    let delta_block = delta_b.finish()
+    delta_b.push_str(delta_close); let delta_block = delta_b.finish()
     let tc_delta = TokenCounter.merge(tc_do, TokenCounter.merge(tc_db, tc_dc))
 
     let bkeys = blob_map.keys(); bkeys.sort()
@@ -227,8 +341,7 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
     let tc_hb = TokenCounter.new(); let hb_bytes: u64 = 0u64; let h_cnt: u64 = 0u64
     for bk in bkeys {
         let .Some(bm) = blob_map.get_view_str(bk) else { continue }
-        let line = format_blob_handle(bm)
-        let next_hb = TokenCounter.merge(tc_hb, tc_line(line))
+        let line = format_blob_handle(bm); let next_hb = TokenCounter.merge(tc_hb, tc_line(line))
         let tok = TokenCounter.merge(tc_before, TokenCounter.merge(TokenCounter.merge(tc_ho, TokenCounter.merge(next_hb, tc_hc)), tc_delta)).tokens()
         if tok <= budget && before_bytes + 31u64 + hb_bytes + line.len() + 1u64 + delta_block.len() <= MAX_COMPILE_BYTES {
             if h_cnt == 0u64 { hb.push_str("[LAZY_HANDLES]\n") }
@@ -237,17 +350,19 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
         } else { incomplete = true; push_overflow(mut overflow_handles, "@blob:${short_blob_id(bm.blob_id)}") }
     }
     let handles_block = if h_cnt > 0u64 { hb.push_str("[/LAZY_HANDLES]"); hb.finish() } else { "" }
+    let tc_total = if h_cnt > 0u64 { TokenCounter.merge(tc_before, TokenCounter.merge(TokenCounter.merge(tc_ho, TokenCounter.merge(tc_hb, tc_hc)), tc_delta)) } else { TokenCounter.merge(tc_before, tc_delta) }
 
     let full_b = std.text.Builder.with_capacity(before_bytes + handles_block.len() + delta_block.len() + 4u64)
     full_b.push_str(header_line)
     if !emitted_prefix.is_empty() { full_b.push_str(emitted_prefix); full_b.push_byte('\n') }
+    if !delta_since_block.is_empty() { full_b.push_str(delta_since_block); full_b.push_byte('\n') }
     if !handles_block.is_empty() { full_b.push_str(handles_block); full_b.push_byte('\n') }
     full_b.push_str(delta_block)
-    let full_text = full_b.finish()
     ProjectedContext {
-        prefix_hash: move prefix_hash, prefix_unchanged: prefix_unchanged, prefix_block: move emitted_prefix,
+        prefix_hash: move prefix_hash, frontier_hash: input.frontier_hash.clone(), prefix_unchanged: prefix_unchanged,
+        prefix_block: move emitted_prefix, delta_since_block: move delta_since_block,
         handles_block: move handles_block, delta_block: move delta_block,
-        tokens_used: estimate_tokens(full_text), tokens_budget: budget, full_text: move full_text,
+        tokens_used: tc_total.tokens(), tokens_budget: budget, full_text: full_b.finish(),
         emitted_claim_ids: move emitted_claim_ids, emitted_blobs: move emitted_blobs,
         overflow_handles: move overflow_handles, incomplete: incomplete,
     }

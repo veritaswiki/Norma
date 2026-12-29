@@ -11,7 +11,7 @@ Run the highest applicable tier. Each tier includes the preceding checks.
 | Docs, site, or configuration only | `l0` `arch-check.sh`, `blood check --frozen`, `blood lint` (0 findings), release/MCP registry parity, and MCP docs subset | L0 self-check |
 | Local logic, scripts, or unit tests | `l1` `blood test` across all production packages + seeded `std.Tape` property tests (`0:8`) | L1 targeted review |
 | Storage, DAG fold, recall, redaction, CLI, or MCP boundary | `l2` release builds (`norma`, `norma-eval`), Truth-Decay + CRDT benchmark, G01–G10 gates, `verify-memory-value.py`, and MCP tool-calling tests | L2 independent review |
-| Cross-package contracts, crash safety, retrieval/security gates, or releases | `l3` `blood test --release --seeds 0:32`, G11–G17 gates, and `SimFs` `sim_fs_cut_sweep()` power-loss crash sweep | L3 full independent audit |
+| Cross-package contracts, crash safety, retrieval/security gates, or releases | `l3` `blood test --release --seeds 0:32`, G11–G21 gates, and `SimFs` `sim_fs_cut_sweep()` power-loss crash sweep | L3 full independent audit |
 
 Run verification through the single deterministic entrypoint:
 
@@ -30,11 +30,11 @@ Read [the product contract](docs/PRODUCT.md) and [security policy](SECURITY.md) 
 
 | Package | Compiler-enforced `caps` | Responsibility and constraints |
 | --- | --- | --- |
-| `norma_core` | `[]` | Pure Causal Merkle-DAG (`fold_space`, `Anc_E0`, CRDT `merge_claim_logs`), table-driven 28-class redactor, EN/ZH concept synsets & trigrams, associative `TokenCounter`, and `NORM/2` projector. Zero Fs/Clock/Net/Env/Stdio. |
-| `norma_store` | `[.Fs, .Clock]` *(test: `.Env`)* | Linear `Store`, `ReadOnlyFs`/`FaultFs` layers, 3-file persistence (`norma.log`, zstd `norma.snap`, `norma.blobs`), in-memory Roaring/Radix/CSR index, O(1) provenance, and 4-signal hybrid recall. |
-| `norma_mcp` | `[.Fs, .Clock, .Stdio]` *(test: `.Env`)* | Bounded 256 KiB NDJSON stdio loop, ingress/egress secret firewall, and 4 native flat-schema MCP tools (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`) in `packages/norma_mcp/v2_server.blood`. |
+| `norma_core` | `[]` | Pure Causal Merkle-DAG (`fold_space`, `as_of_ms`, `Anc_E0`, CRDT `merge_claim_logs`), lazy 28-class redactor, EN/ZH concept synsets & SymSpell/trigrams, `RegionDigest`, scope-lattice shadowing, and KV-cached/delta `NORM/2` projector. Zero Fs/Clock/Net/Env/Stdio. |
+| `norma_store` | `[.Fs, .Clock]` *(test: `.Env`)* | Linear `Store`, `ReadOnlyFs`/`FaultFs` layers, 3-file persistence (`norma.log`, chunked zstd v3 `norma.snap`, `norma.blobs`), `lazy_lock` + seqlock RO concurrency, O(1) incremental index, stat-cached active anchors, and hybrid BM25F/fuzzy/graph/MMR recall. |
+| `norma_mcp` | `[.Fs, .Clock, .Stdio]` *(test: `.Env`)* | Bounded 256 KiB NDJSON stdio loop (`SIGPIPE`-safe), secret firewall, compact structured wire encoder, and 4 native flat-schema MCP tools (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`) in `packages/norma_mcp/v2_server.blood`. |
 | `norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 orthogonal verbs (`claim`, `project`, `deref`, `inspect`, `admin`) + `mcp`, wrapping all read paths in `ReadOnlyFs`. Independent of `norma_eval`. |
-| `norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | Truth-Decay + CRDT benchmark, G01–G17 adversarial/effectiveness gates, `std.Tape` property suites, and `SimFs` `sim_fs_cut_sweep()` power-loss proof. |
+| `norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | Truth-Decay + CRDT benchmark, G01–G21 adversarial/OOD/perf/security gates, `std.Tape` property suites, and `SimFs` `sim_fs_cut_sweep()` power-loss proof. |
 
 Hard invariants:
 - **Zero `unsafe`**, **zero FFI (`allow_ffi`/`extern service`/`@ptr`/`std.os.Libc`)**, **zero `.Net`/`.Db`**.

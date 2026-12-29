@@ -16,8 +16,13 @@ priv const LOG_MAGIC: [u8; 4] = [0x4Eu8, 0x4Cu8, 0x4Fu8, 0x47u8]
 priv const SNAP_MAGIC: [u8; 4] = [0x4Eu8, 0x53u8, 0x4Eu8, 0x50u8]
 priv const BLOB_MAGIC: [u8; 4] = [0x42u8, 0x4Cu8, 0x42u8, 0x31u8]
 priv const STORE_FORMAT_VER: u32 = 2u32
+priv const SNAP_FORMAT_V3: u32 = 3u32
 priv const LOG_HDR_LEN: u64 = 88u64
 priv const SNAP_HDR_LEN: u64 = 88u64
+priv const SNAP_V3_HDR_LEN: u64 = 64u64
+priv const SNAP_V3_CHUNK_HDR: u64 = 40u64
+priv const SNAP_V3_TRAILER: u64 = 32u64
+priv const SNAP_V3_FLUSH_BYTES: u64 = 2_097_152u64
 priv const BLOB_HDR_LEN: u64 = 20u64
 
 @derive(std.Json)
@@ -27,48 +32,62 @@ priv struct LogReplay { pub claims: Vec<norma_core.Claim>, pub head_seq: u64, pu
 @derive(Copy, Eq)
 priv struct BlobLoc { pub offset: u64, pub meta_len: u32, pub zstd_len: u32, pub raw_len: u32, pub crc32c: u32 }
 priv struct BlobCatalog { pub metas: Map<str, norma_core.BlobMeta>, pub locs: Map<str, BlobLoc>, pub file_len: u64, pub had_torn_tail: bool }
+@derive(Copy, Eq)
+priv struct FileSig { pub exists: bool, pub dev: u64, pub inode: u64, pub inode_hi: u64, pub len: u64, pub mtime_ns: i64, pub ctime_ns: i64 }
+@derive(Eq)
+priv struct DiskSig { pub snap: FileSig, pub log: FileSig, pub blobs: FileSig }
 
 priv fn zero_hash() -> [u8; 32] { [0u8; 32] }
-priv fn hash_eq(a: [u8; 32], b: [u8; 32]) -> bool {
-    for i in 0u64..32u64 { if a[i] != b[i] { return false } }
-    true
+priv fn empty_file_sig() -> FileSig { FileSig { exists: false, dev: 0u64, inode: 0u64, inode_hi: 0u64, len: 0u64, mtime_ns: 0i64, ctime_ns: 0i64 } }
+priv fn hash_eq(a: [u8; 32], b: [u8; 32]) -> bool { for i in 0u64..32u64 { if a[i] != b[i] { return false } }; true }
+priv fn magic_eq4(raw: [u8], at: u64, m: [u8; 4]) -> bool { at + 4u64 <= raw.len() && raw[at] == m[0] && raw[at + 1u64] == m[1] && raw[at + 2u64] == m[2] && raw[at + 3u64] == m[3] }
+priv fn is_all_zero(raw: [u8]) -> bool { for i in 0u64..raw.len() { if raw[i] != 0u8 { return false } }; true }
+priv fn read_hash32(raw: [u8], at: u64) -> [u8; 32] { let out: [u8; 32] = [0u8; 32]; for i in 0u64..32u64 { out[i] = raw[at + i] }; out }
+
+priv fn stat_file_sig(path: str) -> FileSig needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind == .File { FileSig { exists: true, dev: st.dev, inode: st.inode, inode_hi: st.inode_hi, len: st.len, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns } }
+        else { empty_file_sig() }
+    } catch { std.sys.IoError { .. } => empty_file_sig() }
 }
-priv fn magic_eq4(raw: [u8], at: u64, m: [u8; 4]) -> bool {
-    at + 4u64 <= raw.len() && raw[at] == m[0] && raw[at + 1u64] == m[1] && raw[at + 2u64] == m[2] && raw[at + 3u64] == m[3]
+
+priv fn current_disk_sig(data_dir: str) -> DiskSig needs { std.sys.Fs } {
+    DiskSig { snap: stat_file_sig(std.path.join(data_dir, "norma.snap")), log: stat_file_sig(std.path.join(data_dir, "norma.log")), blobs: stat_file_sig(std.path.join(data_dir, "norma.blobs")) }
 }
-priv fn is_all_zero(raw: [u8]) -> bool {
-    for i in 0u64..raw.len() { if raw[i] != 0u8 { return false } }
-    true
+
+priv fn list_orphan_tmps(data_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(data_dir)? } catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<str> = []
+    for de in entries { if std.text.starts_with(de.name, ".norma.") && std.text.contains(de.name, ".blood-tmp-") { out.push(de.name.clone()) } }
+    out.sort(); out
 }
-priv fn read_hash32(raw: [u8], at: u64) -> [u8; 32] {
-    let out: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 { out[i] = raw[at + i] }
-    out
+
+priv fn sweep_orphan_tmps(data_dir: str) needs { std.sys.Fs } {
+    for name in list_orphan_tmps(data_dir) { let _ok = match try std.sys.Fs.remove(std.path.join(data_dir, name)) { .Ok(_) => true, .Err(_) => false } }
 }
 
 priv fn compute_log_hash(seq: u64, plen: u32, crc: u32, prev: [u8; 32], payload: [u8]) -> [u8; 32] {
     let hdr = std.bytes.Bytes.with_capacity(56u64)
     hdr.push_bytes(b"NLOG2\x00"); hdr.push_u64_le(seq); hdr.push_u32_le(plen); hdr.push_u32_le(crc); hdr.push_bytes(prev)
-    let h = std.hash.Blake3.new()
-    h.update(hdr.view_of()); h.update(payload)
-    h.finish()
+    let h = std.hash.Blake3.new(); h.update(hdr.view_of()); h.update(payload); h.finish()
 }
 
 priv fn compute_snap_hash(head_seq: u64, root: [u8; 32], raw_len: u32, zlen: u32, zbytes: [u8]) -> [u8; 32] {
     let hdr = std.bytes.Bytes.with_capacity(64u64)
     hdr.push_bytes(b"NSNP2\x00"); hdr.push_u64_le(head_seq); hdr.push_bytes(root); hdr.push_u32_le(raw_len); hdr.push_u32_le(zlen)
-    let h = std.hash.Blake3.new()
-    h.update(hdr.view_of()); h.update(zbytes)
-    h.finish()
+    let h = std.hash.Blake3.new(); h.update(hdr.view_of()); h.update(zbytes); h.finish()
+}
+
+priv fn compute_chunk_hash(raw_len: u32, zlen: u32, zbytes: [u8]) -> [u8; 32] {
+    let hdr = std.bytes.Bytes.with_capacity(16u64); hdr.push_bytes(b"NSNP3C\x00"); hdr.push_u32_le(raw_len); hdr.push_u32_le(zlen)
+    let h = std.hash.Blake3.new(); h.update(hdr.view_of()); h.update(zbytes); h.finish()
 }
 
 priv fn encode_log_frame(claim: norma_core.Claim, prev: [u8; 32]) -> (Vec<u8>, [u8; 32]) fails { StoreError } {
-    let json = std.json.encode(claim)
-    let payload = std.bytes.of_str(json)
+    let json = std.json.encode(claim); let payload = std.bytes.of_str(json)
     if payload.len() > MAX_LOG_FRAME_BYTES { fail StoreError.InvalidInput { field: "claim", reason: "encoded frame exceeds max size" } }
-    let plen = payload.len().to_u32()
-    let crc = std.hash.crc32c(payload)
-    let fhash = compute_log_hash(claim.seq, plen, crc, prev, payload)
+    let plen = payload.len().to_u32(); let crc = std.hash.crc32c(payload); let fhash = compute_log_hash(claim.seq, plen, crc, prev, payload)
     let b = std.bytes.Bytes.with_capacity(LOG_HDR_LEN + payload.len())
     b.push_bytes(LOG_MAGIC); b.push_u32_le(STORE_FORMAT_VER); b.push_u64_le(claim.seq)
     b.push_u32_le(plen); b.push_u32_le(crc); b.push_bytes(prev); b.push_bytes(fhash); b.push_bytes(payload)
@@ -93,13 +112,12 @@ priv fn write_atomic_durable(path: str, data: [u8], mode: u32, sync_mode: std.os
 }
 
 priv fn ensure_dir_0700(dir: str) needs { std.sys.Fs } fails { StoreError } {
-    let exists = try { std.sys.Fs.exists(dir)? } catch { e => fail io_err(e, "exists-dir") }
-    if exists { return }
-    if std.path.parent_view(dir) is .Some(p) {
-        if !p.is_empty() && p != "/" {
-            let ps = p.to_owned()
-            let pe = try { std.sys.Fs.exists(ps)? } catch { e => fail io_err(e, "exists-parent") }
-            if !pe { try { std.sys.Fs.make_dir_all(ps)? } catch { e => fail io_err(e, "mkdir-parent") } }
+    let _clean = walk_no_symlinks(dir, "store directory", true)?
+    if (try { std.sys.Fs.exists(dir)? } catch { e => fail io_err(e, "exists-dir") }) { return }
+    if std.path.parent_view(dir) is .Some(p) && !p.is_empty() && p != "/" {
+        let ps = p.to_owned()
+        if !(try { std.sys.Fs.exists(ps)? } catch { e => fail io_err(e, "exists-parent") }) {
+            try { std.sys.Fs.make_dir_all(ps)? } catch { e => fail io_err(e, "mkdir-parent") }
         }
     }
     let _ = try { std.sys.Fs.create_dir_mode(dir, 0o700u32)?; true } catch { std.sys.IoError { kind: .Exists, .. } => false, e => fail io_err(e, "mkdir") }
@@ -112,17 +130,26 @@ priv fn read_opt_file(path: str, label: str) -> Vec<u8> needs { std.sys.Fs } fai
     try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind: .NotFound, .. } => [], e => fail io_err(e, label) }
 }
 
+priv fn read_file_tail(path: str, from: u64, expected_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    if expected_len <= from { return [] }
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { e => fail io_err(e, "log-tail-open") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(expected_len - from); let buf = std.bytes.Bytes.with_capacity(65_536u64); let off = from
+    while off < expected_len {
+        buf.clear(); let rem = expected_len - off; let req = if rem < 65_536u64 { rem } else { 65_536u64 }
+        let n = try { std.sys.Fs.read_at(fd, off, req, mut buf)? } catch { e => fail io_err(e, "log-tail-read") }
+        if n == 0u64 { break }
+        out.push_bytes(buf.view_of()); off += n
+    }
+    out.into_vec()
+}
+
 priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
     try { let st = std.sys.Fs.stat(path)?; if st.kind == .File { st.len } else { 0u64 } } catch { std.sys.IoError { .. } => 0u64 }
 }
 
-priv fn load_snap(data_dir: str) -> LoadedSnap needs { std.sys.Fs } fails { StoreError } {
-    let raw = read_opt_file(std.path.join(data_dir, "norma.snap"), "read-snap")?
-    if raw.is_empty() { return LoadedSnap { head_seq: 0u64, root_hash: zero_hash(), claims: [], snap_bytes: 0u64 } }
-    let s = raw.view_of()
+priv fn load_snap_v2(s: [u8]) -> LoadedSnap fails { StoreError } {
     if s.len() < SNAP_HDR_LEN { fail StoreError.RebuildRequired { reason: "truncated snapshot header" } }
-    if !magic_eq4(s, 0u64, SNAP_MAGIC) { fail StoreError.RebuildRequired { reason: "invalid snapshot magic" } }
-    if std.bytes.load_u32_le(s, 4u64) != STORE_FORMAT_VER { fail StoreError.RebuildRequired { reason: "unsupported snapshot version" } }
     let head_seq = std.bytes.load_u64_le(s, 8u64); let root_hash = read_hash32(s, 16u64)
     let raw_len = std.bytes.load_u32_le(s, 48u64); let zlen = std.bytes.load_u32_le(s, 52u64); let want_hash = read_hash32(s, 56u64)
     if SNAP_HDR_LEN + zlen.to_u64() != s.len() { fail StoreError.RebuildRequired { reason: "snapshot size mismatch" } }
@@ -135,55 +162,111 @@ priv fn load_snap(data_dir: str) -> LoadedSnap needs { std.sys.Fs } fails { Stor
     LoadedSnap { head_seq: head_seq, root_hash: root_hash, claims: move body.claims, snap_bytes: s.len() }
 }
 
-priv fn encode_snap_body_json(claims: [norma_core.Claim]) -> str {
-    let b = std.text.Builder.with_capacity(claims.len() * 256u64 + 32u64)
-    b.push_str("{\"claims\":[")
-    for i in 0u64..claims.len() {
-        if i > 0u64 { b.push_byte(',') }
-        b.push_str(std.json.encode(claims[i]))
+priv fn load_snap_v3(s: [u8]) -> LoadedSnap fails { StoreError } {
+    if s.len() < SNAP_V3_HDR_LEN + SNAP_V3_TRAILER { fail StoreError.RebuildRequired { reason: "truncated v3 snapshot header" } }
+    if std.hash.crc32c(s[0u64..60u64]) != std.bytes.load_u32_le(s, 60u64) { fail StoreError.RebuildRequired { reason: "snapshot header crc mismatch" } }
+    let head_seq = std.bytes.load_u64_le(s, 8u64); let root_hash = read_hash32(s, 16u64)
+    let total_claims = std.bytes.load_u64_le(s, 48u64); let chunk_count = std.bytes.load_u32_le(s, 56u64)
+    let body_end = s.len() - SNAP_V3_TRAILER
+    let file_h = std.hash.Blake3.new(); file_h.update(b"NSNP3F\x00"); file_h.update(s[0u64..SNAP_V3_HDR_LEN])
+    let pos = SNAP_V3_HDR_LEN
+    for _ci in 0u32..chunk_count {
+        if pos + SNAP_V3_CHUNK_HDR > body_end { fail StoreError.RebuildRequired { reason: "truncated v3 chunk header" } }
+        let rlen = std.bytes.load_u32_le(s, pos); let zlen = std.bytes.load_u32_le(s, pos + 4u64); let chash = read_hash32(s, pos + 8u64)
+        if rlen.to_u64() > MAX_SNAP_CHUNK_BYTES { fail StoreError.RebuildRequired { reason: "snapshot chunk exceeds max size" } }
+        let zstart = pos + SNAP_V3_CHUNK_HDR; let zend = zstart + zlen.to_u64()
+        if zend > body_end { fail StoreError.RebuildRequired { reason: "truncated v3 chunk payload" } }
+        if !hash_eq(compute_chunk_hash(rlen, zlen, s[zstart..zend]), chash) { fail StoreError.RebuildRequired { reason: "snapshot chunk checksum mismatch" } }
+        file_h.update(chash); pos = zend
     }
-    b.push_str("]}")
-    b.finish()
+    if pos != body_end { fail StoreError.RebuildRequired { reason: "snapshot trailing bytes mismatch" } }
+    if !hash_eq(file_h.finish(), read_hash32(s, body_end)) { fail StoreError.RebuildRequired { reason: "snapshot trailer checksum mismatch" } }
+    let init_cap = if total_claims > 65_536u64 { 65_536u64 } else { total_claims }
+    let claims: Vec<norma_core.Claim> = Vec.with_capacity(init_cap)
+    let scratch = std.compress.zstd.DecompressScratch.new(); let decomp: Vec<u8> = Vec.new(); let dpos = SNAP_V3_HDR_LEN
+    for _ci in 0u32..chunk_count {
+        let rlen = std.bytes.load_u32_le(s, dpos); let zlen = std.bytes.load_u32_le(s, dpos + 4u64)
+        let zstart = dpos + SNAP_V3_CHUNK_HDR; let zend = zstart + zlen.to_u64(); decomp.clear()
+        let out_n = try { std.compress.zstd.decompress_with_scratch_into(s[zstart..zend], rlen.to_u64() + 1u64, mut scratch, mut decomp)? }
+            catch { _ => fail StoreError.RebuildRequired { reason: "corrupt zstd v3 chunk" } }
+        if out_n != rlen.to_u64() || decomp.len() != rlen.to_u64() { fail StoreError.RebuildRequired { reason: "v3 chunk length mismatch" } }
+        let dv = decomp.view_of(); let lp: u64 = 0u64
+        while lp < dv.len() {
+            let ls = lp; while lp < dv.len() && dv[lp] != '\n' { lp += 1u64 }
+            if lp > ls { claims.push(try { std.json.decode_bytes<norma_core.Claim>(dv[ls..lp])? } catch { std.json.Bad { .. } => fail StoreError.RebuildRequired { reason: "corrupt v3 claim json" } }) }
+            if lp < dv.len() && dv[lp] == '\n' { lp += 1u64 }
+        }
+        dpos = zend
+    }
+    if claims.len() != total_claims { fail StoreError.RebuildRequired { reason: "snapshot claim count mismatch" } }
+    LoadedSnap { head_seq: head_seq, root_hash: root_hash, claims: move claims, snap_bytes: s.len() }
 }
 
-priv fn save_snap(data_dir: str, head_seq: u64, root_hash: [u8; 32], claims: [norma_core.Claim]) -> u64
-    needs { std.sys.Fs } fails { StoreError }
-{
-    let json = encode_snap_body_json(claims)
-    let raw = std.bytes.of_str(json)
-    let zbytes = std.compress.zstd.compress(raw)
-    let rlen = raw.len().to_u32(); let zlen = zbytes.len().to_u32()
-    let phash = compute_snap_hash(head_seq, root_hash, rlen, zlen, zbytes.view_of())
-    let out = std.bytes.Bytes.with_capacity(SNAP_HDR_LEN + zbytes.len())
-    out.push_bytes(SNAP_MAGIC); out.push_u32_le(STORE_FORMAT_VER); out.push_u64_le(head_seq)
-    out.push_bytes(root_hash); out.push_u32_le(rlen); out.push_u32_le(zlen); out.push_bytes(phash); out.push_bytes(zbytes.view_of())
-    write_atomic_durable(std.path.join(data_dir, "norma.snap"), out.view_of(), 0o600u32, .Stable)?
-    out.len()
+priv fn load_snap(data_dir: str) -> LoadedSnap needs { std.sys.Fs } fails { StoreError } {
+    let snap_path = std.path.join(data_dir, "norma.snap")
+    if !(try { std.sys.Fs.exists(snap_path)? } catch { e => fail io_err(e, "exists-snap") }) {
+        return LoadedSnap { head_seq: 0u64, root_hash: zero_hash(), claims: [], snap_bytes: 0u64 }
+    }
+    let raw = try { std.sys.Fs.read(snap_path)? } catch { e => fail io_err(e, "read-snap") }
+    if raw.is_empty() { fail StoreError.RebuildRequired { reason: "empty snapshot file" } }
+    let s = raw.view_of()
+    if s.len() < 8u64 { fail StoreError.RebuildRequired { reason: "truncated snapshot header" } }
+    if !magic_eq4(s, 0u64, SNAP_MAGIC) { fail StoreError.RebuildRequired { reason: "invalid snapshot magic" } }
+    let ver = std.bytes.load_u32_le(s, 4u64)
+    if ver == SNAP_FORMAT_V3 { return load_snap_v3(s)? }
+    if ver == STORE_FORMAT_VER { return load_snap_v2(s)? }
+    fail StoreError.RebuildRequired { reason: "unsupported snapshot version" }
+}
+
+priv fn flush_snap_v3_chunk(raw: [u8], mut scratch: std.compress.zstd.CompressScratch, mut zbuf: Vec<u8>, mut body: std.bytes.Bytes, mut chashes: Vec<[u8; 32]>) fails { StoreError } {
+    if raw.len() == 0u64 { return }
+    if raw.len() > MAX_SNAP_CHUNK_BYTES { fail StoreError.InvalidInput { field: "snapshot", reason: "chunk exceeds 16 MiB bound" } }
+    zbuf.clear(); let _zn = std.compress.zstd.compress_with_scratch_into(raw, mut scratch, mut zbuf)
+    let rlen = raw.len().to_u32(); let zlen = zbuf.len().to_u32(); let ch = compute_chunk_hash(rlen, zlen, zbuf.view_of())
+    body.push_u32_le(rlen); body.push_u32_le(zlen); body.push_bytes(ch); body.push_bytes(zbuf.view_of()); chashes.push(ch)
+}
+
+priv fn encode_snap_v3(head_seq: u64, root_hash: [u8; 32], claims: [norma_core.Claim]) -> Vec<u8> fails { StoreError } {
+    let body = std.bytes.Bytes.with_capacity(claims.len() * 64u64 + 128u64); let raw_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let scratch = std.compress.zstd.CompressScratch.new(); let zbuf: Vec<u8> = Vec.with_capacity(32_768u64); let chashes: Vec<[u8; 32]> = []; let in_chunk: u64 = 0u64
+    for i in 0u64..claims.len() {
+        let j = std.json.encode(claims[i]); let jb = std.bytes.of_str(j)
+        if in_chunk > 0u64 && (in_chunk >= SNAP_CHUNK_CLAIMS || raw_buf.len() + jb.len() + 1u64 >= SNAP_V3_FLUSH_BYTES) {
+            flush_snap_v3_chunk(raw_buf.view_of(), mut scratch, mut zbuf, mut body, mut chashes)?; raw_buf.clear(); in_chunk = 0u64
+        }
+        raw_buf.push_bytes(jb); raw_buf.push_byte('\n'); in_chunk += 1u64
+    }
+    if in_chunk > 0u64 { flush_snap_v3_chunk(raw_buf.view_of(), mut scratch, mut zbuf, mut body, mut chashes)? }
+    let hdr = std.bytes.Bytes.with_capacity(SNAP_V3_HDR_LEN)
+    hdr.push_bytes(SNAP_MAGIC); hdr.push_u32_le(SNAP_FORMAT_V3); hdr.push_u64_le(head_seq); hdr.push_bytes(root_hash)
+    hdr.push_u64_le(claims.len()); hdr.push_u32_le(chashes.len().to_u32()); hdr.push_u32_le(std.hash.crc32c(hdr.view_of()))
+    let fh = std.hash.Blake3.new(); fh.update(b"NSNP3F\x00"); fh.update(hdr.view_of())
+    for ch in chashes { fh.update(ch) }
+    let out = std.bytes.Bytes.with_capacity(SNAP_V3_HDR_LEN + body.len() + SNAP_V3_TRAILER)
+    out.push_bytes(hdr.view_of()); out.push_bytes(body.view_of()); out.push_bytes(fh.finish()); out.into_vec()
+}
+
+priv fn save_snap(data_dir: str, head_seq: u64, root_hash: [u8; 32], claims: [norma_core.Claim]) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let out = encode_snap_v3(head_seq, root_hash, claims)?
+    write_atomic_durable(std.path.join(data_dir, "norma.snap"), out.view_of(), 0o600u32, .Stable)?; out.len()
 }
 
 priv fn has_magic_after(raw: [u8], from: u64) -> bool {
     if from + 4u64 > raw.len() { return false }
-    for i in from..=(raw.len() - 4u64) { if magic_eq4(raw, i, LOG_MAGIC) { return true } }
-    false
+    for i in from..=(raw.len() - 4u64) { if magic_eq4(raw, i, LOG_MAGIC) { return true } }; false
 }
 
 priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogReplay fails { StoreError } {
-    if raw.len() == 0u64 {
-        return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: false }
-    }
+    if raw.len() == 0u64 { return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: false } }
     if raw.len() >= 4u64 && !magic_eq4(raw, 0u64, LOG_MAGIC) && !is_all_zero(raw[0..4]) { fail StoreError.RebuildRequired { reason: "invalid log magic" } }
-    if raw.len() >= 8u64 && magic_eq4(raw, 0u64, LOG_MAGIC) {
-        let v0 = std.bytes.load_u32_le(raw, 4u64)
-        if v0 != STORE_FORMAT_VER && v0 != 0u32 { fail StoreError.RebuildRequired { reason: "unsupported log version" } }
-    }
+    if raw.len() >= 8u64 && magic_eq4(raw, 0u64, LOG_MAGIC) { let v0 = std.bytes.load_u32_le(raw, 4u64); if v0 != STORE_FORMAT_VER && v0 != 0u32 { fail StoreError.RebuildRequired { reason: "unsupported log version" } } }
     if base_seq > 0u64 && raw.len() >= LOG_HDR_LEN && magic_eq4(raw, 0u64, LOG_MAGIC) {
         let first_seq = std.bytes.load_u64_le(raw, 8u64)
         if first_seq > 0u64 && first_seq <= base_seq {
             let p: u64 = 0u64
             while p + LOG_HDR_LEN <= raw.len() && magic_eq4(raw, p, LOG_MAGIC) {
                 if std.bytes.load_u32_le(raw, p + 4u64) != STORE_FORMAT_VER { fail StoreError.RebuildRequired { reason: "unsupported log version" } }
-                let sq = std.bytes.load_u64_le(raw, p + 8u64)
-                let fend = p + LOG_HDR_LEN + std.bytes.load_u32_le(raw, p + 16u64).to_u64()
+                let sq = std.bytes.load_u64_le(raw, p + 8u64); let fend = p + LOG_HDR_LEN + std.bytes.load_u32_le(raw, p + 16u64).to_u64()
                 if fend > raw.len() { break }
                 if sq > base_seq { fail StoreError.RebuildRequired { reason: "stale log exceeded snapshot" } }
                 p = fend
@@ -191,8 +274,7 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
             return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: true }
         }
     }
-    let out: Vec<norma_core.Claim> = []
-    let pos: u64 = 0u64; let valid_end: u64 = 0u64; let cur_seq = base_seq; let cur_hash = base_hash; let torn = false
+    let out: Vec<norma_core.Claim> = []; let pos: u64 = 0u64; let valid_end: u64 = 0u64; let cur_seq = base_seq; let cur_hash = base_hash; let torn = false
     while pos < raw.len() {
         if raw.len() - pos < LOG_HDR_LEN { torn = true; break }
         if !magic_eq4(raw, pos, LOG_MAGIC) {
@@ -202,17 +284,11 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
         }
         if std.bytes.load_u32_le(raw, pos + 4u64) != STORE_FORMAT_VER { fail StoreError.RebuildRequired { reason: "unsupported log version" } }
         let seq = std.bytes.load_u64_le(raw, pos + 8u64); let plen = std.bytes.load_u32_le(raw, pos + 16u64); let crc = std.bytes.load_u32_le(raw, pos + 20u64)
-        if plen.to_u64() > MAX_LOG_FRAME_BYTES {
-            if pos == 0u64 { fail StoreError.RebuildRequired { reason: "oversized log frame" } }
-            torn = true; break
-        }
-        let fend = pos + LOG_HDR_LEN + plen.to_u64()
-        if fend > raw.len() { torn = true; break }
-        let prev_h = read_hash32(raw, pos + 24u64); let frame_h = read_hash32(raw, pos + 56u64)
-        let payload = raw[(pos + LOG_HDR_LEN)..fend]
+        if plen.to_u64() > MAX_LOG_FRAME_BYTES { if pos == 0u64 { fail StoreError.RebuildRequired { reason: "oversized log frame" } }; torn = true; break }
+        let fend = pos + LOG_HDR_LEN + plen.to_u64(); if fend > raw.len() { torn = true; break }
+        let prev_h = read_hash32(raw, pos + 24u64); let frame_h = read_hash32(raw, pos + 56u64); let payload = raw[(pos + LOG_HDR_LEN)..fend]
         if std.hash.crc32c(payload) != crc || !hash_eq(compute_log_hash(seq, plen, crc, prev_h, payload), frame_h) {
-            if fend < raw.len() { fail StoreError.RebuildRequired { reason: "mid-log hash mismatch" } }
-            torn = true; break
+            if fend < raw.len() { fail StoreError.RebuildRequired { reason: "mid-log hash mismatch" } }; torn = true; break
         }
         if !hash_eq(prev_h, cur_hash) { fail StoreError.RebuildRequired { reason: "log prev_hash chain mismatch" } }
         if seq != cur_seq + 1u64 { fail StoreError.RebuildRequired { reason: "log sequence mismatch" } }
@@ -223,96 +299,70 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
 }
 
 priv fn load_blobs_catalog(data_dir: str) -> BlobCatalog needs { std.sys.Fs } fails { StoreError } {
-    let raw = read_opt_file(std.path.join(data_dir, "norma.blobs"), "read-blobs")?
-    let s = raw.view_of()
-    let metas: Map<str, norma_core.BlobMeta> = Map.new(); let locs: Map<str, BlobLoc> = Map.new()
-    let pos: u64 = 0u64; let torn = false
+    let raw = read_opt_file(std.path.join(data_dir, "norma.blobs"), "read-blobs")?; let s = raw.view_of()
+    let metas: Map<str, norma_core.BlobMeta> = Map.new(); let locs: Map<str, BlobLoc> = Map.new(); let pos: u64 = 0u64; let torn = false
     if s.len() >= 4u64 && !magic_eq4(s, 0u64, BLOB_MAGIC) && !is_all_zero(s[0..4]) { fail StoreError.RebuildRequired { reason: "invalid blobs magic" } }
     while pos < s.len() {
         if s.len() - pos < BLOB_HDR_LEN { torn = true; break }
-        if !magic_eq4(s, pos, BLOB_MAGIC) {
-            if is_all_zero(s[pos..s.len()]) { torn = true; break }
-            fail StoreError.RebuildRequired { reason: "corrupt blobs frame magic" }
-        }
-        let mlen = std.bytes.load_u32_le(s, pos + 4u64); let zlen = std.bytes.load_u32_le(s, pos + 8u64)
-        let rlen = std.bytes.load_u32_le(s, pos + 12u64); let crc = std.bytes.load_u32_le(s, pos + 16u64)
-        let blen = mlen.to_u64() + zlen.to_u64()
-        if blen > MAX_LOG_FRAME_BYTES || pos + BLOB_HDR_LEN + blen > s.len() { torn = true; break }
+        if !magic_eq4(s, pos, BLOB_MAGIC) { if is_all_zero(s[pos..s.len()]) { torn = true; break }; fail StoreError.RebuildRequired { reason: "corrupt blobs frame magic" } }
+        let mlen = std.bytes.load_u32_le(s, pos + 4u64); let zlen = std.bytes.load_u32_le(s, pos + 8u64); let rlen = std.bytes.load_u32_le(s, pos + 12u64); let crc = std.bytes.load_u32_le(s, pos + 16u64)
+        let blen = mlen.to_u64() + zlen.to_u64(); if blen > MAX_LOG_FRAME_BYTES || pos + BLOB_HDR_LEN + blen > s.len() { torn = true; break }
         let body = s[(pos + BLOB_HDR_LEN)..(pos + BLOB_HDR_LEN + blen)]
-        if std.hash.crc32c(body) != crc {
-            if pos + BLOB_HDR_LEN + blen < s.len() { fail StoreError.RebuildRequired { reason: "corrupt blobs checksum" } }
-            torn = true; break
-        }
+        if std.hash.crc32c(body) != crc { if pos + BLOB_HDR_LEN + blen < s.len() { fail StoreError.RebuildRequired { reason: "corrupt blobs checksum" } }; torn = true; break }
         let meta = try { std.json.decode_bytes<norma_core.BlobMeta>(body[0..mlen.to_u64()])? } catch { std.json.Bad { .. } => fail StoreError.RebuildRequired { reason: "corrupt blob metadata" } }
-        let id = meta.blob_id.clone()
-        metas.insert(id.clone(), move meta)
-        locs.insert(move id, BlobLoc { offset: pos, meta_len: mlen, zstd_len: zlen, raw_len: rlen, crc32c: crc })
-        pos += BLOB_HDR_LEN + blen
+        let id = meta.blob_id.clone(); metas.insert(id.clone(), move meta)
+        locs.insert(move id, BlobLoc { offset: pos, meta_len: mlen, zstd_len: zlen, raw_len: rlen, crc32c: crc }); pos += BLOB_HDR_LEN + blen
     }
     BlobCatalog { metas: move metas, locs: move locs, file_len: pos, had_torn_tail: torn }
 }
 
-priv fn append_blob_frame(data_dir: str, mut cat: BlobCatalog, meta: norma_core.BlobMeta, raw_data: [u8], sync_disk: bool)
-    needs { std.sys.Fs } fails { StoreError }
-{
-    let mjson = std.json.encode(meta); let mbytes = std.bytes.of_str(mjson)
-    let zbytes = std.compress.zstd.compress(raw_data)
-    let body = std.bytes.Bytes.with_capacity(mbytes.len() + zbytes.len())
-    body.push_bytes(mbytes); body.push_bytes(zbytes.view_of())
-    let crc = std.hash.crc32c(body.view_of())
-    let frame = std.bytes.Bytes.with_capacity(BLOB_HDR_LEN + body.len())
+priv fn append_blob_frame(data_dir: str, mut cat: BlobCatalog, meta: norma_core.BlobMeta, raw_data: [u8], sync_disk: bool) needs { std.sys.Fs } fails { StoreError } {
+    let mjson = std.json.encode(meta); let mbytes = std.bytes.of_str(mjson); let zbytes = std.compress.zstd.compress(raw_data)
+    let body = std.bytes.Bytes.with_capacity(mbytes.len() + zbytes.len()); body.push_bytes(mbytes); body.push_bytes(zbytes.view_of())
+    let crc = std.hash.crc32c(body.view_of()); let frame = std.bytes.Bytes.with_capacity(BLOB_HDR_LEN + body.len())
     frame.push_bytes(BLOB_MAGIC); frame.push_u32_le(mbytes.len().to_u32()); frame.push_u32_le(zbytes.len().to_u32())
     frame.push_u32_le(raw_data.len().to_u32()); frame.push_u32_le(crc); frame.push_bytes(body.view_of())
-    let path = std.path.join(data_dir, "norma.blobs")
-    let existed = try { std.sys.Fs.exists(path)? } catch { e => fail io_err(e, "blobs-exists") }
+    let path = std.path.join(data_dir, "norma.blobs"); let existed = try { std.sys.Fs.exists(path)? } catch { e => fail io_err(e, "blobs-exists") }
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600u32)? } catch { e => fail io_err(e, "blobs-open") }
     defer std.sys.Fs.close_quiet(move fd)
-    let off = cat.file_len
-    write_all_at(fd, off, frame.view_of())?
+    let off = cat.file_len; write_all_at(fd, off, frame.view_of())?
     if sync_disk {
         try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "blobs-sync") }
         if !existed { try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))? } catch { e => fail io_err(e, "blobs-sync-dir") } }
     }
-    let id = meta.blob_id.clone()
-    cat.metas.insert(id.clone(), meta.clone())
+    let id = meta.blob_id.clone(); cat.metas.insert(id.clone(), meta.clone())
     cat.locs.insert(move id, BlobLoc { offset: off, meta_len: mbytes.len().to_u32(), zstd_len: zbytes.len().to_u32(), raw_len: raw_data.len().to_u32(), crc32c: crc })
     cat.file_len = off + frame.len()
 }
 
-priv fn read_blob_slice(data_dir: str, cat: BlobCatalog, blob_id: str, byte_offset: u64, byte_limit: u64) -> BlobSlice
-    needs { std.sys.Fs } fails { StoreError }
-{
+priv fn read_blob_raw_verified(data_dir: str, cat: BlobCatalog, blob_id: str) -> (norma_core.BlobMeta, Vec<u8>) needs { std.sys.Fs } fails { StoreError } {
     let .Some(meta_v) = cat.metas.get_view_str(blob_id) else { fail StoreError.NotFound { kind: "blob", id: blob_id.clone() } }
     let .Some(loc_v) = cat.locs.get_view_str(blob_id) else { fail StoreError.NotFound { kind: "blob", id: blob_id.clone() } }
     let meta = meta_v.to_owned(); let loc = loc_v.to_owned()
     let fd = try { std.sys.Fs.open(std.path.join(data_dir, "norma.blobs"), .ReadNonBlockNoFollow)? } catch { e => fail io_err(e, "blob-open") }
     defer std.sys.Fs.close_quiet(move fd)
-    let blen = loc.meta_len.to_u64() + loc.zstd_len.to_u64()
-    let buf = std.bytes.Bytes.with_capacity(blen)
+    let blen = loc.meta_len.to_u64() + loc.zstd_len.to_u64(); let buf = std.bytes.Bytes.with_capacity(blen)
     let n = try { std.sys.Fs.read_at(fd, loc.offset + BLOB_HDR_LEN, blen, mut buf)? } catch { e => fail io_err(e, "blob-read") }
     if n != blen { fail StoreError.RebuildRequired { reason: "truncated blob frame" } }
-    let body = buf.view_of()
-    if std.hash.crc32c(body) != loc.crc32c { fail StoreError.RebuildRequired { reason: "blob checksum mismatch" } }
+    let body = buf.view_of(); if std.hash.crc32c(body) != loc.crc32c { fail StoreError.RebuildRequired { reason: "blob checksum mismatch" } }
     let raw = try { std.compress.zstd.decompress(body[loc.meta_len.to_u64()..blen], loc.raw_len.to_u64() + 1u64)? } catch { _ => fail StoreError.RebuildRequired { reason: "corrupt blob zstd" } }
     if raw.len() != loc.raw_len.to_u64() { fail StoreError.RebuildRequired { reason: "blob length mismatch" } }
     if norma_core.compute_blob_id(raw.view_of()) != blob_id { fail StoreError.RebuildRequired { reason: "blob blake3 integrity mismatch" } }
-    let total = raw.len()
-    let start = if byte_offset < total { byte_offset } else { total }
-    let take = if byte_limit < (total - start) { byte_limit } else { total - start }
+    (move meta, move raw)
+}
+
+priv fn read_blob_slice(data_dir: str, cat: BlobCatalog, blob_id: str, byte_offset: u64, byte_limit: u64) -> BlobSlice needs { std.sys.Fs } fails { StoreError } {
+    let (meta, raw) = read_blob_raw_verified(data_dir, cat, blob_id)?; let total = raw.len()
+    let start = if byte_offset < total { byte_offset } else { total }; let take = if byte_limit < (total - start) { byte_limit } else { total - start }
     let text_utf8: Option<str> = try { .Some(std.bytes.to_str(raw.view_of()[start..(start + take)])?) } catch { std.Malformed { .. } => .None }
     BlobSlice { meta: move meta, byte_offset: start, byte_len: take, total_bytes: total, truncated: (start + take) < total, text_utf8: move text_utf8 }
 }
 
-priv fn rewrite_blobs_filtered(data_dir: str, mut cat: BlobCatalog, keep_ids: Set<str>) -> u64
-    needs { std.sys.Fs } fails { StoreError }
-{
-    let total_before = cat.metas.len()
-    if total_before == 0u64 { return 0u64 }
-    let path = std.path.join(data_dir, "norma.blobs")
-    let raw_file = read_opt_file(path, "compact-blobs-read")?
+priv fn rewrite_blobs_filtered(data_dir: str, mut cat: BlobCatalog, keep_ids: Set<str>) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let total_before = cat.metas.len(); if total_before == 0u64 { return 0u64 }
+    let path = std.path.join(data_dir, "norma.blobs"); let raw_file = read_opt_file(path, "compact-blobs-read")?
     if raw_file.is_empty() { return 0u64 }
-    let src = raw_file.view_of()
-    let out = std.bytes.Bytes.new(); let new_metas: Map<str, norma_core.BlobMeta> = Map.new(); let new_locs: Map<str, BlobLoc> = Map.new()
+    let src = raw_file.view_of(); let out = std.bytes.Bytes.new(); let new_metas: Map<str, norma_core.BlobMeta> = Map.new(); let new_locs: Map<str, BlobLoc> = Map.new()
     let kept: u64 = 0u64; let ids = cat.metas.keys(); ids.sort()
     for id in ids {
         if !keep_ids.contains_str(id) { continue }
@@ -320,11 +370,8 @@ priv fn rewrite_blobs_filtered(data_dir: str, mut cat: BlobCatalog, keep_ids: Se
         let .Some(lv) = cat.locs.get_view_str(id) else { continue }
         let loc = lv.to_owned(); let flen = BLOB_HDR_LEN + loc.meta_len.to_u64() + loc.zstd_len.to_u64()
         if loc.offset + flen > src.len() { continue }
-        let new_off = out.len()
-        out.push_bytes(src[loc.offset..(loc.offset + flen)])
-        new_metas.insert(id.clone(), mv.to_owned())
-        new_locs.insert(id.clone(), BlobLoc { offset: new_off, meta_len: loc.meta_len, zstd_len: loc.zstd_len, raw_len: loc.raw_len, crc32c: loc.crc32c })
-        kept += 1u64
+        let new_off = out.len(); out.push_bytes(src[loc.offset..(loc.offset + flen)])
+        new_metas.insert(id.clone(), mv.to_owned()); new_locs.insert(id.clone(), BlobLoc { offset: new_off, meta_len: loc.meta_len, zstd_len: loc.zstd_len, raw_len: loc.raw_len, crc32c: loc.crc32c }); kept += 1u64
     }
     let swept = total_before - kept
     if swept > 0u64 || cat.had_torn_tail {

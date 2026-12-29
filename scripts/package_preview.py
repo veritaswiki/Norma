@@ -61,7 +61,7 @@ def write_archive(out: Path, entries: dict[str, bytes]) -> tuple[str, Path, Path
     with zipfile.ZipFile(out, "w") as archive:
         for name in sorted(entries):
             info = zipfile.ZipInfo(name)
-            if name == "server/norma":
+            if name in {"server/norma", "norma"}:
                 info.create_system = 3
                 info.external_attr = 0o100755 << 16
             archive.writestr(info, entries[name], zipfile.ZIP_DEFLATED, 9)

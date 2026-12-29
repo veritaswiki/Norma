@@ -2,10 +2,10 @@ namespace norma_core
 
 @derive(Copy, Eq)
 priv enum RuleKind { Direct, TrailingBoundary, Capture1, StandaloneAuth, SecretKv, CnId, PaymentCard, UsSsn, Email }
-priv struct CompiledRule { rule_id: str, priority: u8, kind: RuleKind, needs_digits: bool, matcher: regex.Matcher }
+priv struct RuleSpec { rule_id: str, priority: u8, kind: RuleKind, needs_digits: bool, pattern: str, unicode: bool, matcher: Option<regex.Matcher> }
 @derive(Eq)
 priv struct SpanMatch { lo: u64, hi: u64, priority: u8, rule_id: str }
-pub struct Redactor { priv aho: Option<regex.AhoCorasick>, priv rules: Vec<CompiledRule> }
+pub struct Redactor { priv aho: Option<regex.AhoCorasick>, priv rules: Vec<RuleSpec> }
 
 priv fn is_tok_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
 priv fn is_ent_char(b: u8) -> bool { is_tok_char(b) || b == '+' || b == '/' || b == '.' }
@@ -20,6 +20,30 @@ priv fn is_hex(bs: [u8], lo: u64, hi: u64) -> bool {
     for i in lo..hi { if !std.text.is_ascii_hexdigit(bs[i]) { return false } }
     true
 }
+priv fn is_lower_hex_str(s: str, lo: u64, hi: u64) -> bool {
+    if hi <= lo { return false }
+    for i in lo..hi { let b = std.text.byte(s, i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+pub fn is_safe_handle_token(s: str) -> bool {
+    let n = s.len()
+    if n == 67u64 && std.text.byte(s, 0u64) == 'b' && std.text.byte(s, 1u64) == '3' && std.text.byte(s, 2u64) == ':' {
+        return is_lower_hex_str(s, 3u64, 67u64)
+    }
+    if n >= 18u64 && n <= 74u64 && std.text.byte(s, 0u64) == '@' && std.text.byte(s, 1u64) == 'c'
+        && std.text.byte(s, 2u64) == 'l' && std.text.byte(s, 3u64) == 'a' && std.text.byte(s, 4u64) == 'i'
+        && std.text.byte(s, 5u64) == 'm' && std.text.byte(s, 6u64) == ':'
+        && (std.text.byte(s, 7u64) == 'b' || std.text.byte(s, 7u64) == 'c') && std.text.byte(s, 8u64) == '3' && std.text.byte(s, 9u64) == ':'
+    { return is_lower_hex_str(s, 10u64, n) }
+    if n >= 17u64 && n <= 73u64 && std.text.byte(s, 0u64) == '@' && std.text.byte(s, 1u64) == 'b'
+        && std.text.byte(s, 2u64) == 'l' && std.text.byte(s, 3u64) == 'o' && std.text.byte(s, 4u64) == 'b'
+        && std.text.byte(s, 5u64) == ':' && (std.text.byte(s, 6u64) == 'b' || std.text.byte(s, 6u64) == 'c')
+        && std.text.byte(s, 7u64) == '3' && std.text.byte(s, 8u64) == ':'
+    { return is_lower_hex_str(s, 9u64, n) }
+    false
+}
+
 priv fn is_uuid(bs: [u8], lo: u64, hi: u64) -> bool {
     hi - lo == 36u64 && bs[lo + 8u64] == '-' && bs[lo + 13u64] == '-' && bs[lo + 18u64] == '-' && bs[lo + 23u64] == '-'
         && is_hex(bs, lo, lo + 8u64) && is_hex(bs, lo + 9u64, lo + 13u64) && is_hex(bs, lo + 14u64, lo + 18u64)
@@ -161,10 +185,68 @@ priv fn prefilter_bytes(bs: [u8]) -> bool {
     false
 }
 
-priv fn has_eight_digits(bs: [u8]) -> bool {
-    let d: u64 = 0u64
-    for b in bs { if std.text.is_ascii_digit(b) { d += 1u64; if d >= 8u64 { return true } } }
-    false
+priv fn digit_rule_mask(bs: [u8]) -> u64 {
+    let n = bs.len()
+    let mask: u64 = 0u64; let consec_dig: u64 = 0u64; let card_dig: u64 = 0u64
+    for i in 0u64..n {
+        let b = bs[i]
+        if std.text.is_ascii_digit(b) {
+            consec_dig += 1u64
+            if card_dig > 0u64 || i == 0u64 || !(std.text.is_ascii_alnum(bs[i - 1u64]) || bs[i - 1u64] == '_') { card_dig += 1u64 }
+            if consec_dig >= 17u64 { mask |= (1u64 << 26u64) }
+            if card_dig >= 13u64 { mask |= (1u64 << 27u64) }
+            if consec_dig == 3u64 && i + 8u64 < n && bs[i + 1u64] == '-' && bs[i + 4u64] == '-'
+                && std.text.is_ascii_digit(bs[i + 2u64]) && std.text.is_ascii_digit(bs[i + 3u64])
+                && std.text.is_ascii_digit(bs[i + 5u64]) && std.text.is_ascii_digit(bs[i + 6u64])
+                && std.text.is_ascii_digit(bs[i + 7u64]) && std.text.is_ascii_digit(bs[i + 8u64])
+            { mask |= (1u64 << 28u64) }
+        } else {
+            if b == ':' && consec_dig >= 8u64 { mask |= (1u64 << 16u64) }
+            consec_dig = 0u64
+            if b != ' ' && b != '-' { card_dig = 0u64 }
+        }
+    }
+    mask
+}
+
+priv fn trigger_mask_for_slice(bs: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    if lo >= hi || lo >= bs.len() { return (0u64, lo + 1u64) }
+    let b0 = bs[lo]
+    if b0 >= 0xE0u8 { return (1u64 << 25u64, hi) }
+    if b0 == '@' {
+        if starts_ci(bs, lo, b"@secret:") { return (1u64 << 0u64, lo + 8u64) }
+        return (1u64 << 29u64, lo + 1u64)
+    }
+    let m: u64 = match std.text.ascii_lower(b0) {
+        '-' => (1u64 << 1u64) | (1u64 << 2u64)
+        ':' => 1u64 << 3u64
+        'a' => if eq_ci(bs, lo, hi, b"authorization") { 1u64 << 4u64 }
+            else if eq_ci(bs, lo, hi, b"akia") || eq_ci(bs, lo, hi, b"asia") || eq_ci(bs, lo, hi, b"abia") || eq_ci(bs, lo, hi, b"acca") { 1u64 << 7u64 }
+            else if eq_ci(bs, lo, hi, b"akid") { 1u64 << 9u64 }
+            else if eq_ci(bs, lo, hi, b"aiza") { 1u64 << 10u64 }
+            else { 1u64 << 24u64 }
+        'b' => (1u64 << 4u64) | (1u64 << 6u64)
+        'c' => if eq_ci(bs, lo, hi, b"cookie") { 1u64 << 5u64 } else { 1u64 << 22u64 }
+        'e' => if eq_ci(bs, lo, hi, b"eyj") { 1u64 << 23u64 } else { 1u64 << 24u64 }
+        'g' => if eq_ci(bs, lo, hi, b"gsk_") { 1u64 << 18u64 }
+            else if starts_ci(bs, lo, b"gl") { 1u64 << 12u64 }
+            else { 1u64 << 11u64 }
+        'h' => 1u64 << 17u64
+        'l' => 1u64 << 8u64
+        'm' | 't' => 1u64 << 24u64
+        'n' => 1u64 << 20u64
+        'p' => if eq_ci(bs, lo, hi, b"pypi-") { 1u64 << 21u64 }
+            else if starts_ci(bs, lo, b"pk_") { 1u64 << 15u64 }
+            else { 1u64 << 24u64 }
+        'r' | 'w' => 1u64 << 15u64
+        's' => if eq_ci(bs, lo, hi, b"sk-") { 1u64 << 13u64 }
+            else if starts_ci(bs, lo, b"sk_") { 1u64 << 15u64 }
+            else { 1u64 << 24u64 }
+        'v' => 1u64 << 22u64
+        'x' => if eq_ci(bs, lo, hi, b"xai-") { 1u64 << 19u64 } else { 1u64 << 14u64 }
+        _ => 0u64
+    }
+    (m, lo + 1u64)
 }
 
 pub fn Redactor.compiled() -> Redactor {
@@ -181,46 +263,45 @@ pub fn Redactor.compiled() -> Redactor {
         "密钥", "秘钥", "密码", "口令", "令牌", "私钥", "凭证", "@",
     ]
     let aho = regex.aho_build_fold(triggers, true)
-    let specs: Vec<(str, u8, RuleKind, bool, str, bool)> = [
-        ("UNRESOLVED_SECRET_PLACEHOLDER", 0u8, .Direct, false, r"@secret:[A-Za-z0-9._:/-]+", false),
-        ("PEM_PRIVATE_KEY", 0u8, .Direct, false, r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?[A-Z0-9 ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?[A-Z0-9 ]*-----", false),
-        ("PEM_PRIVATE_KEY", 1u8, .Direct, false, r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?[A-Z0-9 ]*-----", false),
-        ("CREDENTIAL_URI", 3u8, .Capture1, false, r#"(?i)\b(?:postgres|postgresql|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|https?|ftps?|sftp|ssh|socks5h?|clickhouse|mssql|oracle|ldaps?|nats|kafka)://[^:\s/@"']+:([^@\s/"']+)@"#, false),
-        ("AUTH_HEADER", 4u8, .Capture1, false, r#"(?i)\b(?:Proxy[-_])?Authorization["']?[ \t]*[:=][ \t]*["']?[ \t]*((?:Bearer|Basic|Token|Api[-_]?Key)[ \t]+[A-Za-z0-9._~+/=:@!$&*?%#-]{6,})"#, false),
-        ("COOKIE_HEADER", 4u8, .Capture1, false, r#"(?i)\b(?:set-)?cookie["']?[ \t]*:[ \t]*["']?([^\r\n"'\\]{12,})"#, false),
-        ("AUTH_HEADER", 5u8, .StandaloneAuth, false, r"(?i)\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})", false),
-        ("AWS_ACCESS_KEY", 5u8, .Direct, false, r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b", false),
-        ("ALIBABA_ACCESS_KEY", 5u8, .Direct, false, r"\bLTAI[0-9A-Za-z]{16,24}\b", false),
-        ("TENCENT_SECRET_ID", 5u8, .Direct, false, r"\bAKID[0-9A-Za-z]{28,40}\b", false),
-        ("GCP_API_KEY", 5u8, .TrailingBoundary, false, r"\bAIza[0-9A-Za-z_-]{35}", false),
-        ("GITHUB_TOKEN", 5u8, .TrailingBoundary, false, r"\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})", false),
-        ("GITLAB_TOKEN", 5u8, .TrailingBoundary, false, r"\bgl(?:pat|oas|rt|dt)-[A-Za-z0-9_-]{20,}", false),
-        ("OPENAI_ANTHROPIC_KEY", 5u8, .TrailingBoundary, false, r"\bsk-(?:proj-|ant-|svcacct-|admin-|none-)?[A-Za-z0-9_-]{20,}", false),
-        ("SLACK_TOKEN", 5u8, .TrailingBoundary, false, r"\b(?:xox[baprs]-[0-9A-Za-z-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{16,})", false),
-        ("STRIPE_KEY", 5u8, .Direct, false, r"\b(?:[srp]k_(?:live|test)|whsec)_[0-9A-Za-z]{20,}\b", false),
-        ("TELEGRAM_BOT_TOKEN", 5u8, .TrailingBoundary, true, r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}", false),
-        ("HUGGINGFACE_TOKEN", 5u8, .Direct, false, r"\bhf_[A-Za-z0-9]{20,}\b", false),
-        ("GROQ_API_KEY", 5u8, .Direct, false, r"\bgsk_[A-Za-z0-9]{20,}\b", false),
-        ("XAI_API_KEY", 5u8, .TrailingBoundary, false, r"\bxai-[A-Za-z0-9_-]{20,}", false),
-        ("NPM_TOKEN", 5u8, .Direct, false, r"\bnpm_[A-Za-z0-9]{30,}\b", false),
-        ("PYPI_TOKEN", 5u8, .TrailingBoundary, false, r"\bpypi-[A-Za-z0-9_-]{20,}", false),
-        ("CLOUDFLARE_TOKEN", 5u8, .TrailingBoundary, false, r"\b(?:cf(?:at|ut)?_[A-Za-z0-9_-]{20,}|v1\.0-[0-9a-fA-F]{16,}-[0-9a-fA-F]{32,})", false),
-        ("JWT", 6u8, .TrailingBoundary, false, r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", false),
-        ("GENERIC_SECRET_KV", 15u8, .SecretKv, false, r#"(?i)\b(?:api[_-]?key|apikey|api[_-]?secret|secret[_-]?key|client[_-]?secret|app[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|api[_-]?token|private[_-]?key|signing[_-]?key|master[_-]?key|encryption[_-]?key|password|passwd|pwd|passphrase|secret|token)["']?[ \t]*[:=][ \t]*["']?([^"'\s,;)\]}\r\n]{6,})"#, false),
-        ("GENERIC_SECRET_KV", 15u8, .SecretKv, false, r#"(?:密钥|秘钥|密码|口令|令牌|私钥|凭证)[ \t]*(?:[:=：为是][ \t]*)?["']?([A-Za-z0-9_./+~@#$%^&*!?:=-]{6,})"#, true),
-        ("CN_ID", 24u8, .CnId, true, r"\b[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx]\b", false),
-        ("PAYMENT_CARD", 25u8, .PaymentCard, true, r"\b(?:[0-9][ -]?){12,18}[0-9]\b", false),
-        ("US_SSN", 25u8, .UsSsn, true, r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b", false),
-        ("EMAIL", 30u8, .Email, false, r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b", false),
+    let rules: Vec<RuleSpec> = [
+        RuleSpec { rule_id: "UNRESOLVED_SECRET_PLACEHOLDER", priority: 0u8, kind: .Direct, needs_digits: false, pattern: r"@secret:[A-Za-z0-9._:/-]+", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "PEM_PRIVATE_KEY", priority: 0u8, kind: .Direct, needs_digits: false, pattern: r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?[A-Z0-9 ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?[A-Z0-9 ]*-----", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "PEM_PRIVATE_KEY", priority: 1u8, kind: .Direct, needs_digits: false, pattern: r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?[A-Z0-9 ]*-----", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "CREDENTIAL_URI", priority: 3u8, kind: .Capture1, needs_digits: false, pattern: r#"(?i)\b(?:postgres|postgresql|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|https?|ftps?|sftp|ssh|socks5h?|clickhouse|mssql|oracle|ldaps?|nats|kafka)://[^:\s/@"']+:([^@\s/"']+)@"#, unicode: false, matcher: .None },
+        RuleSpec { rule_id: "AUTH_HEADER", priority: 4u8, kind: .Capture1, needs_digits: false, pattern: r#"(?i)\b(?:Proxy[-_])?Authorization["']?[ \t]*[:=][ \t]*["']?[ \t]*((?:Bearer|Basic|Token|Api[-_]?Key)[ \t]+[A-Za-z0-9._~+/=:@!$&*?%#-]{6,})"#, unicode: false, matcher: .None },
+        RuleSpec { rule_id: "COOKIE_HEADER", priority: 4u8, kind: .Capture1, needs_digits: false, pattern: r#"(?i)\b(?:set-)?cookie["']?[ \t]*:[ \t]*["']?([^\r\n"'\\]{12,})"#, unicode: false, matcher: .None },
+        RuleSpec { rule_id: "AUTH_HEADER", priority: 5u8, kind: .StandaloneAuth, needs_digits: false, pattern: r"(?i)\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "AWS_ACCESS_KEY", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "ALIBABA_ACCESS_KEY", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\bLTAI[0-9A-Za-z]{16,24}\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "TENCENT_SECRET_ID", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\bAKID[0-9A-Za-z]{28,40}\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "GCP_API_KEY", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\bAIza[0-9A-Za-z_-]{35}", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "GITHUB_TOKEN", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "GITLAB_TOKEN", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\bgl(?:pat|oas|rt|dt)-[A-Za-z0-9_-]{20,}", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "OPENAI_ANTHROPIC_KEY", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\bsk-(?:proj-|ant-|svcacct-|admin-|none-)?[A-Za-z0-9_-]{20,}", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "SLACK_TOKEN", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\b(?:xox[baprs]-[0-9A-Za-z-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{16,})", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "STRIPE_KEY", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\b(?:[srp]k_(?:live|test)|whsec)_[0-9A-Za-z]{20,}\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "TELEGRAM_BOT_TOKEN", priority: 5u8, kind: .TrailingBoundary, needs_digits: true, pattern: r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "HUGGINGFACE_TOKEN", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\bhf_[A-Za-z0-9]{20,}\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "GROQ_API_KEY", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\bgsk_[A-Za-z0-9]{20,}\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "XAI_API_KEY", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\bxai-[A-Za-z0-9_-]{20,}", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "NPM_TOKEN", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\bnpm_[A-Za-z0-9]{30,}\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "PYPI_TOKEN", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\bpypi-[A-Za-z0-9_-]{20,}", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "CLOUDFLARE_TOKEN", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\b(?:cf(?:at|ut)?_[A-Za-z0-9_-]{20,}|v1\.0-[0-9a-fA-F]{16,}-[0-9a-fA-F]{32,})", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "JWT", priority: 6u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "GENERIC_SECRET_KV", priority: 15u8, kind: .SecretKv, needs_digits: false, pattern: r#"(?i)\b(?:api[_-]?key|apikey|api[_-]?secret|secret[_-]?key|client[_-]?secret|app[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|api[_-]?token|private[_-]?key|signing[_-]?key|master[_-]?key|encryption[_-]?key|password|passwd|pwd|passphrase|secret|token)["']?[ \t]*[:=][ \t]*["']?([^"'\s,;)\]}\r\n]{6,})"#, unicode: false, matcher: .None },
+        RuleSpec { rule_id: "GENERIC_SECRET_KV", priority: 15u8, kind: .SecretKv, needs_digits: false, pattern: r#"(?:密钥|秘钥|密码|口令|令牌|私钥|凭证)[ \t]*(?:[:=：为是][ \t]*)?["']?([A-Za-z0-9_./+~@#$%^&*!?:=-]{6,})"#, unicode: true, matcher: .None },
+        RuleSpec { rule_id: "CN_ID", priority: 24u8, kind: .CnId, needs_digits: true, pattern: r"\b[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx]\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "PAYMENT_CARD", priority: 25u8, kind: .PaymentCard, needs_digits: true, pattern: r"\b(?:[0-9][ -]?){12,18}[0-9]\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "US_SSN", priority: 25u8, kind: .UsSsn, needs_digits: true, pattern: r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "EMAIL", priority: 30u8, kind: .Email, needs_digits: false, pattern: r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b", unicode: false, matcher: .None },
     ]
-    let rules: Vec<CompiledRule> = Vec.with_capacity(specs.len())
-    for sp in specs {
-        let opt_m: Option<regex.Matcher> = try { .Some(regex.Matcher.compile(sp.4, regex.CompileOptions { unicode: sp.5 })?) } catch { regex.Refused => .None }
-        if opt_m is .Some(m) {
-            rules.push(CompiledRule { rule_id: sp.0.clone(), priority: sp.1, kind: sp.2, needs_digits: sp.3, matcher: move m })
-        }
-    }
     Redactor { aho: move aho, rules: move rules }
+}
+
+priv fn compiled_regex_count(r: Redactor) -> u64 {
+    let n: u64 = 0u64
+    for sp in r.rules { if sp.matcher.is_some() { n += 1u64 } }
+    n
 }
 
 priv fn is_placeholder(bs: [u8], lo: u64, hi: u64) -> bool {
@@ -240,36 +321,61 @@ priv fn has_secret_mix(bs: [u8], lo: u64, hi: u64) -> bool {
     (d + u + l + s) >= 3u8 || (d == 1u8 && (u == 1u8 || l == 1u8))
 }
 
-priv fn collect_spans(r: Redactor, text: str) -> Vec<SpanMatch> {
+priv fn collect_spans(mut r: Redactor, text: str) -> Vec<SpanMatch> {
+    if is_safe_handle_token(text) { return [] }
     let bs = std.bytes.of_str(text)
     if !prefilter_bytes(bs) { return [] }
-    let aho_hit = match r.aho { .Some(ac) => ac.find_bytes_at(bs, 0u64).is_some(), .None => true }
-    let digits_hit = has_eight_digits(bs)
-    let spans: Vec<SpanMatch> = []
-    if aho_hit || digits_hit {
-        for rule in r.rules {
-            if (rule.needs_digits && !digits_hit) || (!rule.needs_digits && !aho_hit) { continue }
+    let mask = digit_rule_mask(bs)
+    match r.aho {
+        .Some(ac) => {
             let pos: u64 = 0u64
             while pos < bs.len() {
-                let .Some(caps) = rule.matcher.captures_at(text, pos) else { break }
-                let .Some(whole) = caps.get(0u64) else { break }
-                let next_pos = if whole.hi > pos { whole.hi } else { pos + 1u64 }
-                let target = match rule.kind { .Capture1 | .StandaloneAuth | .SecretKv => match caps.get(1u64) { .Some(g) => g, .None => whole }, _ => whole }
-                let ok = match rule.kind {
-                    .Direct => true
-                    .TrailingBoundary => target.hi >= bs.len() || !is_tok_char(bs[target.hi])
-                    .Capture1 => !starts_ci(bs, target.lo, b"[redacted:")
-                    .StandaloneAuth => !is_placeholder(bs, target.lo, target.hi) && (has_secret_mix(bs, target.lo, target.hi) || shannon_entropy_bytes(bs, target.lo, target.hi) >= 3.5f64)
-                    .SecretKv => !is_placeholder(bs, target.lo, target.hi)
-                    .CnId => is_valid_cn_id_bytes(bs, target.lo, target.hi)
-                    .PaymentCard => is_valid_luhn_bytes(bs, target.lo, target.hi)
-                    .UsSsn => is_valid_us_ssn_bytes(bs, target.lo, target.hi)
-                    .Email => is_redactable_email_bytes(bs, target.lo, target.hi)
+                let .Some(sp) = ac.find_bytes_at(bs, pos) else { break }
+                let (bits, next_p) = trigger_mask_for_slice(bs, sp.lo, sp.hi)
+                mask |= bits
+                pos = if next_p > pos { next_p } else { pos + 1u64 }
+            }
+        }
+        .None => { mask = (1u64 << 30u64) - 1u64 }
+    }
+    let spans: Vec<SpanMatch> = []
+    if mask != 0u64 {
+        for idx in 0u64..r.rules.len() {
+            if (mask & (1u64 << idx)) == 0u64 { continue }
+            if r.rules[idx].matcher.is_none() {
+                let pat = r.rules[idx].pattern.clone()
+                let uni = r.rules[idx].unicode
+                let opt_m: Option<regex.Matcher> = try {
+                    .Some(regex.Matcher.compile(pat, regex.CompileOptions { unicode: uni })?)
+                } catch { regex.Refused => .None }
+                r.rules[idx].matcher = move opt_m
+            }
+            if r.rules[idx].matcher is .Some(m) {
+                let kind = r.rules[idx].kind
+                let prio = r.rules[idx].priority
+                let rid = r.rules[idx].rule_id.clone()
+                let pos: u64 = 0u64
+                while pos < bs.len() {
+                    let .Some(caps) = m.captures_at(text, pos) else { break }
+                    let .Some(whole) = caps.get(0u64) else { break }
+                    let next_pos = if whole.hi > pos { whole.hi } else { pos + 1u64 }
+                    let target = match kind { .Capture1 | .StandaloneAuth | .SecretKv => match caps.get(1u64) { .Some(g) => g, .None => whole }, _ => whole }
+                    let ok = match kind {
+                        .Direct => true
+                        .TrailingBoundary => target.hi >= bs.len() || !is_tok_char(bs[target.hi])
+                        .Capture1 => !starts_ci(bs, target.lo, b"[redacted:")
+                        .StandaloneAuth => !is_placeholder(bs, target.lo, target.hi) && (has_secret_mix(bs, target.lo, target.hi) || shannon_entropy_bytes(bs, target.lo, target.hi) >= 3.5f64)
+                        .SecretKv => !is_placeholder(bs, target.lo, target.hi)
+                        .CnId => is_valid_cn_id_bytes(bs, target.lo, target.hi)
+                        .PaymentCard => is_valid_luhn_bytes(bs, target.lo, target.hi)
+                        .UsSsn => is_valid_us_ssn_bytes(bs, target.lo, target.hi)
+                        .Email => is_redactable_email_bytes(bs, target.lo, target.hi)
+                    }
+                    if ok && target.hi > target.lo {
+                        spans.push(SpanMatch { lo: target.lo, hi: target.hi, priority: prio, rule_id: rid.clone() })
+                    }
+                    pos = next_pos
                 }
-                if ok && target.hi > target.lo {
-                    spans.push(SpanMatch { lo: target.lo, hi: target.hi, priority: rule.priority, rule_id: rule.rule_id.clone() })
-                }
-                pos = next_pos
             }
         }
     }
@@ -300,8 +406,8 @@ priv fn counts_to_hits(counts: Map<str, u64>) -> Vec<RedactHit> {
     hits
 }
 
-pub fn Redactor.redact_text(r: Redactor, text: str, mode: RedactMode) -> (str, Vec<RedactHit>) fails { CoreError } {
-    let raw = collect_spans(r, text)
+pub fn Redactor.redact_text(mut r: Redactor, text: str, mode: RedactMode) -> (str, Vec<RedactHit>) fails { CoreError } {
+    let raw = collect_spans(mut r, text)
     if raw.is_empty() { return (text.clone(), []) }
     raw.sort_by { a, b =>
         if a.lo != b.lo { if a.lo < b.lo { .Less } else { .Greater } }
@@ -327,7 +433,7 @@ pub fn Redactor.redact_text(r: Redactor, text: str, mode: RedactMode) -> (str, V
     (out.finish(), counts_to_hits(counts))
 }
 
-priv fn redact_accum(r: Redactor, text: str, mode: RedactMode, mut acc: Map<str, u64>) -> str fails { CoreError } {
+priv fn redact_accum(mut r: Redactor, text: str, mode: RedactMode, mut acc: Map<str, u64>) -> str fails { CoreError } {
     let (s, hits) = r.redact_text(text, mode)?
     for h in hits {
         let prev = match acc.get_view_str(h.rule_id) { .Some(v) => v, .None => 0u64 }
@@ -336,32 +442,32 @@ priv fn redact_accum(r: Redactor, text: str, mode: RedactMode, mut acc: Map<str,
     s
 }
 
-pub fn Redactor.redact_payload(r: Redactor, payload: Payload, mode: RedactMode) -> (Payload, Vec<RedactHit>) fails { CoreError } {
+pub fn Redactor.redact_payload(mut r: Redactor, payload: Payload, mode: RedactMode) -> (Payload, Vec<RedactHit>) fails { CoreError } {
     let acc: Map<str, u64> = Map.new()
     let out = match payload {
-        .Fact { value, value_type, cardinality } => Payload.Fact { value: redact_accum(r, value, mode, mut acc)?, value_type: value_type, cardinality: cardinality }
+        .Fact { value, value_type, cardinality } => Payload.Fact { value: redact_accum(mut r, value, mode, mut acc)?, value_type: value_type, cardinality: cardinality }
         .Rule { forbid, rule, redirect, pin } => {
-            let rr = redact_accum(r, rule, mode, mut acc)?
-            let rd: Option<str> = match redirect { .Some(x) => Option.Some(redact_accum(r, x, mode, mut acc)?), .None => Option.None }
+            let rr = redact_accum(mut r, rule, mode, mut acc)?
+            let rd: Option<str> = match redirect { .Some(x) => Option.Some(redact_accum(mut r, x, mode, mut acc)?), .None => Option.None }
             Payload.Rule { forbid: forbid, rule: move rr, redirect: move rd, pin: pin }
         }
         .Procedure { triggers, steps, expect } => {
             let t2: Vec<str> = Vec.with_capacity(triggers.len())
-            for t in triggers { t2.push(redact_accum(r, t, mode, mut acc)?) }
+            for t in triggers { t2.push(redact_accum(mut r, t, mode, mut acc)?) }
             let s2: Vec<str> = Vec.with_capacity(steps.len())
-            for st in steps { s2.push(redact_accum(r, st, mode, mut acc)?) }
-            Payload.Procedure { triggers: move t2, steps: move s2, expect: redact_accum(r, expect, mode, mut acc)? }
+            for st in steps { s2.push(redact_accum(mut r, st, mode, mut acc)?) }
+            Payload.Procedure { triggers: move t2, steps: move s2, expect: redact_accum(mut r, expect, mode, mut acc)? }
         }
-        .Blob { blob_id, hint } => Payload.Blob { blob_id: blob_id.clone(), hint: redact_accum(r, hint, mode, mut acc)? }
-        .Retract { reason } => Payload.Retract { reason: redact_accum(r, reason, mode, mut acc)? }
+        .Blob { blob_id, hint } => Payload.Blob { blob_id: blob_id.clone(), hint: redact_accum(mut r, hint, mode, mut acc)? }
+        .Retract { reason } => Payload.Retract { reason: redact_accum(mut r, reason, mode, mut acc)? }
     }
     (move out, counts_to_hits(acc))
 }
 
-pub fn Redactor.self_test(r: Redactor) -> bool {
+pub fn Redactor.self_test(mut r: Redactor) -> bool {
     if r.rules.len() < 28u64 { return false }
     let aws = "AKIA"; aws.push("IOSFODNN7EXAMPLE")
-    let ph = "@secret"; ph.push(":db_password")
+    let ph = "@secret"; ph.push(":db_cred")
     let benign = "uuid 550e8400-e29b-41d4-a716-446655440000 b3:0123456789abcdef0123456789abcdef /usr/local/bin/norma v2.0.0-rc.1"
     try {
         let (s1, h1) = r.redact_text(aws, .Redact)?

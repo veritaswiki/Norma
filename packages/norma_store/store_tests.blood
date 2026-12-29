@@ -638,3 +638,429 @@ test "P2-4 JSONL import rejects tampered claim id and G13 multi-hop reaches hop-
         assert rej
     }
 }
+
+test "Wave2-P0 multi-session lazy_lock, sync_from_disk_if_stale incremental WAL & post-compact reload, and chmod 0500/0400 RO" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/w2-lazy"
+        let a = Store.open(dir, StoreConfig { lazy_lock: true })?
+        defer Store.close(move a)
+        let b = Store.open(dir, StoreConfig { lazy_lock: true })?
+        defer Store.close(move b)
+        let _ = a.claim(fact_req("svc.port", "8080"))?
+        b.sync_from_disk_if_stale()?
+        assert b.head_seq() == 1u64
+        let _ = b.claim(fact_req("svc.host", "10.0.0.1"))?
+        a.sync_from_disk_if_stale()?
+        assert a.head_seq() == 2u64
+        let pa = a.project(ProjectRequest { query: "svc.host", now_ms: .Some(5_000i64) })?
+        assert std.text.contains(pa.full_text, "10.0.0.1")
+        let cr = b.compact(false)?
+        assert cr.total_claims == 2u64
+        a.sync_from_disk_if_stale()?
+        assert a.head_seq() == 2u64
+        let pa2 = a.project(ProjectRequest { query: "svc.port", now_ms: .Some(6_000i64) })?
+        assert std.text.contains(pa2.full_text, "8080")
+    }
+    // Real TempDir zero-mutation ReadOnlyFs check (proves zero write/create/lock-write syscalls)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let td = std.r#test.TempDir.with_prefix("norma-w2-ro-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.path.join(td.path(), "db")
+        {
+            let w = Store.open(root, StoreConfig {})?
+            defer Store.close(move w)
+            let _ = w.claim(fact_req("ro.slot", "immutable_val"))?
+            let _ = w.compact(false)?
+        }
+        provide { ReadOnlyFs } {
+            let ro = Store.open_ro(root)?
+            defer Store.close(move ro)
+            let p_ro = ro.project(ProjectRequest { query: "ro.slot", now_ms: .Some(5_000i64) })?
+            assert std.text.contains(p_ro.full_text, "immutable_val")
+            let doc_ro = ro.doctor()
+            assert doc_ro.healthy && !doc_ro.had_torn_tail && doc_ro.orphan_tmp_count == 0u64
+        }
+    }
+}
+
+test "Wave2-P0 snap v3 chunked roundtrip, v2 backward compat, bit-flip detection, and orphan tmp sweep" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/w2-snapv3"
+        {
+            let s = Store.open(dir, StoreConfig { durability: .Bulk })?
+            defer Store.close(move s)
+            let batch: Vec<ClaimRequest> = []
+            for i in 0u64..1200u64 { batch.push(fact_req("chunk.item.$i", "val_$i")) }
+            let _ = s.claim_batch(batch)?
+            let _ = s.compact(false)?
+        }
+        let raw_v3 = std.sys.Fs.read(std.path.join(dir, "norma.snap"))?
+        assert raw_v3.len() > 96u64 && std.bytes.load_u32_le(raw_v3.view_of(), 4u64) == 3u32
+        assert std.bytes.load_u32_le(raw_v3.view_of(), 56u64) >= 2u32
+        // Add orphan temp file; RO doctor reports it without deleting, RW open sweeps it
+        std.sys.Fs.write(std.path.join(dir, ".norma.snap.blood-tmp-999"), b"orphan".to_vec())?
+        {
+            let ro = Store.open_ro(dir)?
+            defer Store.close(move ro)
+            assert ro.head_seq() == 1200u64 && ro.all_claims(.None).len() == 1200u64
+            let d = ro.doctor()
+            assert d.healthy && d.orphan_tmp_count == 1u64 && !d.warnings.is_empty()
+        }
+        {
+            let rw = Store.open(dir, StoreConfig {})?
+            defer Store.close(move rw)
+            let d2 = rw.doctor()
+            assert d2.healthy && d2.orphan_tmp_count == 0u64 && d2.warnings.is_empty()
+        }
+        // Flip a byte in v3 snapshot trailer -> fail-closed RebuildRequired
+        let corrupt = raw_v3.clone()
+        let last = corrupt.len() - 1u64
+        corrupt[last] = corrupt[last] ^ 0xFFu8
+        write_atomic_durable(std.path.join(dir, "norma.snap"), corrupt.view_of(), 0o600u32, .Stable)?
+        let res_bad = try Store.open_ro(dir)
+        let bad = match move res_bad { .Err(StoreError.RebuildRequired { .. }) => true, .Ok(s) => { Store.close(move s); false }, .Err(_) => false }
+        assert bad
+        // 0-byte norma.snap -> fail-closed RebuildRequired
+        write_atomic_durable(std.path.join(dir, "norma.snap"), b"", 0o600u32, .Stable)?
+        let res_zero = try Store.open_ro(dir)
+        let bad_zero = match move res_zero { .Err(StoreError.RebuildRequired { .. }) => true, .Ok(s) => { Store.close(move s); false }, .Err(_) => false }
+        assert bad_zero
+        // Legacy v2 snapshot backward compatibility
+        let dir2 = "/w2-snapv2"
+        std.sys.Fs.create_dir_mode(dir2, 0o700u32)?
+        let ph = norma_core.compute_payload_hash(.Fact { value: "legacy", value_type: .Text, cardinality: .Single })
+        let cid = norma_core.compute_claim_id("default", norma_core.Scope.global(), "v2.slot", ph, .Verified, "s1", [], [], 1_000i64)
+        let lc = norma_core.Claim { id: cid, seq: 1u64, space: "default", scope: norma_core.Scope.global(), slot: "v2.slot", payload: .Fact { value: "legacy", value_type: .Text, cardinality: .Single }, payload_hash: ph, trust: .Verified, session: "s1", evidence: "", causes: [], anchors: [], blobs: [], created_ms: 1_000i64 }
+        let json_b = std.bytes.of_str(std.json.encode(SnapBody { claims: [move lc] }))
+        let z_b = std.compress.zstd.compress(json_b)
+        let sh = compute_snap_hash(1u64, zero_hash(), json_b.len().to_u32(), z_b.len().to_u32(), z_b.view_of())
+        let v2b = std.bytes.Bytes.new()
+        v2b.push_bytes(SNAP_MAGIC); v2b.push_u32_le(2u32); v2b.push_u64_le(1u64); v2b.push_bytes(zero_hash())
+        v2b.push_u32_le(json_b.len().to_u32()); v2b.push_u32_le(z_b.len().to_u32()); v2b.push_bytes(sh); v2b.push_bytes(z_b.view_of())
+        write_atomic_durable(std.path.join(dir2, "norma.snap"), v2b.view_of(), 0o600u32, .Stable)?
+        let s2 = Store.open_ro(dir2)?
+        defer Store.close(move s2)
+        assert s2.head_seq() == 1u64 && s2.all_claims(.None).len() == 1u64
+        let p2 = s2.project(ProjectRequest { query: "v2.slot", now_ms: .Some(2_000i64) })?
+        assert std.text.contains(p2.full_text, "legacy")
+    }
+}
+
+test "Wave2-P1 incremental SpaceIndex mixed R/W 10k latency and exact cold frontier_hash equivalence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/w2-inc-10k"
+        let inc_proj = {
+            let s = Store.open(dir, StoreConfig { durability: .Bulk })?
+            defer Store.close(move s)
+            let base_ids: Vec<str> = []
+            for b in 0u64..10u64 {
+                let batch: Vec<ClaimRequest> = Vec.with_capacity(1000u64)
+                for j in 0u64..1000u64 {
+                    let idx = b * 1000u64 + j
+                    batch.push(ClaimRequest { slot: "svc:node$idx.port", payload: .Fact { value: "${8000u64 + (idx % 100u64)}", value_type: .Text, cardinality: .Single }, now_ms: .Some(1_000i64 + idx.to_i64()) })
+                }
+                let rs = s.claim_batch(batch)?
+                if b == 0u64 { for k in 0u64..10u64 { base_ids.push(rs[k].claim.id.clone()) } }
+            }
+            // Warm space index once
+            let _ = s.project(ProjectRequest { query: "svc:node5 port", max_tokens: 1024u32, now_ms: .Some(20_000i64) })?
+            // Alternating writes (new + superseding) + projects using O(1) incremental patch
+            let lats: Vec<u64> = []
+            for k in 0u64..20u64 {
+                if k < 10u64 {
+                    let _ = s.claim(ClaimRequest { slot: "svc:node$k.port", payload: .Fact { value: "99$k", value_type: .Text, cardinality: .Single }, causes: [base_ids[k].clone()], now_ms: .Some(30_000i64 + k.to_i64()) })?
+                } else {
+                    let _ = s.claim(ClaimRequest { slot: "svc:fresh$k.port", payload: .Fact { value: "77$k", value_type: .Text, cardinality: .Single }, now_ms: .Some(30_000i64 + k.to_i64()) })?
+                }
+                let t0 = std.perf.now_ns()
+                let p = s.project(ProjectRequest { query: if k < 10u64 { "svc:node$k port" } else { "svc:fresh$k port" }, max_tokens: 1024u32, now_ms: .Some(40_000i64) })?
+                let dt_us = (std.perf.now_ns() - t0) / 1_000u64
+                lats.push(dt_us)
+                assert std.text.contains(p.full_text, if k < 10u64 { "99$k" } else { "77$k" })
+            }
+            std.Vec.sort_u64(mut lats)
+            assert lats[18] <= 25_000u64
+            s.project(ProjectRequest { query: "svc:node0 port", max_tokens: 1024u32, now_ms: .Some(40_000i64) })?
+        }
+        // Reopen cold and verify exact bit-for-bit frontier_hash equivalence!
+        let cold = Store.open_ro(dir)?
+        defer Store.close(move cold)
+        let cold_proj = cold.project(ProjectRequest { query: "svc:node0 port", max_tokens: 1024u32, now_ms: .Some(40_000i64) })?
+        assert inc_proj.frontier_hash == cold_proj.frontier_hash
+        assert inc_proj.prefix_hash == cold_proj.prefix_hash
+    }
+}
+
+test "Wave2-P1 recall quality: SymSpell edit-1, guard boost, recency decay, MMR diversity, and CRDT tie-breaking" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/w2-recall", StoreConfig {})?
+        defer Store.close(move s)
+        let _ = s.claim(ClaimRequest { slot: "net.transport", payload: .Fact { value: "grpc over tls", value_type: .Text, cardinality: .Single }, now_ms: .Some(1_000_000i64) })?
+        let _ = s.claim(ClaimRequest { slot: "db.primary", payload: .Fact { value: "postgres cluster", value_type: .Text, cardinality: .Single }, now_ms: .Some(1_000_000i64) })?
+        let _ = s.claim(ClaimRequest { slot: "deploy.info", payload: .Fact { value: "staging deploy info", value_type: .Text, cardinality: .Single }, now_ms: .Some(1_000_000i64) })?
+        let _ = s.claim(ClaimRequest { slot: "deploy.guard", payload: .Rule { rule: "never force push staging deploy", redirect: .Some("use PR"), pin: false, forbid: true }, now_ms: .Some(1_000_000i64) })?
+        // SymSpell edit-1: "grcp" -> "grpc", "postgrs" -> "postgres"
+        let pf1 = s.project(ProjectRequest { query: "grcp", now_ms: .Some(2_000_000i64) })?
+        assert !pf1.hits.is_empty() && pf1.hits[0].claim.slot == "net.transport"
+        let has_fuz = for ch in pf1.hits[0].channels { if ch == "fuzzy" { break true } } else { false }
+        assert has_fuz
+        let pf2 = s.project(ProjectRequest { query: "postgrs", now_ms: .Some(2_000_000i64) })?
+        assert !pf2.hits.is_empty() && pf2.hits[0].claim.slot == "db.primary"
+        // Guard boost: forbid rule outranks normal fact on matching query
+        let pg = s.project(ProjectRequest { query: "staging deploy", now_ms: .Some(2_000_000i64) })?
+        assert !pg.hits.is_empty() && pg.hits[0].claim.slot == "deploy.guard"
+        // MMR slot-template diversity: 6 nodes + 1 policy; at most 2 nodes before policy appears
+        for i in 1u64..=6u64 {
+            let _ = s.claim(ClaimRequest { slot: "mmr.cluster.node.$i", payload: .Fact { value: "zetta worker $i", value_type: .Text, cardinality: .Single }, now_ms: .Some(1_000_000i64) })?
+        }
+        let _ = s.claim(ClaimRequest { slot: "mmr.policy.auth", payload: .Fact { value: "zetta auth policy", value_type: .Text, cardinality: .Single }, now_ms: .Some(1_000_000i64) })?
+        let pm = s.project(ProjectRequest { query: "zetta", limit: 4u64, now_ms: .Some(2_000_000i64) })?
+        let has_pol = for h in pm.hits { if h.claim.slot == "mmr.policy.auth" { break true } } else { false }
+        assert has_pol
+        // Recency cue: newer claim outranks older equal-match claim
+        let _ = s.claim(ClaimRequest { slot: "rel.old", payload: .Fact { value: "quasar release note", value_type: .Text, cardinality: .Single }, now_ms: .Some(1_000_000_000i64) })?
+        let _ = s.claim(ClaimRequest { slot: "rel.new", payload: .Fact { value: "quasar release note", value_type: .Text, cardinality: .Single }, now_ms: .Some(10_000_000_000i64) })?
+        let pr = s.project(ProjectRequest { query: "latest quasar release", now_ms: .Some(10_000_100_000i64) })?
+        assert pr.hits.len() >= 2u64 && pr.hits[0].claim.slot == "rel.new"
+        // CRDT-invariant tie-breaking across opposite ingestion orders
+        let sa = Store.open("/w2-crdt-a", StoreConfig {})?
+        defer Store.close(move sa)
+        let sb = Store.open("/w2-crdt-b", StoreConfig {})?
+        defer Store.close(move sb)
+        let r_x = ClaimRequest { slot: "tie.alpha", payload: .Fact { value: "omega signal", value_type: .Text, cardinality: .Single }, now_ms: .Some(5_000i64) }
+        let r_y = ClaimRequest { slot: "tie.beta", payload: .Fact { value: "omega signal", value_type: .Text, cardinality: .Single }, now_ms: .Some(5_000i64) }
+        let _ = sa.claim(r_x)?; let _ = sa.claim(r_y)?
+        let _ = sb.claim(r_y)?; let _ = sb.claim(r_x)?
+        let pa = sa.project(ProjectRequest { query: "omega signal", now_ms: .Some(6_000i64) })?
+        let pb = sb.project(ProjectRequest { query: "omega signal", now_ms: .Some(6_000i64) })?
+        assert pa.frontier_hash == pb.frontier_hash && pa.hits.len() == 2u64 && pb.hits.len() == 2u64
+        assert pa.hits[0].claim.id == pb.hits[0].claim.id && pa.hits[1].claim.id == pb.hits[1].claim.id
+    }
+}
+
+test "Wave2-P1 unified scope-lattice shadowing (cases 5a, 5b, 5c)" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let sc_repo = norma_core.Scope { repo: .Some("alpha") }
+        // Case 5a: global Contested + child Active -> child Active wins, global conflict suppressed
+        let s1 = Store.open("/w2-sc5a", StoreConfig {})?
+        defer Store.close(move s1)
+        let _ = s1.claim(ClaimRequest { slot: "db.engine", payload: .Fact { value: "sqlite", value_type: .Text, cardinality: .Single }, session: "s1", now_ms: .Some(1_000i64) })?
+        let _ = s1.claim(ClaimRequest { slot: "db.engine", payload: .Fact { value: "postgres", value_type: .Text, cardinality: .Single }, session: "s2", now_ms: .Some(1_100i64) })?
+        let _ = s1.claim(ClaimRequest { scope: sc_repo.clone(), slot: "db.engine", payload: .Fact { value: "duckdb", value_type: .Text, cardinality: .Single }, session: "s3", now_ms: .Some(1_200i64) })?
+        let p_g = s1.project(ProjectRequest { query: "db.engine", now_ms: .Some(2_000i64) })?
+        assert p_g.conflicts.len() == 1u64
+        let p_r = s1.project(ProjectRequest { target_scope: sc_repo.clone(), query: "db.engine", now_ms: .Some(2_000i64) })?
+        assert p_r.conflicts.is_empty() && std.text.contains(p_r.full_text, "duckdb")
+        // Case 5b: global Active + child Contested -> global Active suppressed, child Contested surfaced
+        let s2 = Store.open("/w2-sc5b", StoreConfig {})?
+        defer Store.close(move s2)
+        let _ = s2.claim(ClaimRequest { slot: "db.engine", payload: .Fact { value: "sqlite_global", value_type: .Text, cardinality: .Single }, session: "s1", now_ms: .Some(1_000i64) })?
+        let _ = s2.claim(ClaimRequest { scope: sc_repo.clone(), slot: "db.engine", payload: .Fact { value: "mysql_r", value_type: .Text, cardinality: .Single }, session: "s2", now_ms: .Some(1_100i64) })?
+        let _ = s2.claim(ClaimRequest { scope: sc_repo.clone(), slot: "db.engine", payload: .Fact { value: "pg_r", value_type: .Text, cardinality: .Single }, session: "s3", now_ms: .Some(1_200i64) })?
+        let p2_r = s2.project(ProjectRequest { target_scope: sc_repo.clone(), query: "db.engine", now_ms: .Some(2_000i64) })?
+        assert p2_r.conflicts.len() == 1u64 && !std.text.contains(p2_r.full_text, "sqlite_global")
+        // Case 5c: global Active + child Retracted -> global Active hidden at child scope, visible at global scope
+        let s3 = Store.open("/w2-sc5c", StoreConfig {})?
+        defer Store.close(move s3)
+        let _ = s3.claim(ClaimRequest { slot: "db.engine", payload: .Fact { value: "sqlite_parent", value_type: .Text, cardinality: .Single }, session: "s1", now_ms: .Some(1_000i64) })?
+        let _ = s3.claim(ClaimRequest { scope: sc_repo.clone(), slot: "db.engine", payload: .Retract { reason: "not used in alpha" }, session: "s2", now_ms: .Some(1_100i64) })?
+        let p3_r = s3.project(ProjectRequest { target_scope: sc_repo.clone(), query: "db.engine", now_ms: .Some(2_000i64) })?
+        assert p3_r.hits.is_empty() && !std.text.contains(p3_r.full_text, "sqlite_parent")
+        let p3_g = s3.project(ProjectRequest { query: "db.engine", now_ms: .Some(2_000i64) })?
+        assert !p3_g.hits.is_empty() && std.text.contains(p3_g.full_text, "sqlite_parent")
+    }
+}
+
+test "Wave2-P0 active-tip-only anchors, RegionDigest, confine_workspace_dir, and read_regular_file_safe" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir_mode("/w2-ws", 0o700u32)?
+        std.sys.Fs.create_dir_mode("/w2-ws/sub", 0o700u32)?
+        std.sys.Fs.create_dir_mode("/w2-out", 0o700u32)?
+        std.sys.Fs.write("/w2-ws/old.txt", b"old\n".to_vec())?
+        std.sys.Fs.write("/w2-ws/cur.txt", b"cur\n".to_vec())?
+        std.sys.Fs.write("/w2-ws/cfg.txt", b"header=1\n# BEGIN_AUTH\nmode=mtls\n# END_AUTH\nfooter=1\n".to_vec())?
+        std.sys.Fs.write("/w2-out/leak.txt", b"secret\n".to_vec())?
+        std.sys.Fs.symlink("/w2-out/leak.txt", "/w2-ws/sym.txt")?
+        // confine_workspace_dir + read_regular_file_safe
+        let ok_sub = confine_workspace_dir(.Some("/w2-ws"), .Some("sub"), true)?
+        assert ok_sub == .Some("/w2-ws/sub")
+        let bad_esc = match try confine_workspace_dir(.Some("/w2-ws"), .Some("../w2-out"), true) { .Err(StoreError.PermissionDenied { .. }) => true, _ => false }
+        let bad_req = match try confine_workspace_dir(.None, .None, true) { .Err(StoreError.PermissionDenied { .. }) => true, _ => false }
+        let bad_sym = match try read_regular_file_safe("/w2-ws/sym.txt", 1024u64) { .Err(StoreError.PermissionDenied { .. }) => true, _ => false }
+        assert bad_esc && bad_req && bad_sym
+        let ok_raw = read_regular_file_safe("/w2-ws/cur.txt", 1024u64)?
+        assert ok_raw == b"cur\n".to_vec()
+        // Active-tip-only anchor + RegionDigest
+        let h_old = hash_file_anchor("old.txt", .Some("/w2-ws"))?
+        let h_cur = hash_file_anchor("cur.txt", .Some("/w2-ws"))?
+        let h_reg = hash_region_anchor("cfg.txt", "# BEGIN_AUTH", "# END_AUTH", .Some("/w2-ws"))?
+        let s = Store.open("/w2-anc-store", StoreConfig { lazy_lock: true })?
+        defer Store.close(move s)
+        let r1 = s.claim(ClaimRequest { slot: "app.file", payload: .Fact { value: "v1", value_type: .Text, cardinality: .Single }, anchors: [.FileDigest { path: "old.txt", blake3_hex: h_old }], now_ms: .Some(1_000i64) })?
+        // Warm active_anchors cache while old.txt is active; subsequent supersession must invalidate it
+        let p_warm = s.project(ProjectRequest { query: "app.file", check_anchors: true, workspace_dir: .Some("/w2-ws"), now_ms: .Some(1_500i64) })?
+        assert p_warm.hits.len() == 1u64
+        let _ = s.claim(ClaimRequest { slot: "app.file", payload: .Fact { value: "v2", value_type: .Text, cardinality: .Single }, causes: [r1.claim.id.clone()], anchors: [.FileDigest { path: "cur.txt", blake3_hex: h_cur }], now_ms: .Some(2_000i64) })?
+        let r_auth = s.claim(ClaimRequest { slot: "app.auth", payload: .Fact { value: "mtls", value_type: .Text, cardinality: .Single }, anchors: [.RegionDigest { path: "cfg.txt", start_marker: "# BEGIN_AUTH", end_marker: "# END_AUTH", blake3_hex: h_reg }], now_ms: .Some(2_000i64) })?
+        // Delete superseded old.txt + edit cfg.txt OUTSIDE region -> 0 drifted!
+        std.sys.Fs.remove("/w2-ws/old.txt")?
+        std.sys.Fs.write("/w2-ws/cfg.txt", b"header=999\n# BEGIN_AUTH\nmode=mtls\n# END_AUTH\nfooter=999\n".to_vec())?
+        let i1 = s.inspect(InspectRequest { check_anchors: true, workspace_dir: .Some("/w2-ws"), list_drifted: true, now_ms: .Some(3_000i64) })?
+        assert i1.counts.get_view_str("drifted") == .Some(0u64) && i1.counts.get_view_str("active") == .Some(2u64)
+        // Now edit INSIDE region -> app.auth drifts even with active_anchors cache warm!
+        std.sys.Fs.write("/w2-ws/cfg.txt", b"header=999\n# BEGIN_AUTH\nmode=none\n# END_AUTH\nfooter=999\n".to_vec())?
+        let i2 = s.inspect(InspectRequest { check_anchors: true, workspace_dir: .Some("/w2-ws"), list_drifted: true, now_ms: .Some(4_000i64) })?
+        assert i2.counts.get_view_str("drifted") == .Some(1u64) && i2.drifted.len() == 1u64 && i2.drifted[0].slot == "app.auth"
+        // Reload invalidation: second handle warms active_anchors, writer supersedes drifted app.auth + compacts, reader reloads -> 0 drifted
+        let reader = Store.open("/w2-anc-store", StoreConfig { lazy_lock: true })?
+        defer Store.close(move reader)
+        let ir1 = reader.inspect(InspectRequest { check_anchors: true, workspace_dir: .Some("/w2-ws"), now_ms: .Some(4_000i64) })?
+        assert ir1.counts.get_view_str("drifted") == .Some(1u64)
+        let _ = s.claim(ClaimRequest { slot: "app.auth", payload: .Fact { value: "none", value_type: .Text, cardinality: .Single }, causes: [r_auth.claim.id.clone()], now_ms: .Some(5_000i64) })?
+        let _ = s.compact(false)?
+        reader.sync_from_disk_if_stale()?
+        let ir2 = reader.inspect(InspectRequest { check_anchors: true, workspace_dir: .Some("/w2-ws"), now_ms: .Some(5_500i64) })?
+        assert ir2.counts.get_view_str("drifted") == .Some(0u64) && ir2.counts.get_view_str("active") == .Some(2u64)
+    }
+}
+
+test "Wave2-P2 time-travel as_of_ms, delta projection since_seq, extractive auto-offload, and blob-aware CRDT sync" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/w2-p2-a", StoreConfig {})?
+        defer Store.close(move s)
+        let r1 = s.claim(ClaimRequest { slot: "api.ver", payload: .Fact { value: "v1_old", value_type: .Text, cardinality: .Single }, now_ms: .Some(1_000_000i64) })?
+        let p0 = s.project(ProjectRequest { query: "api.ver", now_ms: .Some(1_500_000i64) })?
+        assert std.text.contains(p0.full_text, "v1_old")
+        let _ = s.claim(ClaimRequest { slot: "api.ver", payload: .Fact { value: "v2_new", value_type: .Text, cardinality: .Single }, causes: [r1.claim.id.clone()], now_ms: .Some(2_000_000i64) })?
+        let _ = s.claim(ClaimRequest { slot: "api.added", payload: .Fact { value: "fresh_val", value_type: .Text, cardinality: .Single }, now_ms: .Some(2_100_000i64) })?
+        // Time-travel as_of_ms
+        let pt = s.project(ProjectRequest { query: "api.ver", as_of_ms: .Some(1_500_000i64), now_ms: .Some(3_000_000i64) })?
+        assert std.text.contains(pt.full_text, "v1_old") && !std.text.contains(pt.full_text, "v2_new")
+        let it = s.inspect(InspectRequest { as_of_ms: .Some(1_500_000i64), now_ms: .Some(3_000_000i64) })?
+        assert it.counts.get_view_str("active") == .Some(1u64)
+        // Delta projection since_seq
+        let pd = s.project(ProjectRequest { since_seq: .Some(p0.head_seq), now_ms: .Some(3_000_000i64) })?
+        assert pd.prefix_unchanged && std.text.contains(pd.delta_since_block, "[DELTA_SINCE")
+        assert std.text.contains(pd.delta_since_block, "v2_new") && std.text.contains(pd.delta_since_block, "fresh_val")
+        let pd_noop = s.project(ProjectRequest { since_seq: .Some(pd.head_seq), now_ms: .Some(3_000_000i64) })?
+        assert std.text.contains(pd_noop.delta_since_block, "unchanged=true")
+        // Auto-offload extractive hint preserves rare tail keyword
+        let big = std.text.Builder.new()
+        for _i in 0u64..80u64 { big.push_str("standard boilerplate text repeated here ") }
+        big.push_str("xyzzyspecial")
+        let rb = s.claim(ClaimRequest { slot: "doc.long", payload: .Fact { value: big.finish(), value_type: .Text, cardinality: .Single }, now_ms: .Some(3_100_000i64) })?
+        assert rb.claim.payload is .Blob { .. }
+        let pb = s.project(ProjectRequest { query: "xyzzyspecial", now_ms: .Some(3_200_000i64) })?
+        assert !pb.hits.is_empty() && pb.hits[0].claim.slot == "doc.long"
+        // Blob-aware CRDT sync via JSONL and sync_from_dir
+        let bm = s.put_blob(PutBlobRequest { hint: "sync-blob", data: b"blob-payload-xyz".to_vec(), now_ms: .Some(3_300_000i64) })?
+        let _ = s.claim(ClaimRequest { slot: "art.ref", payload: .Blob { blob_id: bm.blob_id.clone(), hint: "sync-blob" }, now_ms: .Some(3_400_000i64) })?
+        let er = s.export_jsonl("/w2-sync.jsonl", .None)?
+        assert er.blobs_exported >= 2u64
+        let sb = Store.open("/w2-p2-b", StoreConfig {})?
+        defer Store.close(move sb)
+        let sr1 = sb.sync_from_jsonl("/w2-sync.jsonl")?
+        assert sr1.blobs_synced >= 2u64 && sr1.merged_added == s.all_claims(.None).len()
+        let dr1 = sb.deref(DerefRequest { ids: [bm.blob_id.clone()] })?
+        assert dr1.blobs.len() == 1u64 && dr1.blobs[0].text_utf8 == .Some("blob-payload-xyz")
+        let sc = Store.open("/w2-p2-c", StoreConfig {})?
+        defer Store.close(move sc)
+        let sr2 = sc.sync_from_dir("/w2-p2-a", .None)?
+        assert sr2.blobs_synced >= 2u64 && sr2.merged_added == s.all_claims(.None).len()
+        let dr2 = sc.deref(DerefRequest { ids: [bm.blob_id.clone()] })?
+        assert dr2.blobs.len() == 1u64 && dr2.blobs[0].text_utf8 == .Some("blob-payload-xyz")
+        // 3-hop causal graph chain with ZERO lexical overlap between seed and hop-3
+        let sg = Store.open("/w2-3hop", StoreConfig {})?
+        defer Store.close(move sg)
+        let h0 = sg.claim(ClaimRequest { slot: "alpha.root", payload: .Fact { value: "quartz", value_type: .Text, cardinality: .Single }, now_ms: .Some(1_000i64) })?
+        let h1 = sg.claim(ClaimRequest { slot: "beta.mid", payload: .Fact { value: "cobalt", value_type: .Text, cardinality: .Single }, causes: [h0.claim.id.clone()], now_ms: .Some(2_000i64) })?
+        let h2 = sg.claim(ClaimRequest { slot: "gamma.link", payload: .Fact { value: "xenon", value_type: .Text, cardinality: .Single }, causes: [h1.claim.id.clone()], now_ms: .Some(3_000i64) })?
+        let _ = sg.claim(ClaimRequest { slot: "delta.leaf", payload: .Fact { value: "vermilion", value_type: .Text, cardinality: .Single }, causes: [h2.claim.id.clone()], now_ms: .Some(4_000i64) })?
+        let pg = sg.project(ProjectRequest { query: "quartz", limit: 8u64, now_ms: .Some(5_000i64) })?
+        let reached_hop3 = for hit in pg.hits { if hit.claim.slot == "delta.leaf" { break true } } else { false }
+        assert reached_hop3
+        // Superseding a Drifted tip populates superseded_ids
+        let d0 = sg.claim(ClaimRequest { slot: "lease.item", payload: .Fact { value: "old_lease", value_type: .Text, cardinality: .Single }, anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }], now_ms: .Some(1_000i64) })?
+        let d1 = sg.claim(ClaimRequest { slot: "lease.item", payload: .Fact { value: "renewed_lease", value_type: .Text, cardinality: .Single }, causes: [d0.claim.id.clone()], now_ms: .Some(5_000i64) })?
+        assert d1.superseded_ids.len() == 1u64 && d1.superseded_ids[0] == d0.claim.id
+    }
+}
+
+test "Audit-P0 lazy_lock truncates torn norma.blobs tail before smaller blob write without bricking" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/audit-p0-blobs"
+        let big_data: Vec<u8> = Vec.with_capacity(512u64)
+        for i in 0u64..512u64 { big_data.push(('a' + (i % 26u64).to_u8())) }
+        let b1_id = {
+            let s = Store.open(dir, StoreConfig {})?
+            defer Store.close(move s)
+            let m = s.put_blob(PutBlobRequest { hint: "big-blob", data: big_data.clone(), now_ms: .Some(1_000i64) })?
+            m.blob_id
+        }
+        // Append 128 bytes of non-zero torn-tail garbage (larger than the subsequent small blob frame)
+        let bpath = std.path.join(dir, "norma.blobs")
+        let raw = std.sys.Fs.read(bpath)?
+        let torn = std.bytes.Bytes.with_capacity(raw.len() + 128u64)
+        torn.push_bytes(raw.view_of())
+        torn.push_bytes(BLOB_MAGIC)
+        for _i in 0u64..124u64 { torn.push_byte(0xDEu8) }
+        write_atomic_durable(bpath, torn.view_of(), 0o600u32, .Stable)?
+        // Open with lazy_lock: true, verify doctor sees torn tail, then write a smaller blob
+        let b2_id = {
+            let s = Store.open(dir, StoreConfig { lazy_lock: true })?
+            defer Store.close(move s)
+            assert s.doctor().had_torn_tail
+            let m2 = s.put_blob(PutBlobRequest { hint: "tiny", data: b"small-ok".to_vec(), now_ms: .Some(2_000i64) })?
+            m2.blob_id
+        }
+        // Reopen cold RO: must succeed with zero corruption and both blobs intact!
+        let ro = Store.open_ro(dir)?
+        defer Store.close(move ro)
+        let doc = ro.doctor()
+        assert doc.healthy && !doc.had_torn_tail && doc.total_blobs == 2u64
+        let dr = ro.deref(DerefRequest { ids: [b1_id, b2_id] })?
+        assert dr.blobs.len() == 2u64 && dr.blobs[1].text_utf8 == .Some("small-ok")
+    }
+}
+
+test "Audit-P1-2 ingress redacts and rejects secrets in scope, causes, and anchor metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p_aws = "AKIA"; let aws_canary = "${p_aws}IOSFODNN7EXAMPLE"
+        let p_gh = "ghp_"; let gh_canary = "${p_gh}abcdefghijklmnopqrstuvwxyz1234567890"
+        let s = Store.open("/audit-p1-redact", StoreConfig { redact_mode: .Redact })?
+        defer Store.close(move s)
+        let r = s.claim(ClaimRequest {
+            scope: norma_core.Scope { workspace: .Some("ws-$aws_canary") },
+            slot: "meta.test",
+            payload: .Fact { value: "clean value", value_type: .Text, cardinality: .Single },
+            causes: [gh_canary.clone()],
+            anchors: [.RegionDigest { path: "cfg.txt", start_marker: "M-$aws_canary", end_marker: "END", blake3_hex: "0000" }],
+            now_ms: .Some(1_000i64),
+        })?
+        assert r.redact_hits.len() >= 3u64
+        let ws_val = r.claim.scope.workspace ?? ""
+        assert !std.text.contains(ws_val, aws_canary) && std.text.contains(ws_val, "REDACTED")
+        assert r.claim.causes.len() == 1u64 && !std.text.contains(r.claim.causes[0], gh_canary)
+        let log_raw = std.text.from_utf8_lossy(std.sys.Fs.read("/audit-p1-redact/norma.log")?.view_of())
+        assert !std.text.contains(log_raw, aws_canary) && !std.text.contains(log_raw, gh_canary)
+        // StrictReject rejects metadata secrets without writing
+        let sr = Store.open("/audit-p1-strict", StoreConfig { redact_mode: .StrictReject })?
+        defer Store.close(move sr)
+        let rej_ws = match try sr.claim(ClaimRequest {
+            scope: norma_core.Scope { workspace: .Some(aws_canary.clone()) },
+            slot: "meta.strict",
+            payload: .Fact { value: "ok", value_type: .Text, cardinality: .Single },
+            now_ms: .Some(1_000i64),
+        }) { .Err(StoreError.SecretRejected { .. }) => true, _ => false }
+        let rej_cause = match try sr.claim(ClaimRequest {
+            slot: "meta.strict2",
+            payload: .Fact { value: "ok", value_type: .Text, cardinality: .Single },
+            causes: [gh_canary.clone()],
+            now_ms: .Some(1_000i64),
+        }) { .Err(StoreError.SecretRejected { .. }) => true, _ => false }
+        assert rej_ws && rej_cause && sr.head_seq() == 0u64
+    }
+}
+
+
+

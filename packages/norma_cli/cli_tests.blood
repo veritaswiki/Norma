@@ -317,3 +317,141 @@ test "v2 CLI dry-run/verify-only create zero files on empty dir and blob redacts
         assert !std.text.contains(std.json.Value.encode(dr), aws)
     }
 }
+
+test "v2.1 CLI subcommand --help issues zero writes (non-destructive admin bench/compact --help)" {
+    let spy = std.sync.Shared.new_mutex(WriteCountState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { std.sys.MemFs, WriteSpyFs(spy), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let help_cmds: Vec<Vec<str>> = [
+            ["--data-dir", "/never-created", "admin", "bench", "--help"],
+            ["--data-dir", "/never-created", "admin", "compact", "--help"],
+            ["--data-dir", "/never-created", "admin", "export", "--help"],
+            ["--data-dir", "/never-created", "admin", "import", "--help"],
+            ["--data-dir", "/never-created", "admin", "sync", "--help"],
+            ["--data-dir", "/never-created", "admin", "--help"],
+            ["--data-dir", "/never-created", "claim", "--help"],
+            ["--data-dir", "/never-created", "project", "--help"],
+            ["--data-dir", "/never-created", "deref", "--help"],
+            ["--data-dir", "/never-created", "inspect", "--help"],
+            ["--data-dir", "/never-created", "mcp", "--help"],
+        ]
+        for args in help_cmds {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_cli_args(args) == EXIT_OK
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert std.text.contains(out, "Usage: norma")
+        }
+        assert spy.with { m => m.with { mut s => s.writes } } == 0u64
+        assert !std.sys.Fs.exists("/never-created")?
+    }
+}
+
+test "v2.1 CLI multi-word query, --since-seq, --region-start/--region-end, --as-of-ms, blob dir sync, and mcp flags" {
+    let spy = std.sync.Shared.new_mutex(WriteCountState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { std.sys.MemFs, WriteSpyFs(spy), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cli-ws")?
+        std.sys.Fs.write("/cli-ws/pool.conf", std.bytes.of_str("# start\nPOOL_MAX = 128\n# tail\n"))?
+
+        // Claim with --region-start + --workspace-dir
+        let _ = assert_cli_ok_json([
+            "--data-dir", "/cli-v21", "--json", "claim",
+            "--slot", "redis.pool.limit", "--value", "128",
+            "--anchor-file", "pool.conf", "--region-start", "POOL_MAX", "--workspace-dir", "/cli-ws",
+        ])?
+
+        // Multi-word positional query (unquoted words joined with space)
+        let mp = assert_cli_ok_json([
+            "--data-dir", "/cli-v21", "--json", "project", "redis", "pool", "limit",
+            "--check-anchors", "--workspace-dir", "/cli-ws",
+        ])?
+        let mp_ft = match mp.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+        assert std.text.contains(mp_ft, "128")
+        let .Some(seq1_v) = mp.get_view("head_seq") else { assert false; return }
+        let .Some(seq1) = seq1_v.as_u64() else { assert false; return }
+
+        // Appending unrelated line outside region keeps claim active; editing inside region drifts it!
+        std.sys.Fs.write("/cli-ws/pool.conf", std.bytes.of_str("# start\nPOOL_MAX = 128\n# tail\n# extra\n"))?
+        let mp2 = assert_cli_ok_json([
+            "--data-dir", "/cli-v21", "--json", "project", "redis", "pool",
+            "--check-anchors", "--workspace-dir", "/cli-ws",
+        ])?
+        assert std.text.contains(match mp2.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }, "128")
+
+        std.sys.Fs.write("/cli-ws/pool.conf", std.bytes.of_str("# start\nPOOL_MAX = 256\n# tail\n"))?
+        let mp3 = assert_cli_ok_json([
+            "--data-dir", "/cli-v21", "--json", "project", "redis", "pool",
+            "--check-anchors", "--workspace-dir", "/cli-ws",
+        ])?
+        assert !std.text.contains(match mp3.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }, "= 128")
+
+        // --since-seq delta projection
+        let _ = assert_cli_ok_json([
+            "--data-dir", "/cli-v21", "--json", "claim", "--slot", "redis.timeout", "--value", "5s",
+        ])?
+        let dp = assert_cli_ok_json([
+            "--data-dir", "/cli-v21", "--json", "project", "--since-seq", "$seq1", "redis", "timeout",
+        ])?
+        let dp_ft = match dp.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+        assert std.text.contains(dp_ft, "[DELTA_SINCE")
+        assert std.text.contains(dp_ft, "5s")
+
+        // --as-of-ms true point-in-time causal time travel (project + inspect)
+        {
+            let tst = norma_store.Store.open("/cli-time", norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move tst)
+            let tc1 = tst.claim(norma_store.ClaimRequest {
+                space: "default", slot: "db.ver", payload: .Fact { value: "pg15", value_type: .Text, cardinality: .Single },
+                now_ms: .Some(1_000i64),
+            })?
+            let _tc2 = tst.claim(norma_store.ClaimRequest {
+                space: "default", slot: "db.ver", payload: .Fact { value: "pg16", value_type: .Text, cardinality: .Single },
+                causes: [tc1.claim.id.clone()], now_ms: .Some(5_000i64),
+            })?
+        }
+
+        let tp = assert_cli_ok_json(["--data-dir", "/cli-time", "--json", "project", "--as-of-ms", "2000", "db", "ver"])?
+        let tp_ft = match tp.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+        assert std.text.contains(tp_ft, "pg15") && !std.text.contains(tp_ft, "pg16")
+        let ti = assert_cli_ok_json(["--data-dir", "/cli-time", "--json", "inspect", "--slot", "db.ver", "--as-of-ms", "2000"])?
+        let .Some(ti_h) = ti.get_view("history") else { assert false; return }
+        assert ti_h.len() == 1u64
+
+        // admin sync <dir> transfers referenced blobs (blobs_synced >= 1 + deref succeeds in dst!)
+        let b_src = assert_cli_ok_json([
+            "--data-dir", "/sync-src", "--json", "claim", "--kind=blob",
+            "--slot=doc.arch", "--blob-data=architecture-blob-body-42", "--hint=arch",
+        ])?
+        let .Some(bc) = b_src.get_view("claim") else { assert false; return }
+        let .Some(b_arr) = bc.get_view("blobs") else { assert false; return }
+        let .Some(bid_v) = b_arr.at_view(0u64) else { assert false; return }
+        let .Some(bid) = bid_v.as_str() else { assert false; return }
+
+        let _ = assert_cli_ok_json(["--data-dir", "/sync-dst", "--json", "claim", "--slot=local.k", "--value=v"])?
+        let srep = assert_cli_ok_json(["--data-dir", "/sync-dst", "--json", "admin", "sync", "/sync-src"])?
+        let .Some(bs_v) = srep.get_view("blobs_synced") else { assert false; return }
+        assert bs_v.as_u64() == .Some(1u64)
+        let bderef = assert_cli_ok_json(["--data-dir", "/sync-dst", "--json", "deref", bid])?
+        assert std.text.contains(std.json.Value.encode(bderef), "architecture-blob-body-42")
+
+        // --blob-file rejects intermediate directory symlinks
+        std.sys.Fs.make_dir_all("/outside-blob")?
+        std.sys.Fs.write("/outside-blob/s.txt", std.bytes.of_str("outside"))?
+        std.sys.Fs.symlink("/outside-blob", "/cli-ws/symdir")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args([
+            "--data-dir", "/cli-v21", "claim", "--kind=blob", "--slot=bad.blob",
+            "--blob-file", "/cli-ws/symdir/s.txt", "--hint=x",
+        ]) == EXIT_ERROR
+
+        // mcp --read-only --workspace-dir issues ZERO writes!
+        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"query\":\"db ver\"}}}\n")
+        assert run_cli_args(["--data-dir", "/cli-time", "mcp", "--read-only", "--workspace-dir", "/cli-ws"]) == EXIT_OK
+        let mcp_out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(mcp_out, "pg16")
+        assert spy.with { m => m.with { mut s => s.writes } } == 0u64
+    }
+}
+

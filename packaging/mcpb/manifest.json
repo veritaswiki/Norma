@@ -2,13 +2,13 @@
   "manifest_version": "0.3",
   "name": "norma",
   "display_name": "Norma",
-  "version": "0.4.4",
+  "version": "2.0.0",
   "author": {
     "name": "Shaofei Yang",
     "url": "https://github.com/veritaswiki"
   },
   "description": "Local memory for AI agents with evidence, explicit updates and conflict detection.",
-  "long_description": "Native Rust stdio MCP server for Linux x86-64 with glibc 2.39+ and libgcc_s. Choose a dedicated private directory for this client. Start with synthetic data and back up closed stores before upgrading.",
+  "long_description": "Native pure-Blood stdio MCP server for Linux x86-64 with glibc 2.34+. Choose a dedicated private directory for this client. Start with synthetic data and back up closed stores before upgrading.",
   "license": "Apache-2.0",
   "homepage": "https://norma.wiki",
   "repository": {
@@ -33,12 +33,9 @@
     }
   },
   "tools": [
-    { "name": "mem_compile", "description": "Compile context within a token budget." },
-    { "name": "mem_deref", "description": "Read an atom or blob by handle." },
-    { "name": "mem_assert", "description": "Record or supersede a fact with evidence." },
-    { "name": "mem_blob_put", "description": "Store a blob and return its handle." },
-    { "name": "mem_transition", "description": "Change the lifecycle of a fact." },
-    { "name": "mem_feedback", "description": "Record feedback on a compiled frame." },
-    { "name": "mem_status", "description": "Inspect the state of a memory space." }
+    { "name": "mem_claim", "description": "Append or supersede a causal claim, rule, procedure, blob, or retraction." },
+    { "name": "mem_project", "description": "Project budgeted KV-cached or delta context from a memory space." },
+    { "name": "mem_deref", "description": "Read bounded claim or blob payloads and causal provenance by handle." },
+    { "name": "mem_inspect", "description": "Inspect space counts, conflicts, drifted anchors, and store health." }
   ]
 }

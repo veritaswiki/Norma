@@ -27,6 +27,26 @@ priv fn zero_alloc_cn_id(bs: [u8]) -> bool {
     is_valid_cn_id_bytes(bs, 0u64, bs.len())
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_edit1(a: str, b: str) -> bool {
+    is_edit1(a, b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_safe_handle(s: str) -> bool {
+    is_safe_handle_token(s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_digit_mask(bs: [u8]) -> u64 {
+    digit_rule_mask(bs)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_trigger_mask(bs: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    trigger_mask_for_slice(bs, lo, hi)
+}
+
 priv fn mk_fact_claim(
     seq: u64, slot: str, val: str, trust: Trust, session: str,
     causes: Vec<str>, anchors: Vec<Anchor>, created_ms: i64,
@@ -334,9 +354,9 @@ test "v2 Redactor 28+ canary classes, StrictReject, idempotence, and 0% benign F
 }
 
 test "v2 Concepts bilingual EN-ZH equivalence, trigrams, distractor silence, and ISO dates" {
-    assert concept_count() == 160u64
+    assert concept_count() == 184u64
     let pairs: Vec<(str, str, str)> = [
-        ("gateway.timeout", "How long before the front door gives up?", "网关超时时间"),
+        ("gateway.timeout", "How long before the reverse proxy gives up?", "网关超时时间"),
         ("build.artifact_retention", "How long are compiled outputs kept?", "编译产物保留多久"),
         ("db.replica_region", "Where is the standby copy located?", "备库在哪个区域"),
         ("ci.runner_concurrency", "how many jobs run at the same time?", "并发运行器上限"),
@@ -346,7 +366,7 @@ test "v2 Concepts bilingual EN-ZH equivalence, trigrams, distractor silence, and
         ("deploy.approval_gate", "who signs off before shipping to prod?", "上线发布审批"),
         ("payments.retry_policy", "what happens when a charge fails?", "支付失败重试"),
         ("metrics.sampling_rate", "how often are telemetry measurements collected?", "监控指标采样频率"),
-        ("auth.session_expiry", "when do signed in users log in again?", "登录会话有效期"),
+        ("auth.session_expiry", "when do signed in users authenticate again?", "登录会话有效期"),
         ("db.backup_schedule", "database snapshot recovery cadence", "数据库定时备份"),
     ]
     for row in pairs {
@@ -438,6 +458,313 @@ test "v2 zero-alloc @budget hot-path gates" {
     assert zero_alloc_cn_id(b"11010519491231002X")
     assert !zero_alloc_cn_id(b"110105194912310021")
     assert zero_alloc_entropy(b"q9Lm4Vx8Kp2Zr7Nw5Ht1Jc6Yb0Fd3Qs") >= 3.8f64
+    assert zero_alloc_is_edit1("grcp", "grpc")
+    assert zero_alloc_is_edit1("postgrs", "postgres")
+    assert !zero_alloc_is_edit1("abcd", "dcba")
+    assert zero_alloc_safe_handle("@claim:c3:4f49892f")
+    assert zero_alloc_safe_handle("@blob:b3:0123456789abcdef")
+    assert zero_alloc_safe_handle("b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !zero_alloc_safe_handle("@secret:prod_key")
+    assert zero_alloc_digit_mask(b"550e8400-e29b-41d4-a716-446655440000") == 0u64
+    assert zero_alloc_digit_mask(b"123-45-6789") == (1u64 << 28u64)
+    let (tm, _) = zero_alloc_trigger_mask(b"@secret:abc", 0u64, 1u64)
+    assert tm == (1u64 << 0u64)
+}
+
+test "v2.1 Anchor RegionDigest, hash_region_bytes, anchor helpers, and drift self-heal" {
+    let base_src = "header line 1\nconst MAX_RETRIES = 3;  \t\r\nconst TIMEOUT = 30;\n// end_cfg\nfooter\n"
+    let expanded_src = "// extra top comment\n"
+    expanded_src.push(base_src)
+    expanded_src.push("// line 501 unrelated comment\n// line 502 unrelated comment\n")
+
+    let h_single_1 = hash_region_bytes(std.bytes.of_str(base_src), "MAX_RETRIES", "")
+    let h_single_2 = hash_region_bytes(std.bytes.of_str(expanded_src), "MAX_RETRIES", "")
+    assert h_single_1.is_some() && h_single_1 == h_single_2
+
+    let h_span_1 = hash_region_bytes(std.bytes.of_str(base_src), "re:^const\\s+MAX_RETRIES", "end_cfg")
+    let h_span_2 = hash_region_bytes(std.bytes.of_str(expanded_src), "re:^const\\s+MAX_RETRIES", "end_cfg")
+    assert h_span_1.is_some() && h_span_1 == h_span_2
+
+    let mutated_src = "header line 1\nconst MAX_RETRIES = 5;\nconst TIMEOUT = 30;\n// end_cfg\nfooter\n"
+    let h_mut = hash_region_bytes(std.bytes.of_str(mutated_src), "re:^const\\s+MAX_RETRIES", "end_cfg")
+    assert h_mut.is_some() && h_mut != h_span_1
+
+    assert hash_region_bytes(std.bytes.of_str(base_src), "", "").is_none()
+    assert hash_region_bytes(std.bytes.of_str(base_src), "MISSING", "").is_none()
+    assert hash_region_bytes(std.bytes.of_str(base_src), "MAX_RETRIES", "MISSING_END").is_none()
+    assert hash_region_bytes(std.bytes.of_str(base_src), "re:[unclosed", "").is_none()
+    assert hash_region_bytes([0xFFu8, 0xFEu8], "x", "").is_none()
+
+    let .Some(dig) = h_span_1 else { assert false; return }
+    let ra = Anchor.RegionDigest { path: "src/cfg.rs", start_marker: "MAX_RETRIES", end_marker: "end_cfg", blake3_hex: dig.clone() }
+    let fa = Anchor.FileDigest { path: "src/cfg.rs", blake3_hex: "abcd" }
+    let la = Anchor.LeaseUntilMs { unix_ms: 999i64 }
+    assert anchor_path(ra) == .Some("src/cfg.rs") && anchor_path(fa) == .Some("src/cfg.rs") && anchor_path(la).is_none()
+    let .Some(rkey) = anchor_check_key(ra) else { assert false; return }
+    assert rkey.starts_with("r:src/cfg.rs\x00")
+    assert anchor_check_key(fa) == .Some("src/cfg.rs\x00abcd")
+    assert anchor_check_key(la).is_none()
+
+    let c = mk_fact_claim(1u64, "cfg.retries", "3", .Verified, "s1", [], [ra], 100i64)
+    let shown = std.text.show(c)
+    assert !shown.contains("src/cfg.rs") && !shown.contains("MAX_RETRIES")
+    assert std.json.decode<Claim>(std.json.encode(c))? == c
+
+    let intact_ok: Map<str, bool> = Map.new(); intact_ok.insert(rkey.clone(), true)
+    let f_ok = fold_space("default", [c.clone()], RealityCheck { now_ms: 200i64, check_files: true, intact_files: intact_ok })
+    assert f_ok.status_by_id.get_cloned_str(c.id) == .Some(.Active)
+
+    let intact_bad: Map<str, bool> = Map.new(); intact_bad.insert(rkey, false)
+    let f_bad = fold_space("default", [c.clone()], RealityCheck { now_ms: 200i64, check_files: true, intact_files: intact_bad })
+    assert f_bad.status_by_id.get_cloned_str(c.id) == .Some(.Drifted) && f_bad.drifted_ids.contains_str(c.id)
+}
+
+test "v2.1 DAG point-in-time as_of_ms time travel and Anc_E0 hygiene" {
+    let v1 = mk_fact_claim(1u64, "svc.port", "8080", .Verified, "s1", [], [], 100i64)
+    let v2 = mk_fact_claim(2u64, "svc.port", "9090", .Verified, "s1", [v1.id.clone()], [], 200i64)
+    let v3 = mk_fact_claim(3u64, "svc.port", "9443", .Verified, "s1", [v2.id.clone()], [], 300i64)
+    let all: Vec<Claim> = [v1.clone(), v2.clone(), v3.clone()]
+
+    let f0 = fold_space("default", all.view_of(), RealityCheck { now_ms: 50i64, as_of_ms: .Some(50i64) })
+    assert f0.claims_by_id.is_empty() && f0.head_seq == 0u64
+
+    let f1 = fold_space("default", all.view_of(), RealityCheck { now_ms: 150i64, as_of_ms: .Some(150i64) })
+    assert f1.head_seq == 1u64 && f1.status_by_id.get_cloned_str(v1.id) == .Some(.Active) && !f1.claims_by_id.contains_str(v2.id)
+
+    let f2 = fold_space("default", all.view_of(), RealityCheck { now_ms: 250i64, as_of_ms: .Some(250i64) })
+    assert f2.head_seq == 2u64 && f2.status_by_id.get_cloned_str(v1.id) == .Some(.Historical)
+    assert f2.status_by_id.get_cloned_str(v2.id) == .Some(.Active) && !f2.claims_by_id.contains_str(v3.id)
+
+    // Case-insensitive session self-corroboration must stay Tentative
+    let s_upper = mk_fact_claim(10u64, "pool.mode", "transaction", .Hypothesis, "Agent1", [], [], 100i64)
+    let s_lower = mk_fact_claim(11u64, "pool.mode", "transaction", .Hypothesis, " agent1 ", [], [], 110i64)
+    let f_self = fold_space("default", [s_upper.clone(), s_lower.clone()], RealityCheck { now_ms: 200i64 })
+    assert f_self.status_by_id.get_cloned_str(s_upper.id) == .Some(.Tentative)
+    assert f_self.corroborated_ids.is_empty()
+
+    // Whitespace-normalized disjoint sessions corroborate to Active + effective E1 (no Contested, no double emit)
+    let w1 = mk_fact_claim(12u64, "pool.driver", "use-pgbouncer ", .Hypothesis, "AgentA", [], [], 100i64)
+    let w2 = mk_fact_claim(13u64, "pool.driver", "use-pgbouncer", .Hypothesis, "AgentB", [], [], 110i64)
+    let f_ws = fold_space("default", [w1.clone(), w2.clone()], RealityCheck { now_ms: 200i64 })
+    assert f_ws.status_by_id.get_cloned_str(w1.id) == .Some(.Active) && f_ws.status_by_id.get_cloned_str(w2.id) == .Some(.Active)
+    assert f_ws.corroborated_ids.contains_str(w1.id) && f_ws.corroborated_ids.contains_str(w2.id)
+    assert effective_trust(w1, true) == .Corroborated && effective_trust(w1, false) == .Hypothesis
+
+    let p = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 13u64, budget_tokens: 512u32,
+        corroborated_ids: f_ws.corroborated_ids.clone(), truth_table: [w1, w2],
+    })?
+    assert p.emitted_claim_ids.len() == 1u64
+    assert p.prefix_block.contains(" E1]") && !p.prefix_block.contains(" E0]")
+}
+
+test "v2.1 Exact poset scope-lattice shadowing (5a, 5b, 5c, drifted, and incomparable siblings)" {
+    let g = Scope.global()
+    let child = Scope { workspace: .Some("w1"), repo: .Some("r1") }
+    let w_only = Scope { workspace: .Some("w1") }
+    let r_only = Scope { repo: .Some("r1") }
+
+    // Incomparable siblings both win under w1/r1
+    let inc_winners = resolve_winning_scopes([
+        SlotScopeEntry { slot: "k", scope: g.clone(), kind: .Active },
+        SlotScopeEntry { slot: "k", scope: w_only.clone(), kind: .Active },
+        SlotScopeEntry { slot: "k", scope: r_only.clone(), kind: .Active },
+    ], child)
+    assert !scope_is_winner(inc_winners, "k", g)
+    assert scope_is_winner(inc_winners, "k", w_only) && scope_is_winner(inc_winners, "k", r_only)
+
+    // 5a: Parent Contested + Child Active -> Child Active wins, Parent Contested suppressed
+    let p_t1 = mk_scoped_fact(1u64, g, "db.engine", "pg15-a", .Single, .Verified, "s1", [], [], 100i64)
+    let p_t2 = mk_scoped_fact(2u64, g, "db.engine", "pg15-b", .Single, .Verified, "s2", [], [], 110i64)
+    let p_notice = ContestedNotice { slot: "db.engine", conflict_id: compute_conflict_id("db.engine", [p_t1.id.clone(), p_t2.id.clone()]), count: 2u64, tips: [p_t1, p_t2] }
+    let c_active = mk_scoped_fact(3u64, child, "db.engine", "pg16-patched", .Single, .Verified, "s3", [], [], 200i64)
+    let ctx_5a = project(ProjectInput {
+        space: "default", target_scope: child.clone(), head_seq: 3u64, budget_tokens: 512u32,
+        truth_table: [c_active.clone()], contested: [p_notice],
+    })?
+    assert ctx_5a.prefix_block.contains("pg16-patched") && !ctx_5a.delta_block.contains("!CONFLICT")
+
+    // 5b: Parent Active + Child Contested -> Parent Active excluded from [ACTIVE_TRUTHS], Child Contested shown
+    let p_active = mk_scoped_fact(4u64, g, "db.engine", "pg15-global", .Single, .Verified, "s1", [], [], 100i64)
+    let c_t1 = mk_scoped_fact(5u64, child, "db.engine", "pg16-x", .Single, .Verified, "s2", [], [], 200i64)
+    let c_t2 = mk_scoped_fact(6u64, child, "db.engine", "pg16-y", .Single, .Verified, "s3", [], [], 210i64)
+    let c_notice = ContestedNotice { slot: "db.engine", conflict_id: compute_conflict_id("db.engine", [c_t1.id.clone(), c_t2.id.clone()]), count: 2u64, tips: [c_t1, c_t2] }
+    let ctx_5b = project(ProjectInput {
+        space: "default", target_scope: child.clone(), head_seq: 6u64, budget_tokens: 512u32,
+        truth_table: [p_active.clone()], contested: [c_notice],
+        ranked_delta: [RankedClaim { claim: p_active.clone(), score_milli: 1000u64, channels: ["lex"], blobs: [] }],
+    })?
+    assert !ctx_5b.full_text.contains("pg15-global") && ctx_5b.delta_block.contains("!CONFLICT slot=db.engine")
+
+    // 5c: Parent Active + Child Retracted -> Parent Active excluded from prefix and delta
+    let ctx_5c = project(ProjectInput {
+        space: "default", target_scope: child.clone(), head_seq: 7u64, budget_tokens: 512u32,
+        truth_table: [p_active.clone()],
+        ranked_delta: [RankedClaim { claim: p_active.clone(), score_milli: 1000u64, channels: ["lex"], blobs: [] }],
+        shadowed_slots: [SlotScopeEntry { slot: "db.engine", scope: child.clone(), kind: .Retracted }],
+    })?
+    assert !ctx_5c.full_text.contains("pg15-global")
+
+    // Child Drifted also shadows Parent Active
+    let ctx_5d = project(ProjectInput {
+        space: "default", target_scope: child, head_seq: 8u64, budget_tokens: 512u32,
+        truth_table: [p_active],
+        shadowed_slots: [SlotScopeEntry { slot: "db.engine", scope: Scope { workspace: .Some("w1"), repo: .Some("r1") }, kind: .Drifted }],
+    })?
+    assert !ctx_5d.full_text.contains("pg15-global")
+}
+
+test "v2.1 Projector has_extra KV invariance, re-emission fix, compile_prefix, and since_seq deltas" {
+    let truths: Vec<Claim> = []
+    for i in 0u64..18u64 {
+        truths.push(mk_fact_claim(i + 1u64, "svc.k$i", "value_payload_for_slot_$i", .Verified, "s1", [], [], (100u64 + i).to_i64()))
+    }
+    let extra = mk_fact_claim(19u64, "zeta.extra", "only_in_delta", .Verified, "s1", [], [], 200i64)
+
+    // has_extra invariance: 0 extra hits vs non-empty extra hits produce IDENTICAL prefix_hash & prefix_block
+    let p_empty = project(ProjectInput { space: "default", target_scope: Scope.global(), head_seq: 18u64, budget_tokens: 512u32, truth_table: truths.clone() })?
+    let p_extra = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 19u64, budget_tokens: 512u32,
+        truth_table: truths.clone(),
+        ranked_delta: [RankedClaim { claim: extra.clone(), score_milli: 1000u64, channels: ["lex"], blobs: [] }],
+    })?
+    assert p_empty.prefix_hash == p_extra.prefix_hash && p_empty.prefix_block == p_extra.prefix_block
+    assert estimate_tokens(p_empty.full_text) == p_empty.tokens_used && estimate_tokens(p_extra.full_text) == p_extra.tokens_used
+
+    // Prefix re-emission fix: prefix_unchanged=true must NOT re-emit already-cached prefix claim in [SCOPED_DELTA]
+    let p_hit = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 19u64, budget_tokens: 512u32,
+        known_prefix_hash: .Some(p_empty.prefix_hash.clone()),
+        truth_table: truths.clone(),
+        ranked_delta: [
+            RankedClaim { claim: truths[0].clone(), score_milli: 2000u64, channels: ["lex"], blobs: [] },
+            RankedClaim { claim: extra.clone(), score_milli: 1000u64, channels: ["lex"], blobs: [] },
+        ],
+    })?
+    assert p_hit.prefix_unchanged && p_hit.prefix_block.is_empty()
+    assert !p_hit.delta_block.contains("value_payload_for_slot_0") && p_hit.delta_block.contains("only_in_delta")
+    assert estimate_tokens(p_hit.full_text) == p_hit.tokens_used
+
+    // Precompiled prefix fast-path matches uncached compile byte-for-byte
+    let cp = compile_prefix(truths.view_of(), Scope.global(), 512u32, [], Set.new())
+    let p_pre = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 19u64, budget_tokens: 512u32,
+        precompiled_prefix: .Some(cp),
+        ranked_delta: [RankedClaim { claim: extra.clone(), score_milli: 1000u64, channels: ["lex"], blobs: [] }],
+    })?
+    assert p_pre.prefix_hash == p_extra.prefix_hash && p_pre.full_text == p_extra.full_text && p_pre.tokens_used == p_extra.tokens_used
+
+    // Causal since_seq delta projection: unchanged & all 5 DeltaKind transitions
+    let p_unch = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 19u64, budget_tokens: 512u32,
+        since_seq: .Some(19u64), frontier_hash: "b3:1111111111111111222222222222222233333333333333334444444444444444",
+        truth_table: truths.clone(),
+    })?
+    assert p_unch.prefix_unchanged && p_unch.prefix_block.is_empty()
+    assert p_unch.delta_since_block == "[DELTA_SINCE seq=19 head=19 unchanged=true]"
+    assert estimate_tokens(p_unch.full_text) == p_unch.tokens_used
+
+    let c_add = mk_fact_claim(20u64, "a.added", "new_val", .Hypothesis, "s1", [], [], 300i64)
+    let c_sup = mk_fact_claim(21u64, "b.sup", "updated_val", .Verified, "s1", [], [], 310i64)
+    let c_cf1 = mk_fact_claim(22u64, "c.conf", "x1", .Verified, "s1", [], [], 320i64)
+    let c_cf2 = mk_fact_claim(23u64, "c.conf", "x2", .Verified, "s2", [], [], 321i64)
+    let cn = ContestedNotice { slot: "c.conf", conflict_id: compute_conflict_id("c.conf", [c_cf1.id.clone(), c_cf2.id.clone()]), count: 2u64, tips: [c_cf1, c_cf2] }
+    let c_dr = mk_fact_claim(24u64, "d.drift", "stale_secret_val", .Verified, "s1", [], [], 330i64)
+    let rp = Payload.Retract { reason: "retired" }
+    let rph = compute_payload_hash(rp)
+    let rid = compute_claim_id("default", Scope.global(), "e.ret", rph, .Verified, "s1", [], [], 340i64)
+    let c_ret = Claim { id: move rid, seq: 25u64, space: "default", scope: Scope.global(), slot: "e.ret", payload: move rp, payload_hash: move rph, trust: .Verified, session: "s1", created_ms: 340i64 }
+    let fh = "b3:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let p_delta = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 25u64, budget_tokens: 1024u32,
+        since_seq: .Some(19u64), frontier_hash: fh.clone(), truth_table: truths,
+        frontier_deltas: [
+            FrontierDelta { kind: .Added, slot: "a.added", claim: .Some(c_add.clone()), effective_trust: .Some(.Corroborated) },
+            FrontierDelta { kind: .Superseded, slot: "b.sup", claim: .Some(c_sup.clone()) },
+            FrontierDelta { kind: .Contested, slot: "c.conf", conflict: .Some(cn.clone()) },
+            FrontierDelta { kind: .Drifted, slot: "d.drift", claim: .Some(c_dr) },
+            FrontierDelta { kind: .Retracted, slot: "e.ret", claim: .Some(c_ret) },
+        ],
+        ranked_delta: [RankedClaim { claim: c_sup, score_milli: 900u64, channels: ["lex"], blobs: [] }],
+        contested: [cn],
+    })?
+    assert p_delta.frontier_hash == fh && p_delta.prefix_unchanged
+    assert p_delta.delta_since_block.contains("[DELTA_SINCE seq=19 head=25 frontier=b3:abcdef0123456789]")
+    assert p_delta.delta_since_block.contains("+ [") && p_delta.delta_since_block.contains(" E1] a.added")
+    assert p_delta.delta_since_block.contains("~ [") && p_delta.delta_since_block.contains("! [!CONFLICT slot=c.conf")
+    assert p_delta.delta_since_block.contains("^ DRIFTED [") && !p_delta.delta_since_block.contains("stale_secret_val")
+    assert p_delta.delta_since_block.contains("- [") && p_delta.delta_since_block.contains("RETRACT] e.ret")
+    assert !p_delta.delta_block.contains("updated_val") && !p_delta.delta_block.contains("!CONFLICT slot=c.conf")
+    assert estimate_tokens(p_delta.full_text) == p_delta.tokens_used && p_delta.tokens_used <= 1024u32
+}
+
+test "v2.1 Table-driven concepts invariants, CN fixes, OOD ontology, analyze_text, and SymSpell" {
+    assert CONCEPT_KEYS.len() == CONCEPT_VALS.len() && BIGRAM_KEYS.len() == BIGRAM_VALS.len()
+    for i in 1u64..CONCEPT_KEYS.len() { assert std.text.cmp(CONCEPT_KEYS[i - 1u64], CONCEPT_KEYS[i]) == .Less }
+    for i in 1u64..BIGRAM_KEYS.len() { assert std.text.cmp(BIGRAM_KEYS[i - 1u64], BIGRAM_KEYS[i]) == .Less }
+
+    // CN synset bug fixes: 生产 -> prod(54) + producer(47); 服务 -> service(148) + server(77)
+    let c_prod = extract_concepts("生产")
+    assert c_prod.contains(54u16) && c_prod.contains(47u16)
+    let c_svc = extract_concepts("服务")
+    assert c_svc.contains(148u16) && c_svc.contains(77u16)
+
+    // OOD CN->EN and EN paraphrase checks
+    assert count_shared_u16(extract_concepts("生产 Redis 连接池上限").view_of(), extract_concepts("redis.prod_pool_max").view_of()) >= 4u64
+    assert count_shared_u16(extract_concepts("支付服务熔断阈值").view_of(), extract_concepts("checkout.circuit_breaker").view_of()) >= 2u64
+    assert count_shared_u16(extract_concepts("CI 在 arm64 为什么挂了").view_of(), extract_concepts("ci.arm64_oom_cause oomkill").view_of()) >= 3u64
+    assert count_shared_u16(extract_concepts("接口被刷爆了怎么限速").view_of(), extract_concepts("gateway.rate_limit_burst").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("主从延迟超过多久切走读流量").view_of(), extract_concepts("postgres.replica_lag_cutoff").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("服务优雅下线等待时长").view_of(), extract_concepts("service.sigterm_drain").view_of()) >= 2u64
+    assert count_shared_u16(extract_concepts("登录态 Token 续期策略").view_of(), extract_concepts("auth.refresh_rotation").view_of()) >= 3u64
+    assert count_shared_u16(extract_concepts("证书自动续签用什么组件").view_of(), extract_concepts("tls.cert_manager_acme").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("how do we stop phantom reads and write skew during double-entry bookkeeping postings").view_of(), extract_concepts("ledger.isolation_level serializable").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("averting transaction identifier exhaustion on high-churn relational tables").view_of(), extract_concepts("postgres.autovacuum_freeze xid wraparound").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("mitigating synchronized cache miss storms").view_of(), extract_concepts("redis.stampede_mutex singleflight").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("preventing zombie backend work after caller abandoned request").view_of(), extract_concepts("grpc.deadline_budget").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("preventing time-series memory explosion from unbounded high-dimensional tags").view_of(), extract_concepts("prometheus.cardinality_drop tsdb").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("automatically isolating unhealthy backend instances returning server faults").view_of(), extract_concepts("envoy.outlier_eject").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("k8s hpa checkout cpu target").view_of(), extract_concepts("kubernetes.hpa_checkout autoscaler").view_of()) >= 3u64
+    assert count_shared_u16(extract_concepts("tls minimum version cipher").view_of(), extract_concepts("network.transport_layer_security").view_of()) >= 1u64
+
+    // Digit-letter camelCase + single-pass analyze_text parity
+    let a1 = analyze_text("arm64Build v2Grpc s3Bucket 生产环境")
+    assert a1.terms.contains("arm64") && a1.terms.contains("build") && a1.terms.contains("v2") && a1.terms.contains("grpc") && a1.terms.contains("s3") && a1.terms.contains("bucket")
+    assert a1.terms == tokenize_terms("arm64Build v2Grpc s3Bucket 生产环境")
+    assert a1.concepts == extract_concepts("arm64Build v2Grpc s3Bucket 生产环境")
+    assert a1.trigrams == extract_trigrams("arm64Build v2Grpc s3Bucket 生产环境")
+
+    // SymSpell delete1_hashes & Damerau-Levenshtein is_edit1
+    assert is_edit1("grcp", "grpc") && is_edit1("postgrs", "postgres") && is_edit1("kubrenetes", "kubernetes") && is_edit1("terrafom", "terraform")
+    assert is_edit1("ab", "ba") && is_edit1("same", "SAME") && !is_edit1("abc", "def") && !is_edit1("abcd", "dcba") && !is_edit1("ab", "abcd")
+    let d_grcp = delete1_hashes("grcp"); let d_grpc = delete1_hashes("grpc")
+    let shared_del = for h in d_grcp { if d_grpc.contains(h) { break true } } else { false }
+    assert shared_del
+    assert delete1_hashes("postgres").contains(std.hash.xxh64(b"postgrs", 0u64))
+    assert delete1_hashes("abc").is_empty() && delete1_hashes("123456").is_empty() && delete1_hashes("中文测试").is_empty()
+}
+
+test "v2.1 Lazy Redactor compilation count, is_safe_handle_token, and redact_payload" {
+    let r = Redactor.compiled()
+    assert compiled_regex_count(r) == 0u64
+    let (h_out, h_hits) = r.redact_text("@claim:c3:4f49892f", .Redact)?
+    assert h_out == "@claim:c3:4f49892f" && h_hits.is_empty() && compiled_regex_count(r) == 0u64
+    let (b_out, b_hits) = r.redact_text("uuid 550e8400-e29b-41d4-a716-446655440000 b3:0123456789abcdef0123456789abcdef", .Redact)?
+    assert b_hits.is_empty() && b_out.contains("550e8400") && compiled_regex_count(r) == 0u64
+
+    assert r.self_test()
+    assert compiled_regex_count(r) <= 2u64
+
+    assert is_safe_handle_token("@claim:c3:4f49892f")
+    assert is_safe_handle_token("@blob:b3:0123456789ab")
+    assert is_safe_handle_token("b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !is_safe_handle_token("") && !is_safe_handle_token("@claim:c3:1234")
+    assert !is_safe_handle_token("@claim:c3:ABCDEF01") && !is_safe_handle_token("@claim:c3:4f49892f extra")
+    assert !is_safe_handle_token("@secret:4f49892f") && !is_safe_handle_token("alice@acme.org")
+
+    let tok = "ghp_"; tok.push("1234567890abcdefghijklmnopqrstuvwxyzABCD")
+    let (p2, phits) = r.redact_payload(Payload.Fact { value: "token=$tok", value_type: .Text, cardinality: .Single }, .Redact)?
+    assert !phits.is_empty() && p2 is .Fact { value, .. } && value.contains("[REDACTED:GITHUB_TOKEN]") && !value.contains("1234567890")
 }
 
 test "property: TokenCounter monoid associativity and byte equivalence" (seed: u64, mut random: std.Tape) {
@@ -512,18 +839,53 @@ test "property: Redactor idempotence on mixed benign and synthetic secret string
     assert once == twice && hits2.is_empty()
 }
 
-test "property: Projector strict token and 32 KiB byte ceiling invariant" (seed: u64, mut random: std.Tape) {
+test "property: Projector strict token, 32 KiB ceiling, has_extra KV invariance, and since_seq parity" (seed: u64, mut random: std.Tape) {
     let _ = seed
     let budget = random.uint_span(MIN_BUDGET_TOKENS.to_u64(), 1024u64).to_u32()
     let n = random.uint_span(0u64, 20u64)
     let truths: Vec<Claim> = []
     let deltas: Vec<RankedClaim> = []
+    let fdeltas: Vec<FrontierDelta> = []
     for i in 0u64..n {
         let c = mk_fact_claim(i + 1u64, "k.$i", "some payload value number $i for projection", .Verified, "s1", [], [], (100u64 + i).to_i64())
-        if random.bool() { truths.push(c.clone()) } else { deltas.push(RankedClaim { claim: c, score_milli: 500u64, channels: ["lex"], blobs: [] }) }
+        if random.bool() { truths.push(c.clone()) }
+        else { deltas.push(RankedClaim { claim: c.clone(), score_milli: 500u64, channels: ["lex"], blobs: [] }) }
+        if random.pick(3u64) == 0u64 {
+            let kind = match random.pick(3u64) { 0u64 => DeltaKind.Added, 1u64 => DeltaKind.Superseded, _ => DeltaKind.Drifted }
+            fdeltas.push(FrontierDelta { kind: kind, slot: "k.$i", claim: .Some(c) })
+        }
     }
-    let ctx = project(ProjectInput { space: "default", target_scope: Scope.global(), head_seq: n, budget_tokens: budget, truth_table: move truths, ranked_delta: move deltas })?
-    assert estimate_tokens(ctx.full_text) == ctx.tokens_used
-    assert ctx.tokens_used <= budget
-    assert ctx.full_text.len() <= MAX_COMPILE_BYTES
+    let ctx_base = project(ProjectInput { space: "default", target_scope: Scope.global(), head_seq: n, budget_tokens: budget, truth_table: truths.clone() })?
+    let ctx_full = project(ProjectInput { space: "default", target_scope: Scope.global(), head_seq: n, budget_tokens: budget, truth_table: truths.clone(), ranked_delta: deltas.clone() })?
+    assert ctx_base.prefix_hash == ctx_full.prefix_hash
+    assert estimate_tokens(ctx_full.full_text) == ctx_full.tokens_used && ctx_full.tokens_used <= budget && ctx_full.full_text.len() <= MAX_COMPILE_BYTES
+
+    let ctx_ds = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: n, budget_tokens: budget,
+        since_seq: .Some(0u64), frontier_hash: ctx_base.prefix_hash.clone(),
+        frontier_deltas: move fdeltas, truth_table: move truths, ranked_delta: move deltas,
+    })?
+    assert estimate_tokens(ctx_ds.full_text) == ctx_ds.tokens_used && ctx_ds.tokens_used <= budget && ctx_ds.full_text.len() <= MAX_COMPILE_BYTES
+}
+
+test "property: DAG as_of_ms time-travel matches manual pre-filter" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n = random.uint_span(1u64, 10u64)
+    let all: Vec<Claim> = []
+    for i in 0u64..n {
+        let slot_idx = random.pick(3u64)
+        let ts = (100u64 + random.uint_span(0u64, 50u64) * 10u64).to_i64()
+        let causes: Vec<str> = []
+        if !all.is_empty() && random.bool() {
+            let p = all[random.pick(all.len())]
+            if p.created_ms <= ts { causes.push(p.id.clone()) }
+        }
+        all.push(mk_fact_claim(i + 1u64, "t.$slot_idx", "v_$i", .Verified, "s1", causes, [], ts))
+    }
+    let cutoff = (100u64 + random.uint_span(0u64, 50u64) * 10u64).to_i64()
+    let manual: Vec<Claim> = []
+    for c in all { if c.created_ms <= cutoff { manual.push(c.clone()) } }
+    let f_asof = fold_space("default", all.view_of(), RealityCheck { now_ms: cutoff, as_of_ms: .Some(cutoff) })
+    let f_manual = fold_space("default", manual.view_of(), RealityCheck { now_ms: cutoff })
+    assert f_asof == f_manual
 }

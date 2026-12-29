@@ -101,6 +101,25 @@ pub layer FaultFs(spec: FaultSpec): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+priv fn is_macos_root_alias(cur: str) -> bool { std.os.macos() && (cur == "/tmp" || cur == "/var" || cur == "/etc") }
+
+priv fn walk_no_symlinks(path: str, label: str, allow_missing_tail: bool) -> str needs { std.sys.Fs } fails { StoreError } {
+    if path.is_empty() || std.text.contains(path, "\x00") { fail StoreError.InvalidInput { field: label.clone(), reason: "empty or contains nul" } }
+    let is_abs = std.path.is_abs(path); let cur = if is_abs { "/" } else { "" }; let missing = false
+    for part in std.text.split(path, "/") {
+        if part == ".." { fail StoreError.PermissionDenied { reason: "$label path traversal '..' not permitted" } }
+        if part.is_empty() || part == "." { continue }
+        cur = if cur.is_empty() { part.clone() } else { std.path.join(cur, part) }
+        if !missing {
+            match try std.sys.Fs.stat(cur) {
+                .Ok(st) => if st.kind == .Symlink && !is_macos_root_alias(cur) { fail StoreError.PermissionDenied { reason: "$label symlink not permitted" } }
+                .Err(e) => if allow_missing_tail && e.kind == .NotFound { missing = true } else { fail io_err(e, "$label-stat") }
+            }
+        }
+    }
+    if cur.is_empty() { if is_abs { "/" } else { "." } } else { cur }
+}
+
 priv fn check_file_security(path: str) needs { std.sys.Fs } fails { StoreError } {
     let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { kind: .NotFound, .. } => return, e => fail io_err(e, "stat-file") }
     if st.kind == .Symlink { fail StoreError.PermissionDenied { reason: "store file symlink not permitted" } }
@@ -111,86 +130,217 @@ priv fn check_file_security(path: str) needs { std.sys.Fs } fails { StoreError }
 
 pub fn check_dir_security(data_dir: str) needs { std.sys.Fs } fails { StoreError } {
     if data_dir.is_empty() { fail StoreError.InvalidInput { field: "data_dir", reason: "must not be empty" } }
-    let st = try { std.sys.Fs.stat(data_dir)? } catch { e => fail io_err(e, "stat-dir") }
+    let clean = walk_no_symlinks(data_dir, "store directory", false)?
+    let st = try { std.sys.Fs.stat(clean)? } catch { e => fail io_err(e, "stat-dir") }
     if st.kind == .Symlink { fail StoreError.PermissionDenied { reason: "store directory symlink not permitted" } }
     if st.kind != .Dir { fail StoreError.PermissionDenied { reason: "store path is not a directory" } }
     if (st.mode & 0o077u16) != 0u16 { fail StoreError.PermissionDenied { reason: "directory permissions too permissive (require 0700)" } }
-    for name in ["norma.log", "norma.snap", "norma.blobs", "norma.lock"] { check_file_security(std.path.join(data_dir, name))? }
+    for name in ["norma.log", "norma.snap", "norma.blobs", "norma.lock"] { check_file_security(std.path.join(clean, name))? }
 }
 
-priv fn walk_checked_rel(base: str, rel: str) -> str needs { std.sys.Fs } fails { StoreError } {
+priv fn walk_checked_rel(base: str, rel: str, label: str) -> str needs { std.sys.Fs } fails { StoreError } {
     let cur = base.clone()
     for part in std.text.split(rel, "/") {
-        if part == ".." { fail StoreError.PermissionDenied { reason: "anchor path escapes workspace" } }
+        if part == ".." { fail StoreError.PermissionDenied { reason: "$label path escapes workspace" } }
         if part.is_empty() || part == "." { continue }
         cur = std.path.join(cur, part)
-        let st = try { std.sys.Fs.stat(cur)? } catch { e => fail io_err(e, "anchor-stat") }
-        if st.kind == .Symlink { fail StoreError.PermissionDenied { reason: "anchor symlink not permitted" } }
+        let st = try { std.sys.Fs.stat(cur)? } catch { e => fail io_err(e, "$label-stat") }
+        if st.kind == .Symlink { fail StoreError.PermissionDenied { reason: "$label symlink not permitted" } }
     }
     cur
 }
 
-priv fn resolve_anchor_path(path: str, workspace_dir: Option<str>) -> str needs { std.sys.Fs } fails { StoreError } {
-    if path.is_empty() || std.text.contains(path, "\x00") { fail StoreError.InvalidInput { field: "anchor_path", reason: "empty or contains nul" } }
-    let .Some(ws) = workspace_dir else { return path.clone() }
-    let end = ws.len()
-    while end > 1u64 && std.text.byte(ws, end - 1u64) == '/' { end -= 1u64 }
-    let ws_clean = if end == 0u64 { "/" } else { ws[0..end].clone() }
-    let wst = try { std.sys.Fs.stat(ws_clean)? } catch { e => fail io_err(e, "anchor-ws-stat") }
-    if wst.kind == .Symlink { fail StoreError.PermissionDenied { reason: "workspace symlink not permitted" } }
-    if wst.kind != .Dir { fail StoreError.PermissionDenied { reason: "workspace is not a directory" } }
+priv fn resolve_inside_workspace(ws_clean: str, path: str, label: str) -> str needs { std.sys.Fs } fails { StoreError } {
     if std.path.is_abs(path) {
         let rel = if ws_clean == "/" { path[1..path.len()].clone() }
             else if path == ws_clean { "" }
             else {
                 let pfx = "$ws_clean/"
-                if !std.text.starts_with(path, pfx) { fail StoreError.PermissionDenied { reason: "anchor path escapes workspace" } }
+                if !std.text.starts_with(path, pfx) { fail StoreError.PermissionDenied { reason: "$label path escapes workspace" } }
                 path[pfx.len()..path.len()].clone()
             }
-        return walk_checked_rel(ws_clean, rel)?
+        return walk_checked_rel(ws_clean, rel, label)?
     }
-    walk_checked_rel(ws_clean, path)?
+    walk_checked_rel(ws_clean, path, label)?
+}
+
+priv fn require_dir(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let st = try { std.sys.Fs.stat(path)? } catch { e => fail io_err(e, "ws-stat") }
+    if st.kind != .Dir { fail StoreError.PermissionDenied { reason: "workspace is not a directory" } }
+}
+
+pub fn confine_workspace_dir(server_ws: Option<str>, req_ws: Option<str>, require_ws: bool) -> Option<str>
+    needs { std.sys.Fs } fails { StoreError }
+{
+    if server_ws is .Some(sws) {
+        let sws_clean = walk_no_symlinks(sws, "workspace", false)?; require_dir(sws_clean)?
+        if req_ws is .Some(rws) {
+            if rws.is_empty() || std.text.contains(rws, "\x00") { fail StoreError.InvalidInput { field: "workspace_dir", reason: "empty or contains nul" } }
+            let rclean = resolve_inside_workspace(sws_clean, rws, "workspace")?; require_dir(rclean)?
+            return .Some(rclean)
+        }
+        return .Some(sws_clean)
+    }
+    if req_ws is .Some(rws) { let rclean = walk_no_symlinks(rws, "workspace", false)?; require_dir(rclean)?; return .Some(rclean) }
+    if require_ws { fail StoreError.PermissionDenied { reason: "workspace_dir is required for file anchor operations" } }
+    .None
+}
+
+priv fn resolve_anchor_path(path: str, workspace_dir: Option<str>) -> str needs { std.sys.Fs } fails { StoreError } {
+    if path.is_empty() || std.text.contains(path, "\x00") { fail StoreError.InvalidInput { field: "anchor_path", reason: "empty or contains nul" } }
+    let .Some(ws) = workspace_dir else { return walk_no_symlinks(path, "anchor", false)? }
+    let ws_clean = walk_no_symlinks(ws, "workspace", false)?; require_dir(ws_clean)?
+    resolve_inside_workspace(ws_clean, path, "anchor")?
+}
+
+priv fn read_regular_file_checked(full: str, max_bytes: u64, label: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    let lst = try { std.sys.Fs.stat(full)? } catch { e => fail io_err(e, "$label-lstat") }
+    if lst.kind == .Symlink { fail StoreError.PermissionDenied { reason: "$label symlink not permitted" } }
+    if lst.kind != .File { fail StoreError.InvalidInput { field: label.clone(), reason: "not a regular file" } }
+    if lst.len > max_bytes { fail StoreError.InvalidInput { field: label.clone(), reason: "exceeds size cap" } }
+    let fd = try { std.sys.Fs.open(full, .ReadNonBlockNoFollow)? } catch { e => fail io_err(e, "$label-open") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fst = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail io_err(e, "$label-fstat") }
+    if fst.kind != .File || fst.dev != lst.dev || fst.inode != lst.inode { fail StoreError.PermissionDenied { reason: "$label changed identity during open (TOCTOU)" } }
+    if fst.len > max_bytes { fail StoreError.InvalidInput { field: label.clone(), reason: "exceeds size cap" } }
+    let out = std.bytes.Bytes.with_capacity(fst.len); let buf = std.bytes.Bytes.with_capacity(65_536u64); let off: u64 = 0u64
+    loop () {
+        buf.clear()
+        let n = try { std.sys.Fs.read_at(fd, off, 65_536u64, mut buf)? } catch { e => fail io_err(e, "$label-read") }
+        if n == 0u64 { break }
+        off += n; if off > max_bytes { fail StoreError.InvalidInput { field: label.clone(), reason: "grew past size cap" } }
+        out.push_bytes(buf.view_of())
+    }
+    out.into_vec()
+}
+
+pub fn read_regular_file_safe(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    read_regular_file_checked(walk_no_symlinks(path, "blob file", false)?, max_bytes, "blob")?
 }
 
 pub fn hash_file_anchor(path: str, workspace_dir: Option<str>) -> str needs { std.sys.Fs } fails { StoreError } {
-    let full = resolve_anchor_path(path, workspace_dir)?
-    let lst = try { std.sys.Fs.stat(full)? } catch { e => fail io_err(e, "anchor-lstat") }
-    if lst.kind == .Symlink { fail StoreError.PermissionDenied { reason: "anchor symlink not permitted" } }
-    if lst.kind != .File { fail StoreError.InvalidInput { field: "anchor", reason: "not a regular file" } }
-    if lst.len > MAX_FILE_ANCHOR_BYTES { fail StoreError.InvalidInput { field: "anchor", reason: "exceeds 4 MiB cap" } }
-    let fd = try { std.sys.Fs.open(full, .ReadNonBlockNoFollow)? } catch { e => fail io_err(e, "anchor-open") }
-    defer std.sys.Fs.close_quiet(move fd)
-    let fst = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail io_err(e, "anchor-fstat") }
-    if fst.kind != .File || fst.dev != lst.dev || fst.inode != lst.inode { fail StoreError.PermissionDenied { reason: "anchor changed identity during open (TOCTOU)" } }
-    if fst.len > MAX_FILE_ANCHOR_BYTES { fail StoreError.InvalidInput { field: "anchor", reason: "exceeds 4 MiB cap" } }
-    let h = std.hash.Blake3.new(); let buf = std.bytes.Bytes.with_capacity(65_536u64); let off: u64 = 0u64
-    loop () {
-        buf.clear()
-        let n = try { std.sys.Fs.read_at(fd, off, 65_536u64, mut buf)? } catch { e => fail io_err(e, "anchor-read") }
-        if n == 0u64 { break }
-        off += n
-        if off > MAX_FILE_ANCHOR_BYTES { fail StoreError.InvalidInput { field: "anchor", reason: "grew past 4 MiB cap" } }
-        h.update(buf.view_of())
+    let raw = read_regular_file_checked(resolve_anchor_path(path, workspace_dir)?, MAX_FILE_ANCHOR_BYTES, "anchor")?
+    std.enc.hex_32(std.hash.blake3(raw.view_of()))
+}
+
+pub fn hash_region_anchor(path: str, start_marker: str, end_marker: str, workspace_dir: Option<str>) -> str needs { std.sys.Fs } fails { StoreError } {
+    let raw = read_regular_file_checked(resolve_anchor_path(path, workspace_dir)?, MAX_FILE_ANCHOR_BYTES, "anchor")?
+    match norma_core.hash_region_bytes(raw.view_of(), start_marker, end_marker) {
+        .Some(hex) => hex, .None => fail StoreError.InvalidInput { field: "region", reason: "region markers not found or invalid utf-8/regex" }
     }
-    std.enc.hex_32(h.finish())
+}
+
+priv struct AnchorStatEntry { pub dev: u64, pub inode: u64, pub inode_hi: u64, pub len: u64, pub mtime_ns: i64, pub ctime_ns: i64, pub file_blake3: str, pub region_digests: Map<str, Option<str>> }
+priv struct AnchorBatchResult { pub intact: Map<str, bool>, pub capped: bool, pub skipped: u64 }
+
+priv fn normalize_b3_hex(hex: str) -> str {
+    let l = std.text.ascii_lower_str(hex)
+    try { std.text.strip_prefix(l, "b3:")? } catch { std.NotFound { .. } => l }
+}
+priv fn stat_matches_entry(lst: std.sys.Stat, e: AnchorStatEntry) -> bool {
+    (lst.modified.ns != 0i64 || lst.changed.ns != 0i64) && e.dev == lst.dev && e.inode == lst.inode && e.inode_hi == lst.inode_hi && e.len == lst.len && e.mtime_ns == lst.modified.ns && e.ctime_ns == lst.changed.ns
+}
+priv fn mark_anchors_status(mut intact: Map<str, bool>, alist: [norma_core.Anchor], ok: bool) {
+    for a in alist { if norma_core.anchor_check_key(a) is .Some(k) { intact.insert(k, ok) } }
+}
+
+priv fn resolve_parent_cached(ws_clean: Option<str>, path: str, mut verified_dirs: Map<str, str>) -> str needs { std.sys.Fs } fails { StoreError } {
+    if path.is_empty() || std.text.contains(path, "\x00") { fail StoreError.InvalidInput { field: "anchor_path", reason: "empty or contains nul" } }
+    let full = match ws_clean {
+        .Some(ws) => {
+            if std.path.is_abs(path) {
+                let pfx = if ws == "/" { "/" } else { "$ws/" }
+                if path != ws && !std.text.starts_with(path, pfx) { fail StoreError.PermissionDenied { reason: "anchor path escapes workspace" } }
+                path.clone()
+            } else { std.path.join(ws, path) }
+        }
+        .None => path.clone()
+    }
+    for part in std.text.split(full, "/") { if part == ".." { fail StoreError.PermissionDenied { reason: "anchor path escapes workspace" } } }
+    let slash = try { std.text.rfind(full, "/")? } catch { std.NotFound { .. } => full.len() }
+    let parent = if slash == full.len() { "." } else if slash == 0u64 { "/" } else { full[0..slash].clone() }
+    let leaf = if slash == full.len() { full.clone() } else { full[(slash + 1u64)..full.len()].clone() }
+    if leaf.is_empty() || leaf == "." || leaf == ".." { fail StoreError.InvalidInput { field: "anchor_path", reason: "not a file path" } }
+    let cparent = match verified_dirs.get_cloned_str(parent) {
+        .Some(cp) => cp
+        .None => {
+            let cp = match ws_clean { .Some(ws) => resolve_inside_workspace(ws, parent, "anchor")?, .None => walk_no_symlinks(parent, "anchor", false)? }
+            verified_dirs.insert(parent.clone(), cp.clone()); cp
+        }
+    }
+    std.path.join(cparent, leaf)
+}
+
+priv fn verify_anchors_cached(anchors: [norma_core.Anchor], workspace_dir: Option<str>, mut stat_cache: Map<str, AnchorStatEntry>) -> AnchorBatchResult needs { std.sys.Fs } {
+    let intact: Map<str, bool> = Map.new(); let by_path: Map<str, Vec<norma_core.Anchor>> = Map.new(); let seen_keys: Set<str> = Set.new(); let paths: Vec<str> = []
+    for a in anchors {
+        let .Some(key) = norma_core.anchor_check_key(a) else { continue }
+        let .Some(p) = norma_core.anchor_path(a) else { continue }
+        if !seen_keys.insert(key) { continue }
+        if !by_path.contains_str(p) { paths.push(p.clone()) }
+        by_path.push_entry(p, a.clone())
+    }
+    let verified_dirs: Map<str, str> = Map.new()
+    let ws_clean: Option<str> = match workspace_dir {
+        .Some(ws) => match try { let wc = walk_no_symlinks(ws, "workspace", false)?; require_dir(wc)?; wc } {
+            .Ok(wc) => { verified_dirs.insert(wc.clone(), wc.clone()); .Some(move wc) }
+            .Err(_) => { for p in paths { if by_path.get_view_str(p) is .Some(av) { mark_anchors_status(mut intact, av.to_owned().view_of(), false) } }; return AnchorBatchResult { intact: move intact, capped: false, skipped: 0u64 } }
+        }
+        .None => .None
+    }
+    let probes: u64 = 0u64; let capped = false; let skipped: u64 = 0u64
+    for path in paths {
+        let .Some(alist_v) = by_path.get_view_str(path) else { continue }
+        let alist = alist_v.to_owned()
+        if probes >= MAX_FILE_ANCHOR_PROBES { capped = true; skipped += 1u64; mark_anchors_status(mut intact, alist.view_of(), true); continue }
+        probes += 1u64
+        let full_opt: Option<str> = match try resolve_parent_cached(ws_clean, path, mut verified_dirs) { .Ok(f) => .Some(f), .Err(_) => .None }
+        let .Some(full) = full_opt else { mark_anchors_status(mut intact, alist.view_of(), false); continue }
+        let lst_opt: Option<std.sys.Stat> = match try std.sys.Fs.stat(full) { .Ok(st) => .Some(st), .Err(_) => .None }
+        let .Some(lst) = lst_opt else { let _ = stat_cache.remove(full); mark_anchors_status(mut intact, alist.view_of(), false); continue }
+        if lst.kind != .File || lst.len > MAX_FILE_ANCHOR_BYTES { let _ = stat_cache.remove(full); mark_anchors_status(mut intact, alist.view_of(), false); continue }
+        let hit_entry: Option<AnchorStatEntry> = match stat_cache.get_view_str(full) { .Some(ev) => if stat_matches_entry(lst, ev) { .Some(ev.to_owned()) } else { .None }, .None => .None }
+        let need_read = match hit_entry {
+            .None => true
+            .Some(ev) => for a in alist { if a is .RegionDigest { start_marker, end_marker, .. } && !ev.region_digests.contains_str("$start_marker\x00$end_marker") { break true } } else { false }
+        }
+        let entry_opt: Option<AnchorStatEntry> = if !need_read { hit_entry } else {
+            match try read_regular_file_checked(full, MAX_FILE_ANCHOR_BYTES, "anchor") {
+                .Err(_) => { let _ = stat_cache.remove(full); .None }
+                .Ok(raw) => {
+                    let fhex = match hit_entry { .Some(ev) => ev.file_blake3.clone(), .None => std.enc.hex_32(std.hash.blake3(raw.view_of())) }
+                    let rmap: Map<str, Option<str>> = match hit_entry { .Some(ev) => ev.region_digests.clone(), .None => Map.new() }
+                    for a in alist {
+                        if a is .RegionDigest { start_marker, end_marker, .. } {
+                            let rk = "$start_marker\x00$end_marker"
+                            if !rmap.contains_str(rk) { rmap.insert(move rk, norma_core.hash_region_bytes(raw.view_of(), start_marker, end_marker)) }
+                        }
+                    }
+                    let ne = AnchorStatEntry { dev: lst.dev, inode: lst.inode, inode_hi: lst.inode_hi, len: lst.len, mtime_ns: lst.modified.ns, ctime_ns: lst.changed.ns, file_blake3: move fhex, region_digests: move rmap }
+                    if stat_cache.len() >= 4_096u64 { stat_cache.clear() }
+                    stat_cache.insert(full.clone(), ne.clone()); .Some(move ne)
+                }
+            }
+        }
+        for a in alist {
+            let .Some(key) = norma_core.anchor_check_key(a) else { continue }
+            let ok = match entry_opt {
+                .None => false
+                .Some(ev) => match a {
+                    .FileDigest { blake3_hex, .. } => ev.file_blake3 == normalize_b3_hex(blake3_hex)
+                    .RegionDigest { start_marker, end_marker, blake3_hex, .. } => match ev.region_digests.get_cloned_str("$start_marker\x00$end_marker") { .Some(.Some(got)) => got == normalize_b3_hex(blake3_hex), _ => false }
+                    .LeaseUntilMs { .. } => true
+                }
+            }
+            intact.insert(move key, ok)
+        }
+    }
+    AnchorBatchResult { intact: move intact, capped: capped, skipped: skipped }
 }
 
 pub fn verify_file_anchor_batch(anchors: [(str, str)], workspace_dir: Option<str>) -> Map<str, bool> needs { std.sys.Fs } {
-    let out: Map<str, bool> = Map.new(); let cache: Map<str, Option<str>> = Map.new(); let probes: u64 = 0u64
-    for pair in anchors {
-        let (path, expected_hex) = pair; let key = "$path\x00$expected_hex"
-        if out.contains_str(key) { continue }
-        let digest_opt: Option<str> = match cache.get_cloned_str(path) {
-            .Some(cached) => cached
-            .None => if probes >= MAX_FILE_ANCHOR_PROBES { Option.None } else {
-                probes += 1u64
-                let res: Option<str> = match try hash_file_anchor(path, workspace_dir) { .Ok(h) => Option.Some(h), .Err(_) => Option.None }
-                cache.insert(path.clone(), res.clone()); res
-            }
-        }
-        let want_l = std.text.ascii_lower_str(expected_hex)
-        let want = try { std.text.strip_prefix(want_l, "b3:")? } catch { std.NotFound { .. } => want_l }
-        out.insert(move key, match digest_opt { .Some(got) => got == want, .None => false })
-    }
-    out
+    let conv: Vec<norma_core.Anchor> = Vec.with_capacity(anchors.len())
+    for pair in anchors { conv.push(.FileDigest { path: pair.0.clone(), blake3_hex: pair.1.clone() }) }
+    let cache: Map<str, AnchorStatEntry> = Map.new()
+    verify_anchors_cached(conv.view_of(), workspace_dir, mut cache).intact
 }

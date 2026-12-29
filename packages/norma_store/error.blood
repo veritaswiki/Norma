@@ -1,9 +1,11 @@
 namespace norma_store
 
-pub const WAL_CHECKPOINT_BYTES: u64 = 262_144u64
+pub const WAL_CHECKPOINT_BYTES: u64 = 2_097_152u64
 pub const MAX_LOG_FRAME_BYTES: u64 = 67_108_864u64
+pub const MAX_SNAP_CHUNK_BYTES: u64 = 16_777_216u64
+pub const SNAP_CHUNK_CLAIMS: u64 = 1_024u64
 pub const MAX_FILE_ANCHOR_BYTES: u64 = 4_194_304u64
-pub const MAX_FILE_ANCHOR_PROBES: u64 = 256u64
+pub const MAX_FILE_ANCHOR_PROBES: u64 = 4_096u64
 pub const MAX_DEREF_ITEMS: u64 = 20u64
 pub const MAX_BATCH_CLAIMS: u64 = 2048u64
 
@@ -16,6 +18,7 @@ pub struct StoreConfig {
     pub durability: Durability = .Normal
     pub redact_mode: norma_core.RedactMode = .Redact
     pub read_only: bool = false
+    pub lazy_lock: bool = false
 }
 
 @derive(Eq)

@@ -1,8 +1,153 @@
 namespace norma_core
 
-pub const CONCEPT_SYNSET_COUNT: u64 = 160u64
+pub const CONCEPT_SYNSET_COUNT: u64 = 184u64
+
+@derive(Eq)
+pub struct TextAnalysis {
+    pub terms: Vec<str>
+    pub concepts: Vec<u16>
+    pub trigrams: Vec<u32>
+}
 
 pub fn concept_count() -> u64 { CONCEPT_SYNSET_COUNT }
+
+priv const CONCEPT_KEYS: [str; 1698] = [
+    "2fa", "429", "aaaa", "aarch64", "abandon", "abandoned", "abi", "abort", "abtest", "access", "accesstoken", "account", "accounting", "acid", "acl", "acme", "active", "adapter", "addr", "address", "adr", "advisory", "affinity", "age", "agent", "aks", "alert", "alerting", "alloc", "allowlist", "alpine", "alpn",
+    "ambient", "amd64", "analytics", "android", "anonymize", "ansible", "api", "apikey", "app", "approv", "approval", "approve", "apt", "arbitration", "architecture", "archiv", "archive", "arm64", "arrow", "artifact", "artifactory", "assert", "assistant", "atomicity", "attempt", "attestation", "audit", "auth", "authenticat", "authenticate", "authoriz", "authorize",
+    "automation", "autonomy", "autoscale", "autoscaler", "autoscaling", "autovacuum", "availability", "avro", "az", "backcompat", "backend", "backfill", "backoff", "backpressure", "backup", "balancer", "ban", "bandwidth", "barman", "barrier", "basebackup", "bastion", "batch", "bazel", "bearer", "bench", "benchmark", "bidi", "bigquery", "billing", "binary", "bind",
+    "blackout", "blake3", "bloat", "blob", "blocklist", "blood", "bm25", "bookkeep", "bookkeeping", "boot", "bot", "bottleneck", "bound", "boundary", "bounded", "bpf", "branch", "breaker", "brew", "broken", "broker", "brotli", "browser", "btree", "bucket", "budget", "buf", "buffer", "bug", "build", "buildkit", "buildkite",
+    "buildx", "bulkhead", "bump", "bundle", "burst", "cache", "cadence", "callback", "canary", "cancel", "canceled", "cancellation", "cancelled", "cap", "capability", "capacity", "capnproto", "captcha", "cardinality", "cargo", "cart", "cbor", "cdn", "ceiling", "cert", "certificate", "certmanager", "cgroup", "channel", "chaos", "charge", "checklist",
+    "checkout", "checkpoint", "checksum", "checksums", "chmod", "chunk", "ci", "cidr", "cilium", "cipher", "ciphersuite", "ciphertext", "circuit", "claim", "cleanup", "cli", "clickhouse", "clickjack", "client", "clippy", "clock", "cloudformation", "cloudfront", "cloudrun", "cluster", "cname", "coalesce", "coalescing", "codegen", "cohort", "cold", "collect",
+    "collection", "collector", "collision", "column", "columnar", "command", "commit", "committed", "compact", "compaction", "compat", "compil", "compile", "compiler", "compliance", "component", "compress", "compression", "compute", "concurren", "concurrency", "concurrent", "config", "configuration", "conflict", "conn", "connection", "consent", "consistency", "constraint", "consul", "consumer",
+    "contact", "container", "containment", "contested", "context", "convention", "converge", "cookie", "copilot", "copy", "core", "coredns", "coroutine", "cors", "cosign", "cost", "counter", "coverage", "cpu", "crash", "crate", "crc", "crdt", "create", "credential", "critical", "cron", "crontab", "crosscompile", "csp", "csrf", "css",
+    "cte", "cursor", "customer", "cutover", "cve", "daemonset", "daily", "dashboard", "dast", "database", "datacenter", "datadog", "datastore", "date", "db", "dc", "ddl", "ddos", "deadline", "deadlock", "deb", "debug", "decrypt", "dedup", "deduplicat", "default", "deflate", "defrag", "degradation", "degraded", "dek", "delay",
+    "delete", "deliver", "delivery", "dep", "dependency", "deploy", "deployment", "deprecated", "deprecation", "deref", "deserialization", "design", "destinationrule", "dev", "devops", "diagnostic", "diff", "digest", "dir", "directio", "directory", "discard", "disk", "dispatch", "dispatching", "disruption", "dist", "distribution", "distroless", "divergence", "dlq", "dns",
+    "doc", "docker", "dockerfile", "doctor", "documentation", "dogpile", "dom", "domain", "dotenv", "downgrade", "download", "downtime", "dragonfly", "drain", "draining", "drift", "driver", "drop", "druid", "duckdb", "dump", "duration", "e2e", "ebpf", "edge", "editor", "egress", "eject", "ejection", "eks", "election", "email",
+    "embedding", "encode", "encoding", "encrypt", "encryption", "endpoint", "entity", "env", "envelope", "environment", "envoy", "envvar", "eol", "epoch", "epoll", "error", "escalation", "escape", "eta", "etcd", "etl", "eval", "event", "evict", "eviction", "exception", "exec", "executor", "exhausted", "exhaustion", "exitcode", "expense",
+    "experiment", "expir", "expiration", "expire", "expiry", "explain", "exponential", "export", "extension", "fact", "fail", "failfast", "failover", "failure", "fairness", "fallback", "fastly", "fault", "faulty", "fdatasync", "feature", "feedback", "fencing", "fetch", "file", "filelock", "filesystem", "finops", "firewall", "flag", "flamegraph", "flatbuffers",
+    "flock", "flush", "follower", "forbid", "fork", "format", "formatter", "forwarder", "fqdn", "freeze", "frequency", "frontend", "fs", "fsync", "fulltext", "fuzz", "fuzzy", "gate", "gateway", "gauge", "gc", "gcs", "gdpr", "generator", "geo", "gha", "git", "gitlabci", "gke", "glacier", "golang", "goroutine",
+    "governance", "gpu", "graceful", "grafana", "graph", "grpc", "guard", "guideline", "gzip", "h2", "h2c", "handshake", "hang", "hardening", "hardware", "hash", "hcl", "header", "health", "healthcheck", "healthy", "heap", "heartbeat", "helm", "herd", "histogram", "hmac", "homebrew", "hook", "hop", "horizontal", "host",
+    "hostname", "hot", "hotspot", "hourly", "hpa", "hsm", "hsts", "html", "http", "http2", "httponly", "https", "hydrate", "hydration", "i18n", "iac", "iam", "ide", "idempotency", "idempotent", "identity", "idl", "idle", "idtoken", "idxscan", "image", "immutability", "immutable", "import", "incident", "index", "inference",
+    "ingress", "init", "injection", "insert", "inspect", "integration", "integrity", "interval", "invalidate", "invariant", "inverted", "invoice", "ios", "iptables", "isolate", "isolating", "isolation", "istio", "java", "jitter", "job", "join", "journal", "json", "jsonl", "jsonrpc", "jwks", "jwt", "k8s", "kafka", "keda", "keep",
+    "keepalive", "kek", "kernel", "keypair", "keyring", "keyset", "killswitch", "kms", "knowledge", "kprobe", "kqueue", "kubectl", "kubelet", "kubernetes", "label", "lag", "lambda", "language", "latency", "launch", "launchdarkly", "layer", "lb", "lead", "leader", "leak", "leakybucket", "lease", "ledger", "legacy", "letsencrypt", "levenshtein",
+    "lfu", "library", "lifecycle", "lifetime", "limit", "limiter", "lineage", "link", "linker", "linkerd", "lint", "linux", "listen", "livelock", "liveness", "llm", "locale", "locat", "located", "location", "lock", "lockfile", "log", "logging", "login", "logout", "lookup", "lru", "macos", "mail", "main", "maintainer",
+    "maintenance", "makefile", "manifest", "mask", "master", "match", "max", "maxconn", "maxconns", "maxmemory", "mcp", "measurement", "memcache", "memcached", "memlimit", "memo", "memory", "merge", "mergetree", "merkle", "mesh", "message", "metadata", "metric", "mfa", "microservice", "midnight", "migrat", "migration", "milestone", "minio", "mirror",
+    "mmap", "mobile", "model", "module", "monitor", "monorepo", "mount", "mr", "msgpack", "mtls", "multipart", "multiplex", "multistage", "mute", "mutex", "mux", "mvcc", "mysql", "nameserver", "namespace", "nat", "ndjson", "ndots", "netfilter", "network", "nextjs", "nftables", "nginx", "ngram", "nightly", "node", "noise",
+    "nonce", "notification", "notify", "npm", "nuxt", "nvme", "oauth", "oauth2", "objectstore", "observability", "obsolete", "oci", "ocsp", "offset", "oidc", "olap", "oncall", "oom", "oomkill", "oomkilled", "opentelemetry", "opentofu", "ops", "optimiz", "optimize", "order", "org", "orphan", "orphaned", "otel", "outage", "outbound",
+    "outdated", "outlier", "output", "overflow", "overload", "owner", "ownership", "p0", "p1", "p50", "p95", "p99", "package", "page", "pagecache", "pager", "pagination", "panic", "parallel", "param", "parameter", "parquet", "partition", "passphrase", "passwd", "password", "patch", "path", "paxos", "pay", "payment", "pdb",
+    "pem", "percentage", "periodic", "permission", "pgbackrest", "pgbouncer", "phantom", "pii", "pin", "pip", "pipeline", "pitr", "pkce", "pki", "plan", "planner", "playbook", "plugin", "pod", "poison", "policy", "pool", "pooling", "port", "posix", "postgres", "postgresql", "posting", "postmortem", "pr", "pread", "pref",
+    "preference", "prepared", "preserv", "preserve", "presigned", "prestop", "preview", "pricing", "primary", "principal", "priority", "privacy", "privilege", "probe", "procedure", "process", "prod", "producer", "production", "profile", "profiling", "prohibit", "project", "prometheus", "promote", "promotion", "prompt", "propagat", "propagate", "propagation", "proto", "protobuf",
+    "protocol", "provenance", "provider", "provision", "provisioning", "proxy", "proxysql", "prune", "pubsub", "pulumi", "purge", "push", "pwrite", "python", "qps", "quarter", "query", "queue", "quorum", "quota", "r2", "raft", "ram", "ranking", "rate", "ratelimit", "ratelimiter", "rbac", "rce", "rdsproxy", "react", "read",
+    "readiness", "readme", "reauth", "rebalance", "rebase", "recall", "reclaim", "record", "recover", "recovery", "redact", "redeliver", "redis", "redrive", "refresh", "refreshtoken", "refund", "region", "registry", "reissue", "relabel", "relabeling", "relation", "relay", "release", "relevance", "remove", "renew", "renewal", "repeat", "repeatable", "replay",
+    "replica", "replicaset", "report", "resilience", "resolver", "rest", "restore", "retain", "retention", "retired", "retract", "retrieval", "retry", "revert", "review", "revocation", "revoke", "roadmap", "role", "roll", "rollback", "rollout", "rollover", "rotat", "rotate", "rotation", "route", "router", "row", "rpc", "rpm", "rpo",
+    "rps", "rss", "rto", "rtt", "rule", "runbook", "runner", "rust", "s3", "samesite", "saml", "sampl", "sample", "sampling", "sandbox", "sanitiz", "sanitize", "sast", "saturation", "sbom", "scaffold", "scale", "scaling", "schedule", "scheduler", "schema", "scope", "score", "scorecard", "scrape", "script", "scrub",
+    "sdk", "search", "searchdomain", "secondary", "secret", "seed", "seek", "segfault", "semaphore", "semver", "send", "seqscan", "serializ", "serializable", "serialization", "server", "serverless", "service", "session", "setting", "severity", "sha256", "sha512", "shard", "shed", "shedding", "shell", "ship", "shortcut", "shutdown", "sidecar", "sigint",
+    "sigkill", "sign", "signature", "signin", "signoff", "sigsegv", "sigterm", "silence", "simultaneous", "simultaneously", "singleflight", "sink", "site", "skew", "sla", "sli", "slo", "slot", "slow", "smtp", "snapshot", "sni", "snowflake", "socket", "sop", "sops", "spa", "span", "spec", "spend", "split", "splitbrain",
+    "sql", "sqli", "sqlite", "sre", "sri", "srv", "ssd", "ssl", "sso", "ssr", "ssrf", "staging", "stale", "stampede", "standby", "startup", "starvation", "stat", "state", "statefulset", "status", "stderr", "stdio", "stemming", "step", "steward", "storage", "store", "stream", "strict", "stripe", "stub",
+    "style", "subcommand", "submodule", "subnet", "subquery", "subscription", "summary", "sunset", "support", "suppress", "svc", "swap", "sweep", "symlink", "sync", "synonym", "syscall", "table", "tag", "tamper", "tarball", "targeting", "task", "tcp", "team", "telemetry", "template", "tenant", "terminate", "termination", "terraform", "test",
+    "testing", "tfidf", "tfstate", "thirdparty", "thread", "threshold", "thrift", "throttle", "throttling", "throughput", "throw", "thundering", "ticket", "tier", "tiering", "time", "timeout", "timer", "timeseries", "timestamp", "timezone", "tls", "token", "tokenbucket", "tokenizer", "tokio", "tombstone", "tool", "toolchain", "topic", "trace", "tracing",
+    "traffic", "transaction", "transition", "translation", "transport", "triage", "trigger", "trigram", "troubleshoot", "truncate", "trust", "truth", "tsdb", "ttl", "tunnel", "txid", "typescript", "udp", "ui", "unbound", "unbounded", "undo", "unhealthy", "unit", "unleash", "unresponsive", "unsafe", "untrusted", "upgrade", "uprobe", "upstream", "uptime",
+    "urgent", "uri", "uring", "url", "user", "utc", "utf8", "v1", "v2", "vacuum", "vacuuming", "valid", "validat", "validation", "valkey", "variant", "vault", "vendor", "verify", "version", "vertical", "vim", "virtualservice", "vite", "volume", "vpa", "vpc", "vpn", "vscode", "vulnerability", "waf", "wait",
+    "wal", "walg", "warehouse", "warm", "warmup", "web", "webhook", "webpack", "websocket", "weekly", "weight", "wheel", "whitelist", "wiki", "window", "windows", "wire", "worker", "workflow", "workspace", "wraparound", "write", "writer", "x509", "x86", "xdp", "xid", "xss", "zombie", "zone", "zookeeper", "zstd",
+    "一致", "上下文", "上游", "上线", "上限", "下线", "主从", "主干", "主库", "主机", "主节", "主题", "习惯", "事件", "事务", "事实", "产物", "从库", "从节", "仓库", "代理", "代码注", "令牌", "令牌桶", "仲裁", "任务", "优先", "优化", "优雅", "会话", "位置", "作业",
+    "依赖", "保存", "保留", "信任", "信号量", "信封", "值班", "偏好", "停服", "停机", "健康", "僵尸", "兜底", "入口", "全表扫", "公钥", "共识", "关联", "关闭", "兼容", "兼容性", "内存", "内存溢", "内核探", "写入", "冲突", "冷启动", "冻结", "凌晨", "几点", "凭证", "击穿",
+    "分区", "分发", "分批", "分支", "分析", "分歧", "分流", "分片", "分片上", "分词", "分配", "分页", "切割", "切换", "切走", "列存", "列式", "创建", "初始", "删除", "刷新", "刷爆", "刷盘", "前端", "副本", "功能", "加固", "加密", "加速", "动态执", "区域", "升级",
+    "协程", "协议", "单测", "卡死", "压测", "压缩", "去重", "参数", "双向", "发布", "发送", "取消", "口令", "只读", "召回", "可用", "可用区", "可观测", "合并", "合规", "同时", "同步", "后端", "吞吐", "启动", "告警", "周期", "命令", "哈希", "响应头", "回填", "回收",
+    "回滚", "回调", "团队", "图谱", "地区", "地址", "域名", "域名解", "基建", "基数", "基础镜", "备份", "备库", "备节", "复盘", "多久", "夜间", "失效", "失败", "套餐", "子网", "存储", "存储库", "孤儿", "守卫", "安装包", "完整", "宕机", "定时", "定时任", "实体", "实验",
+    "实验组", "审批", "审核", "审计", "客户", "客户端", "容器", "容器组", "容灾", "容量", "密码", "密钥", "对象存", "导入", "导出", "崩了", "崩溃", "工作区", "工具", "工具链", "带宽", "幂等", "并发", "并行", "幻读", "序列化", "废弃", "度量", "延迟", "开关", "异常", "弃用",
+    "弹性", "归档", "归档日", "微服", "心跳", "快照", "性能", "恢复", "慢查询", "成本", "截止", "手册", "打包", "扣款", "执行", "执行器", "执行计", "扩容", "扩缩", "扫描", "批准", "批处理", "批次", "批量", "抓取", "投产", "投递", "报告", "报错", "持续集", "挂了", "挂载",
+    "指令", "指南", "指数退", "指标", "排序", "排查", "探针", "接口", "推理", "提交", "插件", "搜索", "摘要", "摘除", "撤回", "撤销", "支付", "收敛", "放量", "故障", "敏感", "数仓", "数据", "数据库", "整理", "文件", "文档", "新增", "旁路", "日志", "日期", "旧版",
+    "时区", "时序", "时长", "时间", "时间点", "时限", "最大", "有效", "有效期", "服务", "服务发", "服务端", "机密", "机房", "权限", "构建", "构建机", "架构", "查看", "查询", "标签", "校验", "校验和", "根因", "根证书", "格式", "检查", "检索", "模块", "模型", "模式", "模板",
+    "模糊", "步骤", "死信", "死信队", "死锁", "每周", "每天", "每晚", "毒丸", "水合", "汇总", "池化", "池大小", "沙箱", "泄漏", "注入", "派发", "流水线", "流程", "流量", "流量比", "测试", "消息", "消费", "淘汰", "深分页", "清理", "清除", "渠道", "渲染", "游标", "游标分",
+    "溯源", "滚动", "漂移", "漏桶", "漏洞", "灰度", "热点", "熔断", "爆内存", "版本", "状态", "环境", "瓶颈", "生产", "用户", "界面", "留存", "登录", "登录态", "白名", "监听", "监控", "目录", "知识", "磁盘", "票据", "禁止", "离线", "私钥", "秘钥", "租户", "租期",
+    "租约", "积压", "穿透", "端口", "端点", "等待", "策略", "签发", "签名", "签核", "索引", "紧急", "约定", "约束", "线上", "线程", "组件", "组织", "结算", "续期", "续签", "维护", "维护者", "缓存", "编排", "编码", "编译", "缩容", "缺陷", "网关", "网格", "网络",
+    "翻译", "老版本", "耗时", "联系", "背压", "脑裂", "脚本", "脱敏", "膨胀", "自动", "节流", "节点", "获取", "落盘", "补丁", "表结", "覆盖", "规则", "规范", "角色", "解压", "解密", "解析", "触发", "计划", "计算", "计费", "订单", "订阅", "认证", "记录", "记忆",
+    "记账", "设计", "访问", "证书", "评审", "诊断", "语言", "说明", "请求头", "读写", "读取", "读流量", "调试", "负责", "负载", "账单", "账号", "账本", "费用", "超时", "跨站", "路径", "路由", "身份", "轮换", "轮转", "边车", "迁移", "过时", "过期", "过期时", "过载",
+    "运维", "运行", "运行器", "进程", "远程调", "连接", "连接池", "追踪", "退出", "退回", "退款", "退避", "选主", "选项", "通知", "通道", "遥测", "遮蔽", "邮件", "部署", "配置", "配额", "采样", "采集", "重复", "重试", "金丝雀", "鉴权", "钩子", "链路", "锁等待", "错误",
+    "镜像", "镜像层", "长连", "门禁", "阈值", "队列", "防刷", "防火", "防重放", "阻塞", "降级", "限制", "限流", "限速", "隐私", "隔离", "隔离级", "隧道", "集群", "雪崩", "零拷贝", "面板", "项目", "预发", "预热", "预签名", "预算", "频率", "驱动", "驱逐", "验签", "高基数",
+    "黑名", "默认",
+]
+
+priv const CONCEPT_VALS: [u32; 1698] = [
+    108u32, 17u32, 178u32, 165u32, 2u32, 2u32, 70u32, 2u32, 175u32, 104u32, 102u32, 108u32, 32u32, 32u32, 9u32, 7u32, 149u32, 76u32, 4u32, 4u32, 125u32, 107u32, 45u32, 174u32, 134u32, 61u32, 86u32, 86u32, 44u32, 9u32, 169u32, 10747911u32, 170u32, 165u32, 48u32, 139u32, 100u32, 163u32, 5u32, 103u32,
+    139u32, 57u32, 57u32, 57u32, 154u32, 94u32, 148u32, 36u32, 36u32, 165u32, 162u32, 51u32, 80u32, 159u32, 134u32, 32u32, 88u32, 112u32, 93u32, 101u32, 101u32, 101u32, 57u32, 57u32, 78u32, 134u32, 65u32, 4259901u32, 65u32, 39u32, 89u32, 167u32, 11u32, 179u32, 8u32, 71u32, 11599960u32, 11993105u32, 29u32, 8u32,
+    123u32, 13u32, 184u32, 150u32, 184u32, 144u32, 24u32, 165u32, 102u32, 68u32, 68u32, 164u32, 162u32, 118u32, 51u32, 3u32, 72u32, 42u32, 39u32, 38u32, 9u32, 153u32, 173u32, 32u32, 32u32, 64u32, 110u32, 91u32, 43u32, 106u32, 183u32, 161u32, 66u32, 18u32, 154u32, 87u32, 46u32, 22u32, 138u32, 31u32,
+    10879009u32, 131200u32, 164u32, 34u32, 87u32, 51u32, 169u32, 165u32, 169u32, 18u32, 58u32, 51u32, 17u32, 34u32, 62u32, 16u32, 55u32, 2u32, 2u32, 2u32, 2u32, 43u32, 132u32, 43u32, 167u32, 110u32, 83u32, 154u32, 119u32, 167u32, 12u32, 43u32, 7u32, 7u32, 7u32, 44u32, 117u32, 98u32, 118u32, 124u32,
+    118u32, 143u32, 42u32, 181u32, 109u32, 24u32, 52u32, 9u32, 161u32, 7u32, 7u32, 50u32, 18u32, 135u32, 158u32, 75u32, 162u32, 114u32, 76u32, 69u32, 156u32, 163u32, 12u32, 73u32, 33u32, 6u32, 34u32, 34u32, 164u32, 175u32, 145u32, 84u32, 84u32, 99u32, 94u32, 30u32, 162u32, 75u32, 66u32, 32u32,
+    39u32, 39u32, 58u32, 51u32, 51u32, 70u32, 93u32, 148u32, 22u32, 22u32, 45u32, 53u32, 53u32, 53u32, 63u32, 63u32, 94u32, 21u32, 21u32, 113u32, 40u32, 123u32, 171u32, 47u32, 121u32, 60u32, 106u32, 94u32, 133u32, 122u32, 40u32, 102u32, 134u32, 1900571u32, 45u32, 11665469u32, 183u32, 15u32, 169u32, 128u32,
+    83u32, 68u32, 45u32, 87u32, 59u32, 42u32, 40u32, 159u32, 103u32, 129u32, 62u32, 62u32, 165u32, 114u32, 114u32, 138u32, 168u32, 24u32, 120u32, 71u32, 107u32, 61u32, 62u32, 83u32, 180u32, 26u32, 11u32, 83u32, 26u32, 156u32, 26u32, 11u32, 30u32, 110u32, 2u32, 11993120u32, 181u32, 90u32, 105u32, 25u32,
+    25u32, 122u32, 22u32, 39u32, 18u32, 92u32, 174u32, 20u32, 158u32, 117u32, 117u32, 59u32, 59u32, 54u32, 3997750u32, 179u32, 179u32, 160u32, 180u32, 125u32, 170u32, 55u32, 146u32, 81u32, 67u32, 42u32, 41u32, 172u32, 41u32, 35u32, 38u32, 117u32, 142u32, 61u32, 51u32, 12u32, 169u32, 94u32, 11599919u32, 11665414u32,
+    125u32, 60u32, 169u32, 92u32, 125u32, 34u32, 138u32, 4u32, 155u32, 56u32, 80u32, 72u32, 34u32, 64u32, 64u32, 95u32, 76u32, 35u32, 162u32, 162u32, 29u32, 156u32, 68u32, 161u32, 1u32, 127u32, 144u32, 18u32, 18u32, 61u32, 171u32, 116u32, 133u32, 23u32, 23u32, 105u32, 105u32, 5u32, 137u32, 55u32,
+    174u32, 55u32, 1u32, 155u32, 179u32, 156u32, 172u32, 87u32, 86u32, 114u32, 130u32, 171u32, 48u32, 180u32, 46u32, 35u32, 35u32, 87u32, 180u32, 52u32, 97u32, 97u32, 87u32, 128u32, 132u32, 37u32, 37u32, 37u32, 37u32, 168u32, 177u32, 49u32, 76u32, 135u32, 5767255u32, 18u32, 27u32, 5767255u32, 150u32, 18u32,
+    12u32, 87u32, 87u32, 168u32, 132u32, 147u32, 171u32, 160u32, 38u32, 141u32, 41u32, 128u32, 9u32, 63u32, 91u32, 167u32, 141u32, 35u32, 27u32, 123u32, 94u32, 23u32, 69u32, 99u32, 4u32, 2555976u32, 84u32, 138u32, 41u32, 11272360u32, 31u32, 68u32, 173u32, 57u32, 1u32, 83u32, 39u32, 10879014u32, 113u32, 79u32,
+    11u32, 165u32, 66u32, 165u32, 61u32, 145u32, 153u32, 183u32, 93u32, 151u32, 64u32, 83u32, 137u32, 10747918u32, 123u32, 122u32, 22u32, 164u32, 164u32, 21u32, 2u32, 107u32, 151u32, 42u32, 163u32, 15u32, 92u32, 19u32, 92u32, 44u32, 19u32, 61u32, 34u32, 83u32, 11534441u32, 181u32, 78u32, 137u32, 65u32, 4u32,
+    4u32, 34u32, 91u32, 62u32, 4259901u32, 174u32, 114u32, 138u32, 14u32, 164u32, 114u32, 7u32, 138u32, 138u32, 126u32, 163u32, 104u32, 127u32, 25u32, 25u32, 108u32, 164u32, 21u32, 102u32, 168u32, 60u32, 115u32, 115u32, 49u32, 86u32, 31u32, 133u32, 3997697u32, 64u32, 114u32, 159u32, 160u32, 68u32, 42u32, 62u32,
+    95u32, 123u32, 31u32, 118u32, 139u32, 161u32, 18u32, 18u32, 1179680u32, 170u32, 153u32, 88u32, 52u32, 168u32, 81u32, 23u32, 167u32, 77u32, 102u32, 102u32, 61u32, 46u32, 4259901u32, 36u32, 21u32, 174u32, 152u32, 105u32, 50u32, 182u32, 175u32, 11403314u32, 135u32, 161u32, 172u32, 61u32, 61u32, 61u32, 83u32, 47u32,
+    73u32, 126u32, 20u32, 54u32, 175u32, 148u32, 8u32, 121u32, 28u32, 44u32, 17u32, 37u32, 32u32, 179u32, 7u32, 173u32, 35u32, 59u32, 36u32, 37u32, 43u32, 17u32, 93u32, 137u32, 70u32, 170u32, 69u32, 152u32, 3u32, 183u32, 19u32, 133u32, 126u32, 11u32, 11u32, 11u32, 141u32, 59u32, 81u32, 81u32,
+    101u32, 101u32, 160u32, 35u32, 152u32, 116u32, 66u32, 121u32, 72u32, 78u32, 181u32, 100u32, 28u32, 136u32, 43u32, 21u32, 21u32, 44u32, 77u32, 83u32, 34u32, 34u32, 44u32, 34u32, 44u32, 66u32, 162u32, 115u32, 10u32, 116u32, 15u32, 83u32, 108u32, 148u32, 62u32, 71u32, 71u32, 130u32, 166u32, 27u32,
+    172u32, 139u32, 133u32, 59u32, 83u32, 74u32, 41u32, 67u32, 167u32, 458864u32, 166u32, 21u32, 169u32, 96u32, 141u32, 21u32, 32u32, 26u32, 6u32, 61u32, 144u32, 167u32, 178u32, 161u32, 10u32, 138u32, 161u32, 1u32, 173u32, 62u32, 137u32, 96u32, 114u32, 116u32, 116u32, 154u32, 138u32, 151u32, 102u32, 102u32,
+    166u32, 146u32, 95u32, 60u32, 7u32, 24u32, 102u32, 48u32, 86u32, 44u32, 5701676u32, 5701676u32, 85u32, 163u32, 146u32, 70u32, 70u32, 119u32, 120u32, 2u32, 2u32, 85u32, 72u32, 116u32, 95u32, 18u32, 51u32, 97u32, 18u32, 121u32, 109u32, 129u32, 129u32, 20u32, 20u32, 20u32, 51u32, 24u32, 172u32, 86u32,
+    24u32, 87u32, 53u32, 63u32, 63u32, 162u32, 33u32, 103u32, 103u32, 103u32, 67u32, 41u32, 171u32, 118u32, 118u32, 61u32, 7u32, 55u32, 62u32, 104u32, 184u32, 21u32, 32u32, 100u32, 58u32, 154u32, 52u32, 184u32, 102u32, 7u32, 119u32, 168u32, 124u32, 76u32, 61u32, 177u32, 104u32, 21u32, 21u32, 3u32,
+    152u32, 26u32, 26u32, 2097183u32, 90u32, 67u32, 172u32, 122u32, 122u32, 168u32, 36u32, 36u32, 166u32, 64u32, 55u32, 119u32, 28u32, 108u32, 129u32, 113u32, 104u32, 19u32, 124u32, 45u32, 54u32, 47u32, 54u32, 91u32, 91u32, 123u32, 120u32, 83u32, 54u32, 54u32, 133u32, 2u32, 2u32, 2u32, 164u32, 10747927u32,
+    14u32, 93u32, 131u32, 163u32, 163u32, 1u32, 21u32, 39u32, 46u32, 163u32, 35u32, 139u32, 172u32, 153u32, 13u32, 130u32, 160u32, 46u32, 40u32, 17u32, 166u32, 171u32, 44u32, 136u32, 1114196u32, 17u32, 17u32, 104u32, 180u32, 21u32, 138u32, 160u32, 19u32, 125u32, 37u32, 33u32, 66u32, 135u32, 39u32, 159u32,
+    29u32, 29u32, 100u32, 88u32, 34u32, 177u32, 6684709u32, 102u32, 118u32, 11u32, 60u32, 37u32, 83u32, 83u32, 137u32, 117u32, 54u32, 136u32, 158u32, 37u32, 37u32, 88u32, 32u32, 11534361u32, 27u32, 61u32, 157u32, 98u32, 6u32, 5u32, 29u32, 36u32, 36u32, 149u32, 158u32, 136u32, 88u32, 56u32, 57u32, 111u32,
+    111u32, 130u32, 104u32, 82u32, 56u32, 3604534u32, 82u32, 82u32, 82u32, 82u32, 5u32, 1u32, 30u32, 77u32, 181u32, 29u32, 13u32, 44u32, 29u32, 20u32, 123u32, 124u32, 52u32, 153u32, 10879014u32, 114u32, 102u32, 84u32, 84u32, 84u32, 55u32, 100u32, 100u32, 180u32, 97u32, 169u32, 79u32, 65u32, 65u32, 62u32,
+    142u32, 30u32, 104u32, 136u32, 157u32, 84u32, 78u32, 100u32, 76u32, 136u32, 178u32, 27u32, 103u32, 49u32, 182u32, 87u32, 150u32, 58u32, 117u32, 168u32, 23u32, 32u32, 23u32, 77u32, 73u32, 148u32, 101u32, 63u32, 129u32, 42u32, 181u32, 33u32, 18u32, 18u32, 75u32, 54u32, 127u32, 64u32, 170u32, 64u32,
+    87u32, 6619193u32, 105u32, 101u32, 57u32, 87u32, 64u32, 96u32, 53u32, 53u32, 34u32, 99u32, 11u32, 32u32, 89u32, 89u32, 89u32, 53u32, 20u32, 116u32, 2097181u32, 7u32, 162u32, 3u32, 124u32, 174u32, 138u32, 85u32, 125u32, 128u32, 82u32, 171u32, 26u32, 180u32, 26u32, 146u32, 114u32, 178u32, 151u32, 7u32,
+    108u32, 138u32, 180u32, 55u32, 95u32, 34u32, 27u32, 64u32, 183u32, 83u32, 149u32, 61u32, 92u32, 81u32, 75u32, 173u32, 124u32, 121u32, 38u32, 38u32, 46u32, 140u32, 118u32, 164u32, 69u32, 75u32, 74u32, 10u32, 168u32, 119u32, 157u32, 179u32, 147u32, 96u32, 148u32, 44u32, 39u32, 109u32, 40u32, 173u32,
+    152u32, 30u32, 58u32, 115u32, 181u32, 175u32, 52u32, 14u32, 121u32, 83u32, 79u32, 120u32, 64u32, 64u32, 163u32, 68u32, 68u32, 173u32, 163u32, 131u32, 45u32, 43u32, 167u32, 17u32, 17u32, 13u32, 35u32, 34u32, 147u32, 119u32, 166u32, 156u32, 2u32, 62u32, 83u32, 156u32, 126u32, 7u32, 102u32, 17u32,
+    173u32, 183u32, 2556062u32, 77u32, 70u32, 46u32, 85u32, 85u32, 13u32, 32u32, 149u32, 126u32, 77u32, 90u32, 78u32, 173u32, 90u32, 82u32, 106u32, 135u32, 83u32, 37u32, 10u32, 39u32, 153u32, 14u32, 138u32, 178u32, 182u32, 56u32, 18u32, 68u32, 175u32, 87u32, 180u32, 106u32, 58u32, 161u32, 8u32, 89u32,
+    129u32, 5u32, 172u32, 5u32, 108u32, 156u32, 126u32, 179u32, 179u32, 39u32, 39u32, 37u32, 140u32, 140u32, 34u32, 175u32, 11403314u32, 59u32, 42u32, 58u32, 65u32, 127u32, 170u32, 138u32, 41u32, 4259901u32, 10u32, 10u32, 127u32, 107u32, 110u32, 2u32, 32u32, 184u32, 48u32, 145u32, 64u32, 138u32, 11534352u32, 138u32,
+    14u32, 62u32, 55u32, 181u32, 9u32, 125u32, 72u32, 152u32, 23u32, 52u32, 124u32, 74u32, 39u32, 159u32, 28u32, 7u32, 165u32, 161u32, 39u32, 114u32, 2u32, 11u32, 171u32, 22u32, 40u32, 133u32, 8u32, 54u32, 43u32, 64u32, 1835035u32, 66u32, 28u32, 4u32, 28u32, 46u32, 122u32, 86u32, 32u32, 135u32,
+    51u32, 27u32, 27u32, 60u32, 1u32, 180u32, 102u32, 17u32, 94u32, 52u32, 129u32, 70u32, 64u32, 101u32, 11u32, 52u32, 59u32, 36u32, 36u32, 106u32, 150u32, 174u32, 86u32, 122u32, 64u32, 72u32, 19u32, 2u32, 18u32, 1u32, 168u32, 7u32, 171u32, 137u32, 64u32, 58u32, 167u32, 44u32, 44u32, 161u32,
+    159u32, 94u32, 64u32, 39u32, 62u32, 62u32, 102u32, 34u32, 33u32, 12u32, 24u32, 66u32, 48u32, 94u32, 175u32, 33u32, 166u32, 173u32, 44u32, 24u32, 82u32, 1769543u32, 27u32, 162u32, 162u32, 159u32, 64u32, 158u32, 37u32, 17u32, 172u32, 138u32, 27u32, 132u32, 107u32, 7u32, 12u32, 180u32, 11u32, 58u32,
+    183u32, 14u32, 68u32, 87u32, 68u32, 22u32, 25u32, 63u32, 7u32, 54u32, 117u32, 2u32, 103u32, 27u32, 135u32, 89u32, 11u32, 146u32, 66u32, 93u32, 53u32, 40u32, 8u32, 13u32, 64u32, 86u32, 62u32, 75u32, 42u32, 15u32, 71u32, 39u32, 56u32, 16u32, 121u32, 137u32, 11u32, 4u32, 4u32, 178u32,
+    163u32, 83u32, 169u32, 29u32, 27u32, 27u32, 90u32, 36u32, 62u32, 37u32, 5767255u32, 119u32, 10u32, 38u32, 26u32, 2u32, 123u32, 181u32, 42u32, 87u32, 62u32, 62u32, 137u32, 132u32, 175u32, 57u32, 57u32, 93u32, 76u32, 138u32, 60u32, 61u32, 27u32, 43u32, 103u32, 103u32, 166u32, 49u32, 49u32, 87u32,
+    87u32, 74u32, 77u32, 70u32, 13u32, 25u32, 53u32, 53u32, 32u32, 23u32, 179u32, 83u32, 20u32, 63u32, 87u32, 179u32, 65u32, 36u32, 184u32, 148u32, 19u32, 29u32, 91u32, 29u32, 168u32, 128u32, 2u32, 124u32, 51u32, 118u32, 52u32, 52u32, 168u32, 65u32, 61u32, 107u32, 57u32, 4063256u32, 24u32, 24u32,
+    84u32, 54u32, 117u32, 157u32, 87u32, 165u32, 87u32, 41u32, 75u32, 124u32, 177u32, 83u32, 136u32, 90u32, 19u32, 5u32, 133u32, 66u32, 76u32, 136u32, 42u32, 18u32, 158u32, 56u32, 118u32, 40u32, 55u32, 72u32, 100u32, 48u32, 26u32, 26u32, 39u32, 38u32, 125u32, 159u32, 161u32, 81u32, 156u32, 179u32,
+    126u32, 83u32, 156u32, 156u32, 184u32, 2u32, 43u32, 37u32, 37u32, 5046420u32, 178u32, 138u32, 103u32, 11u32, 104u32, 51u32, 165u32, 148u32, 160u32, 31u32, 58u32, 42u32, 181u32, 90u32, 7u32, 23u32, 69u32, 31u32, 59u32, 133u32, 30u32, 79u32, 173u32, 124u32, 47u32, 177u32, 32u32, 62u32, 62u32, 62u32,
+    177u32, 138u32, 157u32, 21u32, 21u32, 106u32, 44u32, 114u32, 117u32, 52u32, 124u32, 13u32, 55u32, 68u32, 116u32, 47u32, 35u32, 182u32, 35u32, 35u32, 117u32, 138u32, 24u32, 182u32, 93u32, 82u32, 95u32, 17u32, 107u32, 55u32, 34u32, 18u32, 44u32, 58u32, 92u32, 55u32, 91u32, 3080246u32, 108u32, 138u32,
+    36u32, 101u32, 102u32, 9u32, 3u32, 83u32, 41u32, 135u32, 38u32, 102u32, 123u32, 48u32, 105u32, 103u32, 120u32, 171u32, 37u32, 47u32, 34u32, 3u32, 5u32, 2u32, 104u32, 7u32, 105u32, 57u32, 31u32, 129u32, 122u32, 123u32, 54u32, 45u32, 148u32, 120u32, 118u32, 37u32, 2424839u32, 72u32, 121u32, 34u32,
+    61u32, 23u32, 51u32, 65u32, 87u32, 1u32, 170u32, 10u32, 126u32, 179u32, 20u32, 121u32, 183u32, 171u32, 78u32, 100u32, 39u32, 78u32, 17u32, 137u32, 160u32, 172u32, 67u32, 30u32, 68u32, 123u32, 69u32, 104u32, 22u32, 105u32, 6u32, 78u32, 62u32, 45u32, 118u32, 119u32, 119u32, 101u32, 159u32, 135u32,
+    32u32, 125u32, 104u32, 7u32, 67u32, 81u32, 126u32, 125u32, 15u32, 1835035u32, 160u32, 27u32, 90u32, 121u32, 8u32, 118u32, 108u32, 32u32, 128u32, 2u32, 114u32, 41u32, 5u32, 108u32, 174u32, 82u32, 170u32, 71u32, 95u32, 37u32, 37u32, 18u32, 146u32, 52u32, 52u32, 45u32, 164u32, 21u32, 21u32, 85u32,
+    64u32, 56u32, 118u32, 88u32, 171u32, 63u32, 116u32, 117u32, 83u32, 100u32, 116u32, 54u32, 63u32, 17u32, 84u32, 84u32, 88u32, 88u32, 55u32, 101u32, 16u32, 85u32, 168u32, 87u32, 27u32, 169u32, 21u32, 57u32, 43u32, 46u32, 17u32, 9u32, 176u32, 183u32, 18u32, 43u32, 17u32, 17u32, 113u32, 1179754u32,
+    32u32, 10u32, 33u32, 34u32, 172u32, 83u32, 120u32, 55u32, 34u32, 166u32, 128u32, 84u32, 76u32, 35u32, 176u32, 83u32, 9u32, 122u32,
+]
+
+priv const BIGRAM_KEYS: [str; 106] = [
+    "access control", "access key", "access token", "api key", "at once", "audit trail", "auth again", "authenticate again", "auto scaling", "back pressure", "blue green", "build output", "cache hit", "cache miss", "cache stampede", "canary rollout", "cert manager", "cipher suite",
+    "circuit breaker", "client side", "code review", "cold start", "connection pool", "content security", "dead letter", "deadline budget", "dirty read", "double entry", "fail fast", "feature flag", "give up", "grace period", "graceful shutdown", "half open", "health check", "high cardinality",
+    "high dimensional", "horizontal pod", "hot data", "hot key", "hot standby", "hot storage", "how long", "how many", "how often", "in parallel", "isolation level", "keep alive", "key rotation", "layer security", "load balance", "load balancer", "load shedding", "log in",
+    "login again", "metric label", "mutual tls", "on call", "outbound email", "outbound mail", "outlier detection", "outlier ejection", "phantom read", "pod disruption", "pool size", "post mortem", "private key", "pull request", "rate limit", "rate limiter", "read committed", "read replica",
+    "refresh token", "repeatable read", "request timeout", "reverse proxy", "roll over", "rolling update", "root cause", "same time", "secret key", "server fault", "server side", "session expiry", "sign in", "sign off", "signin again", "single sign", "sliding window", "smoke test",
+    "thundering herd", "time out", "time series", "token bucket", "token rotation", "too many", "transaction id", "transaction identifier", "transport layer", "unit test", "write ahead", "write back", "write skew", "write through", "xid wraparound", "zero downtime",
+]
+
+priv const BIGRAM_VALS: [u32; 106] = [
+    104u32, 103u32, 102u32, 103u32, 53u32, 93u32, 6619173u32, 6619173u32, 65u32, 11993105u32, 54u32, 51u32, 34u32, 34u32, 34u32, 55u32, 7u32, 7u32, 18u32, 138u32, 67u32, 64u32, 21u32, 114u32, 11599919u32, 2u32, 32u32, 32u32, 18u32, 11468863u32, 2u32, 64u32, 64u32, 18u32, 19u32, 83u32, 83u32, 4259901u32, 34u32, 34u32,
+    27u32, 34u32, 2359298u32, 43u32, 4063316u32, 53u32, 32u32, 21u32, 11403375u32, 7u32, 8u32, 8u32, 18u32, 101u32, 6619173u32, 83u32, 7340039u32, 86u32, 116u32, 116u32, 18u32, 18u32, 32u32, 61u32, 2818069u32, 90u32, 103u32, 67u32, 17u32, 17u32, 32u32, 27u32, 2424934u32, 32u32, 2u32, 1u32, 82u32, 3604534u32, 90u32, 53u32,
+    103u32, 1179735u32, 138u32, 2424933u32, 101u32, 57u32, 6619173u32, 108u32, 17u32, 68u32, 34u32, 2u32, 83u32, 17u32, 5374054u32, 17u32, 2555936u32, 2555936u32, 7u32, 68u32, 32u32, 34u32, 32u32, 34u32, 39u32, 54u32,
+]
+
+priv fn lookup_concept_table(keys: [str], vals: [u32], w: str, mut out: Vec<u16>) {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match std.text.cmp(keys[mid], w) {
+            .Equal => {
+                let v = vals[mid]
+                let a = (v & 0xFFFFu32).to_u16()
+                if a != 0u16 { out.push(a) }
+                let b = (v >> 16u32).to_u16()
+                if b != 0u16 { out.push(b) }
+                return
+            }
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+}
 
 priv fn is_cjk_scalar(cp: u32) -> bool {
     (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
@@ -34,299 +179,53 @@ priv fn stem_en(tok: str) -> str {
     tok.clone()
 }
 
-priv fn push_tok(mut out: Vec<str>, mut seen: Set<str>, tok: str) {
+priv fn push_tok_and_concept(mut terms: Vec<str>, mut seen: Set<str>, mut concepts: Vec<u16>, tok: str) {
     if tok.is_empty() { return }
-    if seen.insert(tok.clone()) { out.push(tok.clone()) }
+    if seen.insert(tok.clone()) {
+        lookup_concept_table(CONCEPT_KEYS, CONCEPT_VALS, tok, mut concepts)
+        terms.push(tok.clone())
+    }
     let st = stem_en(tok)
-    if st != tok && st.len() >= 3u64 && seen.insert(st.clone()) { out.push(move st) }
+    if st != tok && st.len() >= 3u64 && seen.insert(st.clone()) {
+        lookup_concept_table(CONCEPT_KEYS, CONCEPT_VALS, st, mut concepts)
+        terms.push(move st)
+    }
 }
 
-priv fn push_ascii_word(text: str, lo: u64, hi: u64, mut out: Vec<str>, mut seen: Set<str>) {
+priv fn lookup_en_bigram(prev: str, cur: str, mut concepts: Vec<u16>) {
+    lookup_concept_table(BIGRAM_KEYS, BIGRAM_VALS, "$prev $cur", mut concepts)
+    let cs = stem_en(cur)
+    if cs != cur { lookup_concept_table(BIGRAM_KEYS, BIGRAM_VALS, "$prev $cs", mut concepts) }
+    let ps = stem_en(prev)
+    if ps != prev { lookup_concept_table(BIGRAM_KEYS, BIGRAM_VALS, "$ps $cur", mut concepts) }
+}
+
+priv fn push_ascii_word_all(
+    text: str, bs: [u8], lo: u64, hi: u64,
+    mut terms: Vec<str>, mut seen: Set<str>, mut concepts: Vec<u16>, mut trigrams: Vec<u32>, mut prev_word: str,
+) {
     if hi <= lo { return }
-    let bs = std.bytes.of_str(text)
+    if hi - lo >= 3u64 {
+        for k in lo..(hi - 2u64) {
+            trigrams.push((std.text.ascii_lower(bs[k]).to_u32() << 16u32) | (std.text.ascii_lower(bs[k + 1u64]).to_u32() << 8u32) | std.text.ascii_lower(bs[k + 2u64]).to_u32())
+        }
+    }
     let full = std.text.ascii_lower_str(text[lo..hi].clone())
-    if full.len() >= 2u64 || std.text.is_ascii_digit(bs[lo]) { push_tok(mut out, mut seen, full) }
+    if !prev_word.is_empty() { lookup_en_bigram(prev_word, full, mut concepts) }
+    prev_word = full.clone()
+    if full.len() >= 2u64 || std.text.is_ascii_digit(bs[lo]) { push_tok_and_concept(mut terms, mut seen, mut concepts, full) }
     let seg = lo
     for i in (lo + 1u64)..hi {
         let prev = bs[i - 1u64]; let cur = bs[i]
         let split = (std.text.is_ascii_lower(prev) && std.text.is_ascii_upper(cur))
+            || (std.text.is_ascii_digit(prev) && std.text.is_ascii_upper(cur))
             || (i + 1u64 < hi && std.text.is_ascii_upper(prev) && std.text.is_ascii_upper(cur) && std.text.is_ascii_lower(bs[i + 1u64]))
         if split {
-            if i - seg >= 2u64 { push_tok(mut out, mut seen, std.text.ascii_lower_str(text[seg..i].clone())) }
+            if i - seg >= 2u64 { push_tok_and_concept(mut terms, mut seen, mut concepts, std.text.ascii_lower_str(text[seg..i].clone())) }
             seg = i
         }
     }
-    if seg > lo && hi - seg >= 2u64 { push_tok(mut out, mut seen, std.text.ascii_lower_str(text[seg..hi].clone())) }
-}
-
-priv fn emit_cjk_ngrams(cps: [std.text.Char], mut out: Vec<str>, mut seen: Set<str>) {
-    let n = cps.len()
-    for i in 0u64..n {
-        let b1 = std.text.Builder.with_capacity(4u64); b1.push_char(cps[i]); let u = b1.finish()
-        if seen.insert(u.clone()) { out.push(move u) }
-        if i + 1u64 < n {
-            let b2 = std.text.Builder.with_capacity(8u64); b2.push_char(cps[i]); b2.push_char(cps[i + 1u64]); let s = b2.finish()
-            if seen.insert(s.clone()) { out.push(move s) }
-        }
-        if i + 2u64 < n {
-            let b3 = std.text.Builder.with_capacity(12u64); b3.push_char(cps[i]); b3.push_char(cps[i + 1u64]); b3.push_char(cps[i + 2u64]); let s = b3.finish()
-            if seen.insert(s.clone()) { out.push(move s) }
-        }
-    }
-}
-
-pub fn tokenize_terms(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let seen: Set<str> = Set.new()
-    let bs = std.bytes.of_str(text)
-    let i: u64 = 0u64
-    let cjk: Vec<std.text.Char> = []
-    while i < bs.len() {
-        let b = bs[i]
-        if b < 0x80u8 {
-            if !cjk.is_empty() { emit_cjk_ngrams(cjk.view_of(), mut out, mut seen); cjk.clear() }
-            if std.text.is_ascii_alnum(b) {
-                let lo = i
-                while i < bs.len() && std.text.is_ascii_alnum(bs[i]) { i += 1u64 }
-                push_ascii_word(text, lo, i, mut out, mut seen)
-            } else { i += 1u64 }
-        } else {
-            let dec = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => { i += 1u64; continue } }
-            i += dec.len
-            if is_cjk_scalar(dec.c) { cjk.push(dec.c) }
-            else if !cjk.is_empty() { emit_cjk_ngrams(cjk.view_of(), mut out, mut seen); cjk.clear() }
-        }
-    }
-    if !cjk.is_empty() { emit_cjk_ngrams(cjk.view_of(), mut out, mut seen) }
-    out
-}
-
-priv fn match_concept_tok(w: str, mut out: Vec<u16>) {
-    match w {
-        "gateway" | "ingress" | "edge" | "proxy" | "router" | "envoy" | "nginx" | "网关" | "入口" | "代理" => out.push(1u16)
-        "timeout" | "deadline" | "hang" | "abort" | "wait" | "超时" | "时限" | "等待" => out.push(2u16)
-        "port" | "listen" | "bind" | "socket" | "端口" | "监听" => out.push(3u16)
-        "host" | "hostname" | "domain" | "fqdn" | "address" | "addr" | "主机" | "域名" | "地址" => out.push(4u16)
-        "endpoint" | "url" | "uri" | "route" | "api" | "rest" | "接口" | "端点" | "路由" => out.push(5u16)
-        "dns" | "resolver" | "nameserver" | "cname" | "解析" => out.push(6u16)
-        "tls" | "ssl" | "https" | "cert" | "certificate" | "cipher" | "x509" | "证书" | "加密" => out.push(7u16)
-        "lb" | "balancer" | "upstream" | "backend" | "负载" | "上游" | "后端" => out.push(8u16)
-        "firewall" | "acl" | "allowlist" | "blocklist" | "cidr" | "whitelist" | "防火" | "白名" | "黑名" => out.push(9u16)
-        "vpc" | "subnet" | "network" | "mesh" | "tunnel" | "vpn" | "网络" | "子网" | "隧道" => out.push(10u16)
-        "region" | "zone" | "datacenter" | "dc" | "site" | "geo" | "location" | "locat" | "located" | "az" | "区域" | "地区" | "机房" | "位置" | "可用区" => out.push(11u16)
-        "cdn" | "cloudfront" | "fastly" | "distribution" | "加速" | "分发" => out.push(12u16)
-        "bandwidth" | "throughput" | "qps" | "rps" | "traffic" | "带宽" | "吞吐" | "流量" => out.push(13u16)
-        "protocol" | "http" | "grpc" | "websocket" | "tcp" | "udp" | "协议" => out.push(14u16)
-        "header" | "cors" | "metadata" | "请求头" | "响应头" => out.push(15u16)
-        "webhook" | "callback" | "回调" | "钩子" => out.push(16u16)
-        "ratelimit" | "throttle" | "quota" | "burst" | "backpressure" | "限流" | "节流" | "配额" => out.push(17u16)
-        "circuit" | "breaker" | "bulkhead" | "degradation" | "fallback" | "熔断" | "降级" | "兜底" => out.push(18u16)
-        "healthcheck" | "probe" | "liveness" | "readiness" | "heartbeat" | "健康" | "探针" | "心跳" => out.push(19u16)
-        "latency" | "p99" | "p95" | "p50" | "rtt" | "slow" | "delay" | "延迟" | "耗时" => out.push(20u16)
-        "connection" | "conn" | "pool" | "keepalive" | "idle" | "handshake" | "连接" | "长连" => out.push(21u16)
-        "compress" | "compression" | "gzip" | "zstd" | "brotli" | "deflate" | "压缩" | "解压" => out.push(22u16)
-        "serializ" | "serialization" | "json" | "protobuf" | "wire" | "encode" | "encoding" | "format" | "编码" | "格式" | "序列化" => out.push(23u16)
-        "pagination" | "cursor" | "offset" | "page" | "batch" | "chunk" | "分页" | "游标" | "批次" => out.push(24u16)
-        "idempotent" | "idempotency" | "dedup" | "deduplicat" | "replay" | "幂等" | "去重" => out.push(25u16)
-        "database" | "db" | "datastore" | "sql" | "postgres" | "postgresql" | "mysql" | "sqlite" | "数据库" | "数据" | "存储库" => out.push(26u16)
-        "replica" | "standby" | "secondary" | "follower" | "mirror" | "failover" | "副本" | "备库" | "从库" | "镜像" | "容灾" => out.push(27u16)
-        "copy" => { out.push(27u16); out.push(29u16) }
-        "primary" | "master" | "leader" | "writer" | "主库" | "主节" => out.push(28u16)
-        "backup" | "snapshot" | "dump" | "restore" | "recovery" | "recover" | "rpo" | "rto" | "备份" | "快照" | "恢复" => out.push(29u16)
-        "schema" | "table" | "column" | "row" | "ddl" | "表结" | "模式" => out.push(30u16)
-        "index" | "posting" | "btree" | "inverted" | "fulltext" | "索引" | "检索" | "查询" => out.push(31u16)
-        "transaction" | "acid" | "isolation" | "deadlock" | "wal" | "事务" | "死锁" => out.push(32u16)
-        "shard" | "partition" | "bucket" | "cluster" | "rebalance" | "分片" | "分区" | "集群" => out.push(33u16)
-        "cache" | "redis" | "memcached" | "hot" | "buffer" | "memo" | "缓存" | "热点" => out.push(34u16)
-        "evict" | "eviction" | "lru" | "lfu" | "discard" | "purge" | "flush" | "drop" | "throw" | "淘汰" | "驱逐" | "清理" | "清除" => out.push(35u16)
-        "retain" | "retention" | "keep" | "preserv" | "preserve" | "archive" | "archiv" | "lifecycle" | "保留" | "留存" | "归档" | "保存" | "多久" => out.push(36u16)
-        "expir" | "expire" | "expiry" | "expiration" | "ttl" | "valid" | "lifetime" | "lease" | "reauth" | "过期" | "失效" | "有效" | "有效期" | "租约" => out.push(37u16)
-        "blob" | "s3" | "gcs" | "file" | "disk" | "storage" | "store" | "存储" | "文件" | "磁盘" => out.push(38u16)
-        "compact" | "compaction" | "vacuum" | "gc" | "sweep" | "reclaim" | "prune" | "回收" | "整理" => out.push(39u16)
-        "consistency" | "quorum" | "crdt" | "sync" | "converge" | "一致" | "同步" | "收敛" => out.push(40u16)
-        "directory" | "dir" | "path" | "mount" | "volume" | "filesystem" | "fs" | "目录" | "路径" | "挂载" => out.push(41u16)
-        "checksum" | "digest" | "hash" | "crc" | "blake3" | "sha256" | "integrity" | "verify" | "校验" | "摘要" | "哈希" | "完整" => out.push(42u16)
-        "capacity" | "limit" | "max" | "ceiling" | "cap" | "threshold" | "bound" | "上限" | "限制" | "容量" | "阈值" | "最大" => out.push(43u16)
-        "memory" | "ram" | "heap" | "rss" | "oom" | "alloc" | "leak" | "内存" | "分配" | "泄漏" => out.push(44u16)
-        "cpu" | "core" | "compute" | "thread" | "process" | "affinity" | "线程" | "进程" | "计算" => out.push(45u16)
-        "stream" | "event" | "topic" | "queue" | "kafka" | "broker" | "pubsub" | "队列" | "主题" => out.push(46u16)
-        "consumer" | "producer" | "lag" | "dlq" | "消费" | "生产" | "死信" | "积压" => out.push(47u16)
-        "warehouse" | "analytics" | "olap" | "etl" | "数仓" | "分析" | "离线" => out.push(48u16)
-        "export" | "import" | "seed" | "导出" | "导入" => out.push(49u16)
-        "kms" | "vault" | "keyring" | "ciphertext" => out.push(50u16)
-        "artifact" | "build" | "output" | "binary" | "bundle" | "package" | "dist" | "compil" | "compile" | "产物" | "构建" | "编译" | "打包" => out.push(51u16)
-        "runner" | "worker" | "executor" | "job" | "task" | "pipeline" | "ci" | "运行" | "运行器" | "执行" | "执行器" | "作业" | "任务" | "流水线" => out.push(52u16)
-        "concurren" | "concurrency" | "concurrent" | "parallel" | "simultaneous" | "simultaneously" | "slot" | "并发" | "并行" | "同时" => out.push(53u16)
-        "deploy" | "deployment" | "release" | "rollout" | "ship" | "prod" | "production" | "launch" | "部署" | "发布" | "上线" => out.push(54u16)
-        "staging" | "canary" | "preview" | "dev" | "sandbox" | "environment" | "env" | "预发" | "灰度" | "环境" => out.push(55u16)
-        "rollback" | "revert" | "undo" | "downgrade" | "回滚" | "撤销" | "退回" => out.push(56u16)
-        "approv" | "approve" | "approval" | "signoff" | "review" | "gate" | "authoriz" | "authorize" | "审批" | "批准" | "审核" | "签核" | "门禁" => out.push(57u16)
-        "sign" => { out.push(57u16); out.push(101u16) }
-        "version" | "semver" | "tag" | "pin" | "upgrade" | "bump" | "compat" | "版本" | "标签" | "升级" | "兼容" => out.push(58u16)
-        "dependency" | "dep" | "lockfile" | "vendor" | "crate" | "module" | "library" | "依赖" | "模块" => out.push(59u16)
-        "container" | "docker" | "image" | "registry" | "oci" | "容器" | "仓库" => out.push(60u16)
-        "kubernetes" | "k8s" | "pod" | "helm" | "namespace" | "编排" | "扩缩" => out.push(61u16)
-        "schedule" | "cron" | "interval" | "periodic" | "cadence" | "daily" | "weekly" | "hourly" | "定时" | "周期" | "计划" | "每天" | "每周" => out.push(62u16)
-        "config" | "configuration" | "setting" | "flag" | "param" | "parameter" | "配置" | "参数" | "开关" | "选项" => out.push(63u16)
-        "startup" | "boot" | "init" | "warmup" | "shutdown" | "graceful" | "启动" | "初始" | "关闭" => out.push(64u16)
-        "scale" | "scaling" | "autoscale" | "autoscaling" | "horizontal" | "vertical" | "扩容" | "缩容" | "弹性" => out.push(65u16)
-        "git" | "branch" | "commit" | "merge" | "rebase" | "main" | "分支" | "提交" | "合并" | "主干" => out.push(66u16)
-        "pr" | "mr" | "diff" | "patch" | "评审" | "补丁" => out.push(67u16)
-        "test" | "testing" | "unit" | "integration" | "e2e" | "fuzz" | "bench" | "benchmark" | "coverage" | "测试" | "单测" | "压测" | "覆盖" => out.push(68u16)
-        "lint" | "formatter" | "clippy" | "style" | "规范" | "检查" => out.push(69u16)
-        "compiler" | "toolchain" | "linker" | "abi" | "optimiz" | "optimize" | "工具链" | "优化" => out.push(70u16)
-        "migrat" | "migration" | "cutover" | "backfill" | "迁移" | "切换" | "回填" => out.push(71u16)
-        "maintenance" | "window" | "freeze" | "blackout" | "downtime" | "outage" | "维护" | "停机" | "故障" => out.push(72u16)
-        "serverless" | "lambda" | "cloudrun" => out.push(73u16)
-        "monorepo" | "workspace" | "submodule" | "工作区" => out.push(74u16)
-        "cli" | "command" | "subcommand" | "stdio" | "shell" | "命令" | "指令" => out.push(75u16)
-        "sdk" | "client" | "driver" | "adapter" | "plugin" | "extension" | "客户" | "驱动" | "插件" => out.push(76u16)
-        "mcp" | "tool" | "server" | "rpc" | "jsonrpc" | "transport" | "工具" | "服务" => out.push(77u16)
-        "script" | "automation" | "makefile" | "hook" | "trigger" | "脚本" | "自动" | "触发" => out.push(78u16)
-        "template" | "scaffold" | "generator" | "模板" => out.push(79u16)
-        "download" | "artifactory" => out.push(80u16)
-        "log" | "logging" | "diagnostic" | "journal" | "stderr" | "日志" | "诊断" => out.push(81u16)
-        "rotat" | "rotate" | "rotation" | "roll" | "rollover" | "split" | "truncate" | "轮转" | "切割" | "滚动" => out.push(82u16)
-        "metric" | "telemetry" | "measurement" | "monitor" | "prometheus" | "stat" | "dashboard" | "指标" | "监控" | "度量" | "遥测" | "面板" => out.push(83u16)
-        "sampl" | "sample" | "sampling" | "collect" | "collection" | "frequency" | "scrape" | "采样" | "采集" | "频率" | "抓取" => out.push(84u16)
-        "rate" => { out.push(84u16); out.push(17u16) }
-        "trace" | "tracing" | "span" | "opentelemetry" | "otel" | "追踪" | "链路" => out.push(85u16)
-        "alert" | "alerting" | "pager" | "oncall" | "incident" | "escalation" | "告警" | "值班" | "事件" => out.push(86u16)
-        "error" | "fault" | "exception" | "crash" | "panic" | "bug" | "错误" | "异常" | "崩溃" | "缺陷" => out.push(87u16)
-        "fail" | "failure" | "失败" => { out.push(87u16); out.push(88u16) }
-        "retry" | "repeat" | "backoff" | "jitter" | "attempt" | "redeliver" | "重试" | "退避" | "重复" => out.push(88u16)
-        "sla" | "slo" | "sli" | "availability" | "uptime" | "可用" => out.push(89u16)
-        "postmortem" | "debug" | "troubleshoot" | "triage" | "根因" | "复盘" | "调试" | "排查" => out.push(90u16)
-        "profile" | "profiling" | "flamegraph" | "bottleneck" | "hotspot" | "瓶颈" | "性能" => out.push(91u16)
-        "status" | "health" | "healthy" | "degraded" | "doctor" | "状态" => out.push(92u16)
-        "audit" | "compliance" | "governance" | "provenance" | "lineage" | "审计" | "合规" | "溯源" => out.push(93u16)
-        "conflict" | "contested" | "divergence" | "fork" | "collision" | "arbitration" | "冲突" | "分歧" | "仲裁" => out.push(94u16)
-        "drift" | "stale" | "outdated" | "obsolete" | "invalidate" | "漂移" | "过时" => out.push(95u16)
-        "suppress" | "silence" | "mute" | "noise" => out.push(96u16)
-        "saturation" | "exhausted" | "overflow" => out.push(97u16)
-        "chaos" | "resilience" => out.push(98u16)
-        "sink" | "collector" | "forwarder" => out.push(99u16)
-        "redact" | "mask" | "scrub" | "sanitiz" | "sanitize" | "pii" | "anonymize" | "脱敏" | "遮蔽" | "敏感" => out.push(100u16)
-        "session" | "auth" | "login" | "signin" | "authenticat" | "authenticate" | "logout" | "会话" | "登录" | "认证" | "鉴权" => out.push(101u16)
-        "token" | "jwt" | "oauth" | "oidc" | "bearer" | "cookie" | "令牌" | "凭证" | "票据" => out.push(102u16)
-        "secret" | "credential" | "password" | "passwd" | "apikey" | "passphrase" | "密钥" | "秘钥" | "密码" | "口令" | "机密" => out.push(103u16)
-        "permission" | "role" | "rbac" | "iam" | "policy" | "scope" | "privilege" | "access" | "权限" | "角色" | "访问" | "策略" => out.push(104u16)
-        "encrypt" | "encryption" | "decrypt" | "signature" | "hmac" | "keypair" | "签名" | "私钥" | "解密" => out.push(105u16)
-        "trust" | "untrusted" | "boundary" | "containment" | "沙箱" | "隔离" | "信任" => out.push(106u16)
-        "vulnerability" | "cve" | "advisory" | "hardening" | "漏洞" | "加固" | "扫描" => out.push(107u16)
-        "mfa" | "2fa" | "sso" | "identity" | "principal" | "user" | "account" | "身份" | "用户" | "账号" => out.push(108u16)
-        "symlink" | "chmod" | "ownership" => out.push(109u16)
-        "ddos" | "captcha" | "waf" | "bot" => out.push(110u16)
-        "revoke" | "revocation" => out.push(111u16)
-        "mtls" | "attestation" => out.push(112u16)
-        "gdpr" | "privacy" | "consent" | "隐私" => out.push(113u16)
-        "csrf" | "xss" | "injection" | "escape" => out.push(114u16)
-        "immutable" | "immutability" | "tamper" | "merkle" => out.push(115u16)
-        "mail" | "email" | "smtp" | "outbound" | "message" | "notification" | "notify" | "邮件" | "通知" | "消息" => out.push(116u16)
-        "deliver" | "delivery" | "send" | "dispatch" | "channel" | "relay" | "发送" | "投递" | "通道" | "渠道" | "派发" => out.push(117u16)
-        "payment" | "billing" | "charge" | "invoice" | "checkout" | "stripe" | "refund" | "pay" | "支付" | "计费" | "扣款" | "账单" | "结算" | "退款" => out.push(118u16)
-        "order" | "cart" | "subscription" | "plan" | "tier" | "pricing" | "订单" | "订阅" | "套餐" => out.push(119u16)
-        "customer" | "tenant" | "org" | "project" | "租户" | "组织" | "项目" => out.push(120u16)
-        "owner" | "maintainer" | "team" | "lead" | "steward" | "contact" | "负责" | "维护者" | "团队" | "联系" => out.push(121u16)
-        "preference" | "pref" | "convention" | "default" | "guideline" | "偏好" | "习惯" | "约定" | "默认" => out.push(122u16)
-        "rule" | "guard" | "constraint" | "invariant" | "forbid" | "ban" | "prohibit" | "规则" | "约束" | "禁止" | "守卫" => out.push(123u16)
-        "procedure" | "runbook" | "playbook" | "workflow" | "step" | "checklist" | "sop" | "流程" | "步骤" | "手册" | "指南" => out.push(124u16)
-        "doc" | "documentation" | "readme" | "spec" | "design" | "adr" | "wiki" | "文档" | "说明" | "设计" => out.push(125u16)
-        "language" | "locale" | "i18n" | "translation" | "timezone" | "utf8" | "语言" | "时区" | "翻译" => out.push(126u16)
-        "editor" | "ide" | "vim" | "vscode" | "shortcut" => out.push(127u16)
-        "cost" | "spend" | "budget" | "expense" | "finops" | "成本" | "预算" | "费用" => out.push(128u16)
-        "priority" | "severity" | "critical" | "urgent" | "p0" | "p1" | "优先" | "紧急" => out.push(129u16)
-        "milestone" | "eta" | "roadmap" | "quarter" => out.push(130u16)
-        "thirdparty" | "provider" => out.push(131u16)
-        "feature" | "capability" | "experiment" | "功能" | "实验" => out.push(132u16)
-        "model" | "llm" | "inference" | "prompt" | "context" | "embedding" | "模型" | "推理" | "上下文" => out.push(133u16)
-        "agent" | "assistant" | "copilot" | "autonomy" => out.push(134u16)
-        "recall" | "fact" | "claim" | "knowledge" | "truth" | "记忆" | "召回" | "事实" | "知识" => out.push(135u16)
-        "search" | "ranking" | "score" | "match" | "relevance" | "retrieval" | "搜索" | "排序" => out.push(136u16)
-        "graph" | "node" | "hop" | "relation" | "entity" | "link" | "图谱" | "节点" | "实体" | "关联" => out.push(137u16)
-        "web" | "frontend" | "ui" | "browser" | "react" | "css" | "dom" | "ssr" | "前端" | "界面" => out.push(138u16)
-        "mobile" | "ios" | "android" | "app" | "push" => out.push(139u16)
-        "validat" | "validation" | "strict" => out.push(140u16)
-        "lock" | "mutex" | "flock" | "filelock" => out.push(141u16)
-        "dispatching" | "scheduler" => out.push(142u16)
-        "checkpoint" => out.push(143u16)
-        "egress" | "bastion" | "nat" => out.push(144u16)
-        "cold" | "warm" | "glacier" => out.push(145u16)
-        "observability" | "sre" | "devops" | "ops" | "可观测" | "运维" => out.push(146u16)
-        "ticket" | "support" | "feedback" => out.push(147u16)
-        "architecture" | "component" | "service" | "svc" | "microservice" | "layer" | "架构" | "组件" | "微服" => out.push(148u16)
-        "state" | "transition" | "active" | "retired" => out.push(149u16)
-        "semaphore" | "barrier" | "fairness" | "信号量" => out.push(150u16)
-        "gpu" | "nvme" | "ssd" | "hardware" => out.push(151u16)
-        "linux" | "macos" | "windows" | "kernel" | "syscall" | "posix" => out.push(152u16)
-        "rust" | "blood" | "python" | "golang" | "typescript" | "java" => out.push(153u16)
-        "cargo" | "npm" | "pip" | "brew" | "apt" => out.push(154u16)
-        "dotenv" | "envvar" => out.push(155u16)
-        "date" | "time" | "timestamp" | "epoch" | "utc" | "clock" | "duration" | "日期" | "时间" | "时长" => out.push(156u16)
-        "report" | "summary" | "scorecard" | "报告" | "汇总" => out.push(157u16)
-        "delete" | "remove" | "retract" | "tombstone" | "cleanup" | "删除" | "撤回" => out.push(158u16)
-        "create" | "insert" | "assert" | "write" | "record" | "新增" | "创建" | "写入" | "记录" => out.push(159u16)
-        "read" | "fetch" | "lookup" | "deref" | "inspect" | "query" | "读取" | "获取" | "查看" => out.push(160u16)
-        _ => {}
-    }
-}
-
-priv fn match_en_bigram(a: str, b: str, mut out: Vec<u16>) {
-    match "$a $b" {
-        "front door" | "reverse proxy" => out.push(1u16)
-        "give up" | "gives up" | "time out" => out.push(2u16)
-        "load balancer" | "load balance" => out.push(8u16)
-        "rate limit" | "back pressure" => out.push(17u16)
-        "circuit breaker" => out.push(18u16)
-        "health check" => out.push(19u16)
-        "read replica" | "standby copy" | "hot standby" => out.push(27u16)
-        "write ahead" => out.push(32u16)
-        "hot storage" | "hot data" => out.push(34u16)
-        "throw out" | "thrown out" | "throws out" => out.push(35u16)
-        "how long" => { out.push(36u16); out.push(37u16); out.push(2u16) }
-        "in again" | "authenticate again" | "login again" | "signin again" | "auth again" => { out.push(37u16); out.push(101u16) }
-        "dead letter" => out.push(47u16)
-        "compiled output" | "build output" => out.push(51u16)
-        "same time" | "at once" | "in parallel" => out.push(53u16)
-        "blue green" | "zero downtime" => out.push(54u16)
-        "sign off" | "signs off" => out.push(57u16)
-        "feature flag" => out.push(63u16)
-        "cold start" | "grace period" => out.push(64u16)
-        "pull request" | "code review" => out.push(67u16)
-        "unit test" | "smoke test" => out.push(68u16)
-        "roll over" | "rolls over" => out.push(82u16)
-        "how often" => { out.push(84u16); out.push(62u16) }
-        "on call" => out.push(86u16)
-        "root cause" | "post mortem" => out.push(90u16)
-        "audit trail" => out.push(93u16)
-        "log in" | "sign in" | "signed in" | "logged in" => out.push(101u16)
-        "api key" | "secret key" | "access key" | "private key" => out.push(103u16)
-        "access control" => out.push(104u16)
-        "single sign" => out.push(108u16)
-        "key rotation" => out.push(111u16)
-        "outbound email" | "outbound mail" => out.push(116u16)
-        "how many" => out.push(43u16)
-        _ => {}
-    }
-}
-
-pub fn extract_concepts(text: str) -> Vec<u16> {
-    let out: Vec<u16> = []
-    for tok in tokenize_terms(text) { match_concept_tok(tok, mut out) }
-    let bs = std.bytes.of_str(text)
-    let prev = ""
-    let i: u64 = 0u64
-    while i < bs.len() {
-        if std.text.is_ascii_alnum(bs[i]) {
-            let lo = i
-            while i < bs.len() && std.text.is_ascii_alnum(bs[i]) { i += 1u64 }
-            let cur = std.text.ascii_lower_str(text[lo..i].clone())
-            if !prev.is_empty() { match_en_bigram(prev, cur, mut out) }
-            prev = move cur
-        } else { i += 1u64 }
-    }
-    out.sort(); out.dedup()
-    out
+    if seg > lo && hi - seg >= 2u64 { push_tok_and_concept(mut terms, mut seen, mut concepts, std.text.ascii_lower_str(text[seg..hi].clone())) }
 }
 
 @overflow(wrap)
@@ -335,40 +234,120 @@ priv fn hash_cjk_gram(a: u32, b: u32, c: u32) -> u32 {
     0x8000_0000u32 | (h & 0x7FFF_FFFFu32)
 }
 
-priv fn push_cjk_trigrams(cjk: [std.text.Char], mut out: Vec<u32>) {
-    for k in 0u64..cjk.len() {
-        if k + 1u64 < cjk.len() { out.push(hash_cjk_gram(cjk[k], cjk[k + 1u64], 0u32)) }
-        if k + 2u64 < cjk.len() { out.push(hash_cjk_gram(cjk[k], cjk[k + 1u64], cjk[k + 2u64])) }
+priv fn flush_cjk_all(
+    mut cjk: Vec<std.text.Char>,
+    mut terms: Vec<str>, mut seen: Set<str>, mut concepts: Vec<u16>, mut trigrams: Vec<u32>,
+) {
+    let n = cjk.len()
+    for i in 0u64..n {
+        let b1 = std.text.Builder.with_capacity(4u64); b1.push_char(cjk[i]); let u = b1.finish()
+        if seen.insert(u.clone()) { lookup_concept_table(CONCEPT_KEYS, CONCEPT_VALS, u, mut concepts); terms.push(move u) }
+        if i + 1u64 < n {
+            trigrams.push(hash_cjk_gram(cjk[i], cjk[i + 1u64], 0u32))
+            let b2 = std.text.Builder.with_capacity(8u64); b2.push_char(cjk[i]); b2.push_char(cjk[i + 1u64]); let s = b2.finish()
+            if seen.insert(s.clone()) { lookup_concept_table(CONCEPT_KEYS, CONCEPT_VALS, s, mut concepts); terms.push(move s) }
+        }
+        if i + 2u64 < n {
+            trigrams.push(hash_cjk_gram(cjk[i], cjk[i + 1u64], cjk[i + 2u64]))
+            let b3 = std.text.Builder.with_capacity(12u64); b3.push_char(cjk[i]); b3.push_char(cjk[i + 1u64]); b3.push_char(cjk[i + 2u64]); let s = b3.finish()
+            if seen.insert(s.clone()) { lookup_concept_table(CONCEPT_KEYS, CONCEPT_VALS, s, mut concepts); terms.push(move s) }
+        }
     }
+    cjk.clear()
 }
 
-pub fn extract_trigrams(text: str) -> Vec<u32> {
-    let out: Vec<u32> = []
-    let bs = std.bytes.of_str(text)
-    let i: u64 = 0u64
-    let cjk: Vec<std.text.Char> = []
+pub fn analyze_text(text: str) -> TextAnalysis {
+    let terms: Vec<str> = []; let seen: Set<str> = Set.new()
+    let concepts: Vec<u16> = []; let trigrams: Vec<u32> = []
+    let bs = std.bytes.of_str(text); let i: u64 = 0u64
+    let cjk: Vec<std.text.Char> = []; let prev_word = ""
     while i < bs.len() {
         let b = bs[i]
         if b < 0x80u8 {
-            if !cjk.is_empty() { push_cjk_trigrams(cjk.view_of(), mut out); cjk.clear() }
+            if !cjk.is_empty() { flush_cjk_all(mut cjk, mut terms, mut seen, mut concepts, mut trigrams) }
             if std.text.is_ascii_alnum(b) {
                 let lo = i
                 while i < bs.len() && std.text.is_ascii_alnum(bs[i]) { i += 1u64 }
-                if i - lo >= 3u64 {
-                    for k in lo..(i - 2u64) {
-                        out.push((std.text.ascii_lower(bs[k]).to_u32() << 16u32) | (std.text.ascii_lower(bs[k + 1u64]).to_u32() << 8u32) | std.text.ascii_lower(bs[k + 2u64]).to_u32())
-                    }
-                }
+                push_ascii_word_all(text, bs, lo, i, mut terms, mut seen, mut concepts, mut trigrams, mut prev_word)
             } else { i += 1u64 }
         } else {
             let dec = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => { i += 1u64; continue } }
             i += dec.len
-            if is_cjk_scalar(dec.c) { cjk.push(dec.c) }
+            if is_cjk_scalar(dec.c) { prev_word = ""; cjk.push(dec.c) }
+            else if !cjk.is_empty() { flush_cjk_all(mut cjk, mut terms, mut seen, mut concepts, mut trigrams) }
         }
     }
-    if !cjk.is_empty() { push_cjk_trigrams(cjk.view_of(), mut out) }
+    if !cjk.is_empty() { flush_cjk_all(mut cjk, mut terms, mut seen, mut concepts, mut trigrams) }
+    concepts.sort(); concepts.dedup()
+    trigrams.sort(); trigrams.dedup()
+    TextAnalysis { terms: move terms, concepts: move concepts, trigrams: move trigrams }
+}
+
+pub fn tokenize_terms(text: str) -> Vec<str> { analyze_text(text).terms }
+pub fn extract_concepts(text: str) -> Vec<u16> { analyze_text(text).concepts }
+pub fn extract_trigrams(text: str) -> Vec<u32> { analyze_text(text).trigrams }
+
+pub fn delete1_hashes(term: str) -> Vec<u64> {
+    let n = term.len()
+    if n < 4u64 || n > 24u64 { return [] }
+    let has_alpha = false
+    for i in 0u64..n {
+        let b = std.text.byte(term, i)
+        if b >= 0x80u8 { return [] }
+        if std.text.is_ascii_alpha(b) { has_alpha = true }
+    }
+    if !has_alpha { return [] }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let tmp: [u8; 24] = [0u8; 24]
+    for skip in 0u64..n {
+        if skip > 0u64 && std.text.ascii_lower(std.text.byte(term, skip)) == std.text.ascii_lower(std.text.byte(term, skip - 1u64)) { continue }
+        let w: u64 = 0u64
+        for j in 0u64..n {
+            if j != skip { tmp[w] = std.text.ascii_lower(std.text.byte(term, j)); w += 1u64 }
+        }
+        out.push(std.hash.xxh64(tmp[0..(n - 1u64)], 0u64))
+    }
     out.sort(); out.dedup()
     out
+}
+
+pub fn is_edit1(a: str, b: str) -> bool {
+    let na = a.len(); let nb = b.len()
+    if na == nb {
+        let i: u64 = 0u64
+        while i < na && std.text.ascii_lower(std.text.byte(a, i)) == std.text.ascii_lower(std.text.byte(b, i)) { i += 1u64 }
+        if i == na { return true }
+        let sub_ok = for k in (i + 1u64)..na {
+            if std.text.ascii_lower(std.text.byte(a, k)) != std.text.ascii_lower(std.text.byte(b, k)) { break false }
+        } else { true }
+        if sub_ok { return true }
+        if i + 1u64 < na && std.text.ascii_lower(std.text.byte(a, i)) == std.text.ascii_lower(std.text.byte(b, i + 1u64))
+            && std.text.ascii_lower(std.text.byte(a, i + 1u64)) == std.text.ascii_lower(std.text.byte(b, i))
+        {
+            for k in (i + 2u64)..na {
+                if std.text.ascii_lower(std.text.byte(a, k)) != std.text.ascii_lower(std.text.byte(b, k)) { return false }
+            }
+            return true
+        }
+        return false
+    }
+    if na + 1u64 == nb {
+        let i: u64 = 0u64
+        while i < na && std.text.ascii_lower(std.text.byte(a, i)) == std.text.ascii_lower(std.text.byte(b, i)) { i += 1u64 }
+        for k in i..na {
+            if std.text.ascii_lower(std.text.byte(a, k)) != std.text.ascii_lower(std.text.byte(b, k + 1u64)) { return false }
+        }
+        return true
+    }
+    if nb + 1u64 == na {
+        let i: u64 = 0u64
+        while i < nb && std.text.ascii_lower(std.text.byte(a, i)) == std.text.ascii_lower(std.text.byte(b, i)) { i += 1u64 }
+        for k in i..nb {
+            if std.text.ascii_lower(std.text.byte(a, k + 1u64)) != std.text.ascii_lower(std.text.byte(b, k)) { return false }
+        }
+        return true
+    }
+    false
 }
 
 priv fn parse_digits_i64(bs: [u8], lo: u64, n: u64) -> i64 fails { CoreError } {

@@ -52,11 +52,11 @@ norma claim --space default --slot svc:api.port --value 7070 --trust verified --
 norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
 ```
 
-其他原生 v2 命令：`norma deref <id> --provenance --json`、`norma inspect --doctor --json`、`norma admin sync <other.jsonl>`（多智能体 CRDT 日志收敛）、`norma admin compact` 与 `norma admin export --format jsonl|backup|markdown --out <path>`。
+其他原生 v2 命令：`norma deref <id> --provenance --json`、`norma inspect --doctor --json`、`norma project --since-seq <seq>`（因果增量投影）、`norma project --as-of-ms <ms|ISO>`（历史时间点回放）、`norma admin sync <dir-or.jsonl>`（含 Blob 的多智能体 CRDT 收敛）、`norma admin compact`、`norma admin export --format jsonl|backup|markdown --out <path>`，以及 `./scripts/package-linux.sh`（确定性 Linux `.pyz` 与 `.mcpb` 打包）。
 
 ## 接入 MCP
 
-在本地 stdio MCP 客户端中将命令指向 `target/release/norma`，参数设为 `["--data-dir", "/abs/path/to/store", "mcp"]`。Norma v2 仅暴露 **4 个扁平 Schema 原生工具**：`mem_claim`、`mem_project`、`mem_deref`、`mem_inspect`。详见[可运行 Python 示例](docs/mcp.md)。
+在本地 stdio MCP 客户端中将命令指向 `target/release/norma`，参数设为 `["--data-dir", "/abs/path/to/store", "mcp"]`（支持 `lazy_lock` 多客户端共存、`--read-only` / `chmod 0500` 只读库以及 `--workspace-dir` 锚点边界限制）。Norma v2 仅暴露 **4 个带字段说明与枚举的扁平 Schema 原生工具**：`mem_claim`、`mem_project`、`mem_deref`、`mem_inspect`。详见[可运行 Python 示例](docs/mcp.md)。
 
 ## 架构
 
@@ -64,18 +64,18 @@ Norma v2 收敛为 **5 个 Blood 包**，能力边界由编译器强制校验（
 
 | 包 | 编译器能力 `caps` | 职责 |
 | --- | --- | --- |
-| `packages/norma_core` | `[]` | 纯函数因果 Merkle-DAG（`fold_space`、`Anc_E0` 反洗白、CRDT `merge_claim_logs`）、表驱动 28 类脱敏器、中英概念同义集与三元组分词、可结合 `TokenCounter`、`NORM/2` 投影器。 |
-| `packages/norma_store` | `[.Fs, .Clock]` | 线性类型 `Store`、`ReadOnlyFs` / `FaultFs`、3 文件持久化（`norma.log`、zstd `norma.snap`、`norma.blobs`）、Roaring/Radix/CSR 内存索引、O(1) 溯源与 4 信号混合召回。 |
-| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | 有界 256 KiB NDJSON stdio 循环、进出口脱敏防火墙与 4 个扁平 Schema MCP 工具。 |
-| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 个正交子命令（`claim`、`project`、`deref`、`inspect`、`admin`）+ `mcp`，全部只读路径由 `ReadOnlyFs` 封装。 |
-| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | 真值衰减与 CRDT 基准、G01–G17 对抗与效能门禁、`std.Tape` 属性测试、`SimFs` `sim_fs_cut_sweep()` 断电崩溃扫描。 |
+| `packages/norma_core` | `[]` | 纯函数因果 Merkle-DAG（`fold_space`、`as_of_ms` 时间回放、`Anc_E0` 反洗白、CRDT `merge_claim_logs`）、按需编译 28 类脱敏器、中英概念同义集与 SymSpell/三元组、`RegionDigest` 区间锚点、作用域格遮蔽与 KV 缓存/增量 `NORM/2` 投影器。 |
+| `packages/norma_store` | `[.Fs, .Clock]` | 线性类型 `Store`、`ReadOnlyFs` / `FaultFs`、3 文件持久化（`norma.log`、分块 zstd v3 `norma.snap`、`norma.blobs`）、`lazy_lock` + 顺序锁并发读、O(1) 增量索引、stat 缓存锚点与 BM25F/加权图/模糊/MMR 召回。 |
+| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | 有界 256 KiB NDJSON stdio 循环（防 `SIGPIPE`）、进出口防火墙、紧凑结构化线协议编码（最高 16K 令牌始终合法 JSON）与 4 个扁平 Schema MCP 工具。 |
+| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 个正交子命令（`claim`、`project`、`deref`、`inspect`、`admin`）+ `mcp`，全部只读路径由 `ReadOnlyFs` 封装并支持子命令级 `--help`。 |
+| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | 真值衰减与 CRDT 基准、G01–G21 对抗与效能门禁、`std.Tape` 属性测试、`SimFs` `sim_fs_cut_sweep()` 断电崩溃扫描。 |
 
 ## 复现实测结果
 
 ### 本地 Norma v2 分层验证（`l0`–`l3`）
 
 ```bash
-python3 -B scripts/verify-norma.py --tier l3 --json
+python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
 ```
 
 或单独运行 `--release` 构建的 `norma-eval`：
@@ -89,11 +89,11 @@ blood build --release norma_eval.main -o target/release/norma-eval
 
 | Norma v2.0.0（Blood `0.0.26`）实测门禁 | 实测结果（`--release`） |
 | --- | --- |
-| 工作区生产代码量（零 `unsafe`、零 FFI） | 5 包合计 **6,336 SLOC**（不含 `norma_eval` 为 `4,991`） |
-| 发布二进制体积（`norma` / `norma-eval`） | **2.79 MiB** / **3.49 MiB** |
+| 工作区生产代码量（零 `unsafe`、零 FFI） | 5 包合计 **8,214 SLOC**（不含 `norma_eval` 为 `6,489`，`0` 条 lint 告警） |
+| 发布二进制体积（`norma`，仅动态链接 `libc.so.6`） | **3.23 MiB**（`3,389,856 B`），支持 `scripts/package-linux.sh` 确定性 `.pyz`/`.mcpb` |
 | `verify-memory-value.py`（`exact` / `anchor` / `paraphrase` / `translated` 中→英） | **12/12** · **12/12** · **12/12** · **12/12**（`6/6` 硬门禁全通过） |
-| 真值衰减与 CRDT 基准（`500` 次替换、`20` 冲突合并、`25` 反洗白、`10+10` 漂移） | **PASS**（`0` 过期命中、`20/20` 分叉与合并、`0` 漂移写盘、`p50=75us`） |
-| 对抗与效能门禁（`G01`–`G17`） | **17/17 PASS**（`G08` 1 万条，`Durability.Bulk`：`proj p99=0.34ms`、`deref p99=1us`、`claim p99=34us`、`24 MiB RSS`；`G16` `34/34` 密钥样例精确 `rule_id` 命中 + Blob 脱敏/拒收、`0/1,020` 正常样本误报） |
+| 真值衰减与 CRDT 基准（`500` 次替换、`20` 冲突合并、`25` 反洗白、`10+10` 漂移） | **PASS**（`0` 过期命中、`20/20` 分叉与合并、`0` 漂移写盘） |
+| 对抗、OOD、性能与安全门禁（`G01`–`G21`） | **21/21 PASS**（`G08` 1 万条 `proj p99=345us`、`22 MiB RSS`；`G18` 1 万条混合读写 `proj p99=510us`、`inspect p99=4us`、`50` stat 缓存锚点 `p99=1.42ms`、`RegionDigest` 0 误漂移；`G19` OOD/3跳/`as_of_ms`/作用域遮蔽/CRDT Blob；`G20` `since_seq` 增量 + 100% KV 前缀 + 16K MCP 合法 JSON；`G21` 分块 v3 快照 + 0 字节闭环拒开 + 孤儿清理 + `lazy_lock` 只读 + 宿主预言机阻断） |
 | `SimFs` `sim_fs_cut_sweep()` 断电崩溃全扫描 + `FaultFs` | **PASS**（`22` 条 I/O 边界、`720` 次崩溃恢复校验、`0` 失败） |
 | MCP 原生 4 工具评测（`mem_claim` / `mem_project` / `mem_deref` / `mem_inspect`） | **12/12** 离线回放 + Mock OpenAI 实测通过，零 `$ref`/`anyOf` |
 

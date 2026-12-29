@@ -44,10 +44,16 @@ printf '%s\n' "$after"
 ```
 
 Use the same `--workspace-dir` on both calls and supply a relative path inside
-the workspace without `..` or symlinks (absolute paths outside `--workspace-dir`
-and symlinks are rejected via `lstat` + `stat_fd` TOCTOU verification). An
-explicit `--anchor-digest` accepts 64 hexadecimal BLAKE3 digits in either case,
-optionally prefixed with `b3:`. Omit that option to hash the file locally.
-Regular files are limited to 4 MiB, with at most 256 distinct paths per probe batch.
+the workspace without `..` or symlinks (intermediate directory symlinks, `..`
+traversal, and absolute paths outside `--workspace-dir` are rejected via
+component-walk + `lstat` + `stat_fd` TOCTOU verification; MCP file/region
+anchors require `workspace_dir` confinement). To avoid false drift when
+unrelated lines change elsewhere in a file, add `--region-start <marker>` (and
+optional `--region-end <marker>`, supporting `re:` regex prefixes) to record a
+`RegionDigest` anchor over only the bounded section. Active-tip anchors are
+stat-cached across queries; regular files are limited to 4 MiB, with up to
+4,096 distinct paths per probe batch (capped probes emit an explicit coverage
+warning rather than fabricating drift). An explicit `--anchor-digest` accepts
+64 hexadecimal BLAKE3 digits in either case, optionally prefixed with `b3:`.
 
-读写两次调用应使用相同的 `--workspace-dir`，并提供工作区内不含 `..` 与符号链接的相对路径（越界绝对路径和符号链接会被 `lstat` + `stat_fd` 校验拒绝）。显式 `--anchor-digest` 支持大小写 64 位十六进制 BLAKE3 摘要及可选 `b3:` 前缀；省略该选项时由本地直接计算哈希。单个普通文件上限为 4 MiB，每批最多检查 256 个不同路径。
+读写两次调用应使用相同的 `--workspace-dir`，并提供工作区内不含 `..` 与符号链接的相对路径（中间目录符号链接、`..` 越界以及工作区外路径都会被逐段校验与 `lstat` + `stat_fd` 拒绝；MCP 文件/区间锚点强制要求 `workspace_dir` 约束）。若只想锁定文件中的特定片段（避免无关注释改动触发误漂移），可附加 `--region-start`（与可选 `--region-end`，支持 `re:` 正则前缀）创建 `RegionDigest` 区间锚点。活跃锚点在多次查询间使用 stat 缓存；单个普通文件上限为 4 MiB，每批最多检查 4,096 个不同路径（超限时显式告警而非误判漂移）。显式 `--anchor-digest` 支持大小写 64 位十六进制 BLAKE3 摘要及可选 `b3:` 前缀。

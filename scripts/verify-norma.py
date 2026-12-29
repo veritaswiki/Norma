@@ -202,7 +202,7 @@ def build_plan(
                     needs_norma_bin=True,
                 ),
                 CheckSpec(
-                    "eval-gates-g11-g17",
+                    "eval-gates-g11-g21",
                     "l3",
                     [
                         eval_bin,
@@ -213,6 +213,10 @@ def build_plan(
                         "--gate", "G15",
                         "--gate", "G16",
                         "--gate", "G17",
+                        "--gate", "G18",
+                        "--gate", "G19",
+                        "--gate", "G20",
+                        "--gate", "G21",
                         "--json",
                     ],
                     needs_norma_bin=True,
@@ -271,10 +275,10 @@ def main(argv: list[str] | None = None) -> int:
         "--tier",
         choices=TIERS,
         default="l0",
-        help="Verification tier: l0 (static/lint/parity), l1 (+unit/prop tests), l2 (+release/truth-decay/G01-G10/memory-value/MCP), l3 (+release seeds 0:32/G11-G17/SimFs crash-sweep).",
+        help="Verification tier: l0 (static/lint/parity), l1 (+unit/prop tests), l2 (+release/truth-decay/G01-G10/memory-value/MCP), l3 (+release seeds 0:32/G11-G21/SimFs crash-sweep).",
     )
     parser.add_argument("--json", action="store_true", help="Print a single JSON report to stdout.")
-    parser.add_argument("--include-perf", action="store_true", help="In l3, also run full --ultra-strict (G01-G17) pass.")
+    parser.add_argument("--include-perf", action="store_true", help="In l3, also run full --ultra-strict (G01-G21) pass.")
     parser.add_argument("--blood-db", default=os.environ.get("NORMA_BLOOD_DB", "/tmp/blood-db-verify-norma"), help="Blood compiler DB path.")
     parser.add_argument("--keep-going", action="store_true", help="Continue running subsequent checks after a failure.")
     args = parser.parse_args(argv)

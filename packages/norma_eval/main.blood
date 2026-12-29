@@ -39,10 +39,10 @@ priv fn core_gate_ids() -> Vec<str> {
     ["G01", "G02", "G03", "G04", "G05", "G06", "G07", "G08", "G09", "G10"]
 }
 
-priv fn all_17_gate_ids() -> Vec<str> {
+priv fn all_21_gate_ids() -> Vec<str> {
     [
         "G01", "G02", "G03", "G04", "G05", "G06", "G07", "G08", "G09", "G10",
-        "G11", "G12", "G13", "G14", "G15", "G16", "G17",
+        "G11", "G12", "G13", "G14", "G15", "G16", "G17", "G18", "G19", "G20", "G21",
     ]
 }
 
@@ -51,7 +51,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let run_td = false
         let run_core = false
-        let run_all17 = false
+        let run_all21 = false
         let run_crash = false
         let json_mode = false
         let seed = FIXED_SEED
@@ -64,13 +64,13 @@ pub fn main() -> u8 {
             if a == "-V" || a == "--version" {
                 return write_stdout_line("norma-eval ${norma_core.NORMA_VERSION}")
             } else if a == "-h" || a == "--help" {
-                return write_stdout_line("usage: norma-eval [--truth-decay-bench] [--all-gates] [--ultra-strict] [--gate G01..G17] [--crash-sweep] [--seed N] [--bin PATH] [--json]")
+                return write_stdout_line("usage: norma-eval [--truth-decay-bench] [--all-gates] [--ultra-strict] [--gate G01..G21] [--crash-sweep] [--seed N] [--bin PATH] [--json]")
             } else if a == "--truth-decay-bench" {
                 run_td = true
             } else if a == "--all-gates" {
                 run_core = true
-            } else if a == "--ultra-strict" || a == "--all-17" {
-                run_all17 = true
+            } else if a == "--ultra-strict" || a == "--all-21" || a == "--all-17" {
+                run_all21 = true
             } else if a == "--crash-sweep" {
                 run_crash = true
             } else if a == "--json" {
@@ -121,8 +121,8 @@ pub fn main() -> u8 {
             return if ok && rc == 0u8 { 0u8 } else { 1u8 }
         }
 
-        let target_gates: Vec<str> = if run_all17 {
-            all_17_gate_ids()
+        let target_gates: Vec<str> = if run_all21 {
+            all_21_gate_ids()
         } else if run_core {
             core_gate_ids()
         } else if gates.len() > 0u64 {

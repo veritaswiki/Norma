@@ -67,12 +67,12 @@ The `NORM/2` output shows `svc:api.port = "9090"` and omits `"8080"`. Python clo
 
 | Tool | Purpose |
 | --- | --- |
-| `mem_claim` | Append a causal `fact`, `rule`, `procedure`, `blob`, or `retract` claim; pass `causes` to supersede or merge contested tips. |
-| `mem_project` | Project deterministic KV-cached `NORM/2` context within `max_tokens` (`64..=16384`) with optional `known_prefix_hash` short-circuit, `include_evidence`, and `explain`. |
+| `mem_claim` | Append a causal `fact`, `rule`, `procedure`, `blob`, or `retract` claim; supports `causes`, `scope_session`, and workspace-confined `anchor_file` / `region_start` / `region_end` anchors. |
+| `mem_project` | Project deterministic KV-cached or delta (`since_seq`) `NORM/2` context within `max_tokens` (`64..=16384`) using compact structured JSON (`verbose: true` for full structs), optional `known_prefix_hash`, `as_of_ms` time travel, `include_evidence`, and `explain`. |
 | `mem_deref` | Fetch bounded (`<= 16 KiB`) claim/blob payloads and O(1) causal provenance chains by ID. |
-| `mem_inspect` | Inspect space counts (`active`, `contested`, `tentative`, `historical`, `drifted`), conflict/drift lists, slot history, and store `doctor` health. |
+| `mem_inspect` | Inspect space counts (`active`, `contested`, `tentative`, `historical`, `drifted`), conflict/drift lists, `as_of_ms` point-in-time views, slot history, and store `doctor` health (including torn-tail & orphan-temp diagnostics). |
 
-All 4 tool schemas are flat Draft 2020-12 JSON Schema objects with zero `$ref`, `$defs`, `oneOf`, `anyOf`, or `allOf`, and reject unknown fields (`-32602`).
+All 4 tool schemas are flat Draft 2020-12 JSON Schema objects with property descriptions and enums, zero `$ref`, `$defs`, `oneOf`, `anyOf`, or `allOf`, and reject unknown fields (`-32602`). `norma mcp` uses `lazy_lock` by default so multiple MCP/CLI clients can coexist and read-only tools serve `chmod 0500/0400` stores cleanly (`--read-only` forces strictly read-only mode; `--workspace-dir` confines file/region anchors).
 
 ## Configure a client
 
