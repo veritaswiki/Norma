@@ -4,6 +4,9 @@ pub const EXIT_OK: u8 = 0u8
 pub const EXIT_ERROR: u8 = 1u8
 pub const EXIT_INVALID_ARG: u8 = 2u8
 
+priv const MAX_BENCH_COUNT: u64 = 100_000u64
+priv const MAX_LEASE_SECONDS: u64 = 31_536_000_000u64
+
 @derive(Eq)
 pub enum CliError {
     InvalidArgument { msg: str }
@@ -23,18 +26,586 @@ impl std.Show for CliError {
     }
 }
 
+priv struct GlobalOpts {
+    data_dir: Option<str> = .None
+    space: Option<str> = .None
+    json: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+priv fn split_flag(raw: str) -> (str, Option<str>) {
+    if std.text.starts_with(raw, "--") {
+        let pair = try { std.text.split_once(raw, "=")? } catch { NotFound => return (raw.clone(), .None) }
+        return (pair.before, .Some(pair.after))
+    }
+    (raw.clone(), .None)
+}
+
+priv fn take_val(args: [str], mut i: u64, flag: str, inline: Option<str>) -> str fails { CliError } {
+    if inline is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len { fail CliError.InvalidArgument { msg: "missing value for $flag" } }
+    i += 1u64
+    args[i].clone()
+}
+
+priv fn no_inline(flag: str, inline: Option<str>) fails { CliError } {
+    if inline.is_some() { fail CliError.InvalidArgument { msg: "flag $flag does not accept a value" } }
+}
+
+priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { CliError } {
+    try { std.text.parse_u64(raw)? } catch { _ => fail CliError.InvalidArgument { msg: "$flag expects an unsigned integer" } }
+}
+
+priv fn parse_u32_flag(flag: str, raw: str) -> u32 fails { CliError } {
+    let n = parse_u64_flag(flag, raw)?
+    if n > 4_294_967_295u64 { fail CliError.InvalidArgument { msg: "$flag out of u32 range" } }
+    n.to_u32()
+}
+
+priv fn map_core<T>(move res: Result<T, norma_core.CoreError>) -> T fails { CliError } {
+    match move res { .Ok(v) => v, .Err(e) => fail CliError.InvalidArgument { msg: std.text.show(e) } }
+}
+
+priv fn parse_as_of_ms(raw: str) -> i64 fails { CliError } {
+    let parsed: Option<i64> = try { Option.Some(std.text.parse_i64(raw)?) } catch { std.Malformed { .. } | std.Overflow {} => Option.None }
+    if parsed is .Some(ms) { return ms }
+    map_core(move (try norma_core.parse_iso_date_ms(raw)))?
+}
+
+priv fn slice_from(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(if args.len > start { args.len - start } else { 0u64 })
+    for k in start..args.len { out.push(args[k].clone()) }
+    out
+}
+
+priv fn push_csv(mut dst: Vec<str>, raw: str) {
+    for p in std.text.split(raw, ",") {
+        let t = std.text.trim(p)
+        if !t.is_empty() { dst.push(t) }
+    }
+}
+
+priv fn apply_scope_spec(mut scope: norma_core.Scope, raw: str) fails { CliError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() || trimmed == "global" { return }
+    for p in std.text.split(std.text.replace(trimmed, "/", ","), ",") {
+        let tok = std.text.trim(p)
+        if tok.is_empty() { continue }
+        let kv = try { std.text.split_once(tok, "=")? } catch {
+            NotFound => try { std.text.split_once(tok, ":")? } catch {
+                NotFound => fail CliError.InvalidArgument { msg: "invalid --scope syntax (use key=val)" }
+            }
+        }
+        let k = std.text.ascii_lower_str(std.text.trim(kv.before))
+        let v = std.text.trim(kv.after)
+        if v.is_empty() { fail CliError.InvalidArgument { msg: "empty value in --scope" } }
+        if k == "workspace" || k == "w" { scope.workspace = .Some(v) }
+        else if k == "repo" || k == "r" { scope.repo = .Some(v) }
+        else if k == "task" || k == "t" { scope.task = .Some(v) }
+        else if k == "session" || k == "s" { scope.session = .Some(v) }
+        else { fail CliError.InvalidArgument { msg: "unknown --scope key" } }
+    }
+}
+
+priv fn try_parse_scope_flag(args: [str], mut i: u64, flag: str, inline: Option<str>, mut scope: norma_core.Scope) -> bool fails { CliError } {
+    if flag == "--scope" { apply_scope_spec(mut scope, take_val(args, mut i, flag, inline)?)?; return true }
+    if flag == "--workspace" { scope.workspace = .Some(take_val(args, mut i, flag, inline)?); return true }
+    if flag == "--repo" { scope.repo = .Some(take_val(args, mut i, flag, inline)?); return true }
+    if flag == "--task" { scope.task = .Some(take_val(args, mut i, flag, inline)?); return true }
+    false
+}
+
+priv fn try_parse_global(args: [str], mut i: u64, flag: str, inline: Option<str>, mut g: GlobalOpts) -> bool fails { CliError } {
+    if flag == "--data-dir" { g.data_dir = .Some(take_val(args, mut i, flag, inline)?); return true }
+    if flag == "--space" { g.space = .Some(take_val(args, mut i, flag, inline)?); return true }
+    if flag == "--json" { no_inline(flag, inline)?; g.json = true; return true }
+    if flag == "-h" || flag == "--help" { no_inline(flag, inline)?; g.help = true; return true }
+    if flag == "-V" || flag == "--version" { no_inline(flag, inline)?; g.version = true; return true }
+    false
+}
+
+priv fn resolve_data_dir(explicit: Option<str>) -> str needs { std.sys.Env } {
+    if explicit is .Some(d) { if !d.is_empty() { return d.clone() } }
+    if std.sys.Env.var_non_empty("NORMA_DATA_DIR") is .Some(d) { return d }
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(xdg) { return std.path.join(xdg, "norma") }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return std.path.join(home, ".local/share/norma") }
+    ".norma"
+}
+
+priv fn default_session() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("NORMA_SESSION") is .Some(s) { s } else { "default" }
+}
+
+priv fn opt_space_or(g: GlobalOpts, fb: str) -> str {
+    match g.space { .Some(s) => s.clone(), .None => fb.clone() }
+}
+
+priv fn is_json_log_mode() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("NORMA_LOG_FORMAT") is .Some(fmt) {
+        return std.text.ascii_lower_str(std.text.trim(fmt)) == "json"
+    }
+    false
+}
+
+priv fn cmd_claim(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { CliError, norma_store.StoreError }
+{
+    let req = norma_store.ClaimRequest { slot: "", payload: .Retract { reason: "" }, session: default_session() }
+    let value: Option<str> = .None; let kind = "fact"; let value_type: Option<str> = .None; let cardinality: Option<str> = .None
+    let trust_raw = "verified"; let anchor_file: Option<str> = .None; let anchor_digest: Option<str> = .None; let workspace_dir: Option<str> = .None
+    let lease_seconds: Option<u64> = .None; let forbid = false; let rule_text: Option<str> = .None; let redirect: Option<str> = .None
+    let pin = false; let triggers: Vec<str> = []; let steps: Vec<str> = []; let expect_text = ""
+    let blob_data: Option<str> = .None; let blob_file: Option<str> = .None; let blob_kind = "text"; let hint = ""
+    let reason: Option<str> = .None; let strict_secrets = false
+    let i: u64 = 0u64
+    while i < args.len {
+        let (flag, inline) = split_flag(args[i])
+        if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+        if try_parse_scope_flag(args, mut i, flag, inline, mut req.scope)? { i += 1u64; continue }
+        if flag == "--slot" { req.slot = take_val(args, mut i, flag, inline)? }
+        else if flag == "--value" { value = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--kind" { kind = take_val(args, mut i, flag, inline)? }
+        else if flag == "--value-type" { value_type = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--cardinality" { cardinality = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--trust" { trust_raw = take_val(args, mut i, flag, inline)? }
+        else if flag == "--session" { req.session = take_val(args, mut i, flag, inline)? }
+        else if flag == "--evidence" { req.evidence = take_val(args, mut i, flag, inline)? }
+        else if flag == "--causes" { push_csv(mut req.causes, take_val(args, mut i, flag, inline)?) }
+        else if flag == "--read-cut" || flag == "--read-cut-seq" { req.read_cut_seq = .Some(parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)?) }
+        else if flag == "--anchor-file" { anchor_file = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--anchor-digest" { anchor_digest = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--workspace-dir" { workspace_dir = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--lease-seconds" { lease_seconds = .Some(parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)?) }
+        else if flag == "--forbid" { no_inline(flag, inline)?; forbid = true }
+        else if flag == "--rule" { rule_text = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--redirect" { redirect = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--pin" { no_inline(flag, inline)?; pin = true }
+        else if flag == "--triggers" { push_csv(mut triggers, take_val(args, mut i, flag, inline)?) }
+        else if flag == "--steps" { push_csv(mut steps, take_val(args, mut i, flag, inline)?) }
+        else if flag == "--expect" { expect_text = take_val(args, mut i, flag, inline)? }
+        else if flag == "--blob-data" { blob_data = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--blob-file" { blob_file = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--blob-kind" { blob_kind = take_val(args, mut i, flag, inline)? }
+        else if flag == "--hint" { hint = take_val(args, mut i, flag, inline)? }
+        else if flag == "--reason" { reason = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--override-stale" { no_inline(flag, inline)?; req.override_stale = true }
+        else if flag == "--strict-secrets" { no_inline(flag, inline)?; strict_secrets = true }
+        else if flag == "--idempotency-key" { req.idempotency_key = .Some(take_val(args, mut i, flag, inline)?) }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for claim" } }
+        i += 1u64
+    }
+    if g.help { write_stdout_line(usage_text())?; return }
+    if req.slot.is_empty() { fail CliError.InvalidArgument { msg: "claim requires --slot" } }
+    req.space = opt_space_or(g, "default")
+    req.trust = map_core(move (try norma_core.parse_trust(trust_raw)))?
+    if anchor_file is .Some(path) {
+        let digest = match anchor_digest {
+            .Some(d) => if !d.is_empty() { try { std.text.strip_prefix(d, "b3:")? } catch { NotFound => d } } else { norma_store.hash_file_anchor(path, workspace_dir)? }
+            .None => norma_store.hash_file_anchor(path, workspace_dir)?
+        }
+        req.anchors.push(.FileDigest { path: path, blake3_hex: digest })
+    }
+    if lease_seconds is .Some(secs) {
+        if secs > MAX_LEASE_SECONDS { fail CliError.InvalidArgument { msg: "--lease-seconds exceeds maximum" } }
+        req.anchors.push(.LeaseUntilMs { unix_ms: (std.time.wall_ns() / 1_000_000i64) + (secs * 1000u64).to_i64() })
+    }
+
+    let redact_mode: norma_core.RedactMode = if strict_secrets { .StrictReject } else { .Redact }
+    let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig { redact_mode: redact_mode })?
+    defer norma_store.Store.close(move store)
+
+    req.payload = match std.text.ascii_lower_str(std.text.trim(kind)) {
+        "fact" => {
+            let .Some(v) = value else { fail CliError.InvalidArgument { msg: "fact claim requires --value" } }
+            let vt = match value_type { .Some(s) => map_core(move (try norma_core.parse_value_type(s)))?, .None => norma_core.ValueType.Text }
+            let card = match cardinality { .Some(s) => map_core(move (try norma_core.parse_cardinality(s)))?, .None => norma_core.Cardinality.Single }
+            .Fact { value: v, value_type: vt, cardinality: card }
+        }
+        "rule" => {
+            let r_str = match rule_text {
+                .Some(r) => r
+                .None => match value { .Some(v) => v, .None => fail CliError.InvalidArgument { msg: "rule claim requires --rule or --value" } }
+            }
+            .Rule { forbid: forbid, rule: r_str, redirect: redirect, pin: pin }
+        }
+        "procedure" => .Procedure { triggers: triggers, steps: steps, expect: expect_text }
+        "blob" => {
+            let bkind = map_core(move (try norma_core.parse_blob_kind(blob_kind)))?
+            let bytes: Vec<u8> = if blob_file is .Some(bf) {
+                try { std.sys.Fs.read_regular_bounded_nofollow(bf, norma_store.MAX_FILE_ANCHOR_BYTES)?.into_vec() }
+                catch { _ => fail CliError.Io { msg: "failed reading blob file" } }
+            } else if blob_data is .Some(bd) { std.bytes.of_str(bd) }
+            else if value is .Some(v) { std.bytes.of_str(v) }
+            else { fail CliError.InvalidArgument { msg: "blob claim requires --blob-file, --blob-data, or --value" } }
+            let meta = store.put_blob(norma_store.PutBlobRequest { kind: bkind, hint: hint.clone(), data: bytes })?
+            req.blobs.push(meta.blob_id.clone())
+            .Blob { blob_id: meta.blob_id, hint: hint }
+        }
+        "retract" => .Retract { reason: match reason { .Some(r) => r, .None => match value { .Some(v) => v, .None => "retracted" } } }
+        _ => fail CliError.InvalidArgument { msg: "invalid --kind (expected fact|rule|procedure|blob|retract)" }
+    }
+
+    let resp = store.claim(req)?
+    emit_out(g.json, resp.clone(), format_claim_text(resp))?
+}
+
+priv fn cmd_project(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { CliError, norma_store.StoreError }
+{
+    let req = norma_store.ProjectRequest { session: default_session() }
+    let frame_id: Option<str> = .None
+    let i: u64 = 0u64
+    let pos_only = false
+    while i < args.len {
+        if !pos_only && args[i] == "--" { pos_only = true; i += 1u64; continue }
+        if !pos_only && std.text.starts_with(args[i], "-") {
+            let (flag, inline) = split_flag(args[i])
+            if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+            if try_parse_scope_flag(args, mut i, flag, inline, mut req.target_scope)? { i += 1u64; continue }
+            if flag == "--query" { req.query = take_val(args, mut i, flag, inline)? }
+            else if flag == "--session" {
+                let s = take_val(args, mut i, flag, inline)?
+                req.session = s.clone()
+                req.target_scope.session = .Some(s)
+            }
+            else if flag == "--max-tokens" { req.max_tokens = parse_u32_flag(flag, take_val(args, mut i, flag, inline)?)? }
+            else if flag == "--limit" { req.limit = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
+            else if flag == "--known-prefix-hash" { req.known_prefix_hash = .Some(take_val(args, mut i, flag, inline)?) }
+            else if flag == "--frame-id" { frame_id = .Some(take_val(args, mut i, flag, inline)?) }
+            else if flag == "--explain" { no_inline(flag, inline)?; req.explain = true }
+            else if flag == "--evidence" || flag == "--include-evidence" { no_inline(flag, inline)?; req.include_evidence = true }
+            else if flag == "--as-of-ms" { req.now_ms = .Some(parse_as_of_ms(take_val(args, mut i, flag, inline)?)?) }
+            else if flag == "--entity" || flag == "--active-entities" { push_csv(mut req.active_entities, take_val(args, mut i, flag, inline)?) }
+            else if flag == "--include-tentative" { no_inline(flag, inline)?; req.include_tentative = true }
+            else if flag == "--check-anchors" { no_inline(flag, inline)?; req.check_anchors = true }
+            else if flag == "--workspace-dir" { req.workspace_dir = .Some(take_val(args, mut i, flag, inline)?) }
+            else if flag == "--reveal-contested" { no_inline(flag, inline)?; req.reveal_contested = true }
+            else { fail CliError.InvalidArgument { msg: "unknown flag for project" } }
+        } else if req.query.is_empty() { req.query = args[i].clone() }
+        else { fail CliError.InvalidArgument { msg: "unexpected positional argument for project" } }
+        i += 1u64
+    }
+    if g.help { write_stdout_line(usage_text())?; return }
+    if frame_id is .Some(fid) { if req.target_scope.task.is_none() { req.target_scope.task = .Some(fid) } }
+    req.space = opt_space_or(g, "default")
+    let data_dir = resolve_data_dir(g.data_dir)
+    let resp = provide { norma_store.ReadOnlyFs } {
+        let store = norma_store.Store.open_ro(data_dir)?
+        defer norma_store.Store.close(move store)
+        store.project(req)?
+    }
+    emit_out(g.json, resp.clone(), format_project_text(resp))?
+}
+
+priv fn cmd_deref(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { CliError, norma_store.StoreError }
+{
+    let req = norma_store.DerefRequest {}
+    let i: u64 = 0u64
+    let pos_only = false
+    while i < args.len {
+        if !pos_only && args[i] == "--" { pos_only = true; i += 1u64; continue }
+        if !pos_only && std.text.starts_with(args[i], "-") {
+            let (flag, inline) = split_flag(args[i])
+            if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+            if flag == "--handle" || flag == "--id" { push_csv(mut req.ids, take_val(args, mut i, flag, inline)?) }
+            else if flag == "--byte-offset" { req.byte_offset = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
+            else if flag == "--byte-limit" { req.byte_limit = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
+            else if flag == "--provenance" || flag == "--include-provenance" { no_inline(flag, inline)?; req.include_provenance = true }
+            else { fail CliError.InvalidArgument { msg: "unknown flag for deref" } }
+        } else { req.ids.push(args[i].clone()) }
+        i += 1u64
+    }
+    if g.help { write_stdout_line(usage_text())?; return }
+    if req.ids.is_empty() { fail CliError.InvalidArgument { msg: "deref requires at least one handle" } }
+    req.space = g.space.clone()
+    let data_dir = resolve_data_dir(g.data_dir)
+    let resp = provide { norma_store.ReadOnlyFs } {
+        let store = norma_store.Store.open_ro(data_dir)?
+        defer norma_store.Store.close(move store)
+        store.deref(req)?
+    }
+    emit_out(g.json, resp.clone(), format_deref_text(resp))?
+}
+
+priv fn cmd_inspect(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { CliError, norma_store.StoreError }
+{
+    let doctor = false
+    let req = norma_store.InspectRequest {}
+    let i: u64 = 0u64
+    while i < args.len {
+        let (flag, inline) = split_flag(args[i])
+        if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+        if flag == "--doctor" { no_inline(flag, inline)?; doctor = true }
+        else if flag == "--slot" { req.slot = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--limit" { req.limit = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
+        else if flag == "--contested" || flag == "--list-contested" { no_inline(flag, inline)?; req.list_contested = true }
+        else if flag == "--tentative" || flag == "--list-tentative" { no_inline(flag, inline)?; req.list_tentative = true }
+        else if flag == "--drifted" || flag == "--list-drifted" { no_inline(flag, inline)?; req.list_drifted = true }
+        else if flag == "--check-anchors" { no_inline(flag, inline)?; req.check_anchors = true }
+        else if flag == "--workspace-dir" { req.workspace_dir = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--as-of-ms" { req.now_ms = .Some(parse_as_of_ms(take_val(args, mut i, flag, inline)?)?) }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for inspect" } }
+        i += 1u64
+    }
+    if g.help { write_stdout_line(usage_text())?; return }
+    let data_dir = resolve_data_dir(g.data_dir)
+    if doctor {
+        let rep = provide { norma_store.ReadOnlyFs } {
+            let store = norma_store.Store.open_ro(data_dir)?
+            defer norma_store.Store.close(move store)
+            store.doctor()
+        }
+        emit_out(g.json, rep.clone(), format_doctor_text(rep))?
+        if !rep.healthy { fail CliError.CheckFailed }
+        return
+    }
+    req.space = g.space.clone()
+    let resp = provide { norma_store.ReadOnlyFs } {
+        let store = norma_store.Store.open_ro(data_dir)?
+        defer norma_store.Store.close(move store)
+        store.inspect(req)?
+    }
+    emit_out(g.json, resp.clone(), format_inspect_text(resp))?
+}
+
+priv fn cmd_admin_export(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { CliError, norma_store.StoreError }
+{
+    let fmt = "jsonl"
+    let out_path: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len {
+        let (flag, inline) = split_flag(args[i])
+        if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+        if flag == "--format" { fmt = take_val(args, mut i, flag, inline)? }
+        else if flag == "--out" { out_path = .Some(take_val(args, mut i, flag, inline)?) }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for admin export" } }
+        i += 1u64
+    }
+    let .Some(out) = out_path else { fail CliError.InvalidArgument { msg: "admin export requires --out <path>" } }
+    let data_dir = resolve_data_dir(g.data_dir)
+    let f = std.text.ascii_lower_str(std.text.trim(fmt))
+    if out == "-" && f == "jsonl" {
+        let lines: Vec<str> = provide { norma_store.ReadOnlyFs } {
+            let store = norma_store.Store.open_ro(data_dir)?
+            defer norma_store.Store.close(move store)
+            let claims = store.all_claims(g.space)
+            let acc: Vec<str> = Vec.with_capacity(claims.len())
+            for c in claims { acc.push(std.json.encode(c)) }
+            acc
+        }
+        for line in lines { write_stdout_line(line)? }
+        return
+    }
+    if std.path.normalize(out) == std.path.normalize(data_dir) {
+        fail CliError.InvalidArgument { msg: "--out must not equal store data directory" }
+    }
+    let store = provide { norma_store.ReadOnlyFs } { norma_store.Store.open_ro(data_dir)? }
+    defer norma_store.Store.close(move store)
+    let rep = if f == "jsonl" { store.export_jsonl(out, g.space)? }
+    else if f == "backup" || f == "snapshot" { store.export_backup(out)? }
+    else if f == "markdown" || f == "md" { store.export_markdown(out, g.space)? }
+    else { fail CliError.InvalidArgument { msg: "invalid --format (expected jsonl|backup|markdown)" } }
+    let text = "export format=${rep.format} claims=${rep.claims_exported} blobs=${rep.blobs_exported} digest=${rep.digest_hex}"
+    emit_out(g.json, rep, text)?
+}
+
+priv fn cmd_admin_bench(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { CliError, norma_store.StoreError }
+{
+    let count = 100u64
+    let i: u64 = 0u64
+    while i < args.len {
+        let (flag, inline) = split_flag(args[i])
+        if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+        if flag == "--count" { count = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for admin bench" } }
+        i += 1u64
+    }
+    if count == 0u64 || count > MAX_BENCH_COUNT {
+        fail CliError.InvalidArgument { msg: "--count must be between 1 and $MAX_BENCH_COUNT" }
+    }
+    let space = opt_space_or(g, "bench")
+    let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig { durability: .Normal })?
+    defer norma_store.Store.close(move store)
+    let t0 = std.perf.now_ns()
+    let last_id = ""
+    for n in 0u64..count {
+        let resp = store.claim(norma_store.ClaimRequest {
+            space: space.clone(), slot: "bench.slot_$n",
+            payload: .Fact { value: "val_$n", value_type: .Text, cardinality: .Single },
+            trust: .Verified, session: "bench", evidence: "bench",
+        })?
+        last_id = resp.claim.id
+    }
+    let proj = store.project(norma_store.ProjectRequest { space: space.clone(), query: "bench slot_0", max_tokens: 512u32 })?
+    let deref = store.deref(norma_store.DerefRequest { space: .Some(space), ids: [last_id], include_provenance: true })?
+    let t1 = std.perf.now_ns()
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let rep = BenchReport {
+        count: count, claims_written: count, elapsed_ms: elapsed_ns / 1_000_000u64,
+        claims_per_sec: (count * 1_000_000_000u64) / elapsed_ns,
+        project_tokens: proj.tokens_used, deref_claims: deref.claims.len(),
+    }
+    let text = "bench count=${rep.count} written=${rep.claims_written} elapsed_ms=${rep.elapsed_ms} ops_sec=${rep.claims_per_sec} project_tokens=${rep.project_tokens} deref=${rep.deref_claims}"
+    emit_out(g.json, rep, text)?
+}
+
+priv fn cmd_admin(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { CliError, norma_store.StoreError }
+{
+    if args.is_empty() { fail CliError.InvalidArgument { msg: "admin requires subcommand (compact|export|import|sync|bench)" } }
+    let sub = args[0]
+    let rest = slice_from(args, 1u64)
+    if sub == "-h" || sub == "--help" { write_stdout_line(usage_text())?; return }
+    if sub == "export" { cmd_admin_export(rest, mut g)?; return }
+    if sub == "bench" { cmd_admin_bench(rest, mut g)?; return }
+    if sub == "compact" {
+        let dry_run = false; let i: u64 = 0u64
+        while i < rest.len() {
+            let (flag, inline) = split_flag(rest[i])
+            if try_parse_global(rest, mut i, flag, inline, mut g)? { i += 1u64; continue }
+            if flag == "--dry-run" { no_inline(flag, inline)?; dry_run = true }
+            else { fail CliError.InvalidArgument { msg: "unknown flag for admin compact" } }
+            i += 1u64
+        }
+        let data_dir = resolve_data_dir(g.data_dir)
+        let rep = if dry_run {
+            provide { norma_store.ReadOnlyFs } {
+                let store = norma_store.Store.open_ro(data_dir)?; defer norma_store.Store.close(move store)
+                store.compact(true)?
+            }
+        } else {
+            let store = norma_store.Store.open(data_dir, norma_store.StoreConfig {})?; defer norma_store.Store.close(move store)
+            store.compact(false)?
+        }
+        emit_out(g.json, rep, "compact dry_run=${rep.dry_run} before=${rep.before_bytes} after=${rep.after_bytes} swept_blobs=${rep.swept_blobs} claims=${rep.total_claims}")?
+        return
+    }
+    if sub == "import" {
+        let in_path: Option<str> = .None; let mode = norma_store.ImportMode.Apply; let i: u64 = 0u64
+        while i < rest.len() {
+            let (flag, inline) = split_flag(rest[i])
+            if try_parse_global(rest, mut i, flag, inline, mut g)? { i += 1u64; continue }
+            if flag == "--verify-only" { no_inline(flag, inline)?; mode = .VerifyOnly }
+            else if flag == "--dry-run" { no_inline(flag, inline)?; if mode != .VerifyOnly { mode = .DryRun } }
+            else if flag == "--in" { in_path = .Some(take_val(rest, mut i, flag, inline)?) }
+            else if !std.text.starts_with(rest[i], "-") && in_path.is_none() { in_path = .Some(rest[i].clone()) }
+            else { fail CliError.InvalidArgument { msg: "unknown argument for admin import" } }
+            i += 1u64
+        }
+        let .Some(path) = in_path else { fail CliError.InvalidArgument { msg: "admin import requires <path>" } }
+        let data_dir = resolve_data_dir(g.data_dir)
+        let rep = if mode != .Apply {
+            provide { norma_store.ReadOnlyFs } {
+                let store = norma_store.Store.open_ro(data_dir)?; defer norma_store.Store.close(move store)
+                store.import_jsonl(path, mode)?
+            }
+        } else {
+            let store = norma_store.Store.open(data_dir, norma_store.StoreConfig {})?; defer norma_store.Store.close(move store)
+            store.import_jsonl(path, mode)?
+        }
+        emit_out(g.json, rep, "import verify_only=${rep.verify_only} dry_run=${rep.dry_run} imported=${rep.claims_imported} skipped=${rep.skipped} head_seq=${rep.head_seq}")?
+        return
+    }
+    if sub == "sync" {
+        let remote_path: Option<str> = .None; let i: u64 = 0u64
+        while i < rest.len() {
+            let (flag, inline) = split_flag(rest[i])
+            if try_parse_global(rest, mut i, flag, inline, mut g)? { i += 1u64; continue }
+            if !std.text.starts_with(rest[i], "-") && remote_path.is_none() { remote_path = .Some(rest[i].clone()) }
+            else { fail CliError.InvalidArgument { msg: "unknown argument for admin sync" } }
+            i += 1u64
+        }
+        let .Some(path) = remote_path else { fail CliError.InvalidArgument { msg: "admin sync requires <path>" } }
+        let is_dir = try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+        let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        let rep = if is_dir {
+            let remote_claims = provide { norma_store.ReadOnlyFs } {
+                let rstore = norma_store.Store.open_ro(path)?
+                defer norma_store.Store.close(move rstore)
+                rstore.all_claims(g.space)
+            }
+            store.merge_claims(remote_claims)?
+        } else { store.sync_from_jsonl(path)? }
+        emit_out(g.json, rep, "sync local_before=${rep.local_before} remote_seen=${rep.remote_seen} added=${rep.merged_added} head_seq=${rep.head_seq} contested=${rep.contested_slots}")?
+        return
+    }
+    fail CliError.InvalidArgument { msg: "unknown admin subcommand (expected compact|export|import|sync|bench)" }
+}
+
+priv fn cmd_mcp(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { CliError, norma_store.StoreError }
+{
+    let session = default_session(); let strict_secrets = false; let durability = norma_store.Durability.Normal; let i: u64 = 0u64
+    while i < args.len {
+        let (flag, inline) = split_flag(args[i])
+        if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+        if flag == "--session" { session = take_val(args, mut i, flag, inline)? }
+        else if flag == "--strict-secrets" { no_inline(flag, inline)?; strict_secrets = true }
+        else if flag == "--durability" {
+            durability = match std.text.ascii_lower_str(take_val(args, mut i, flag, inline)?) {
+                "normal" => .Normal, "full" => .Full, "bulk" => .Bulk
+                _ => fail CliError.InvalidArgument { msg: "invalid --durability (expected normal|full|bulk)" }
+            }
+        }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for mcp" } }
+        i += 1u64
+    }
+    if g.help { write_stdout_line(usage_text())?; return }
+    let redact_mode: norma_core.RedactMode = if strict_secrets { .StrictReject } else { .Redact }
+    let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig { durability: durability, redact_mode: redact_mode })?
+    let sess = norma_mcp.McpSession.new(move store, norma_mcp.McpConfig { session: session, redact_mode: redact_mode })
+    defer norma_mcp.McpSession.close(move sess)
+    try { norma_mcp.serve_stdio(mut sess)? } catch { std.sys.IoError { kind, .. } => { if kind != .BrokenPipe { fail CliError.Io { msg: "mcp stdio error" } } } }
+}
+
+priv fn run_cli_inner(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { CliError, norma_store.StoreError }
+{
+    let g = GlobalOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        if !std.text.starts_with(args[i], "-") { break }
+        let (flag, inline) = split_flag(args[i])
+        if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+        fail CliError.InvalidArgument { msg: "unknown global flag" }
+    }
+    if g.version { write_stdout_line("norma ${norma_core.NORMA_VERSION}")?; return }
+    if g.help || i >= args.len() { write_stdout_line(usage_text())?; return }
+    let verb = args[i]
+    let rest = slice_from(args, i + 1u64)
+    if verb == "claim" { cmd_claim(rest, mut g)? }
+    else if verb == "project" { cmd_project(rest, mut g)? }
+    else if verb == "deref" { cmd_deref(rest, mut g)? }
+    else if verb == "inspect" { cmd_inspect(rest, mut g)? }
+    else if verb == "admin" { cmd_admin(rest, mut g)? }
+    else if verb == "mcp" { cmd_mcp(rest, mut g)? }
+    else { fail CliError.InvalidArgument { msg: "unknown command (expected claim|project|deref|inspect|admin|mcp)" } }
+}
+
 pub fn run_cli_args(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
 {
-    if args.len() > 0u64 && (args[0] == "-V" || args[0] == "--version") {
-        let ver = "norma ${norma_core.NORMA_VERSION}\n"
-        try {
-            std.sys.Stdio.write_out(std.bytes.of_str(ver))?
-            return EXIT_OK
-        } catch {
-            std.sys.IoError { .. } => return EXIT_ERROR
-        }
+    let json_logs = is_json_log_mode()
+    try {
+        run_cli_inner(args)?
+        EXIT_OK
+    } catch {
+        CliError.InvalidArgument { msg } => { emit_redacted_err(.InvalidArgument { msg: msg }, json_logs); EXIT_INVALID_ARG }
+        CliError.Store(e) => { emit_redacted_err(.Store(e), json_logs); EXIT_ERROR }
+        CliError.Io { msg } => { emit_redacted_err(.Io { msg: msg }, json_logs); EXIT_ERROR }
+        CliError.CheckFailed => { emit_redacted_err(.CheckFailed, json_logs); EXIT_ERROR }
+        se => { emit_redacted_err(.Store(se), json_logs); EXIT_ERROR }
     }
-    let _ = provide { norma_store.ReadOnlyFs } { true }
-    EXIT_OK
 }

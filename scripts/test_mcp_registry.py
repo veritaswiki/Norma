@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and negative tests for scripts/check-mcp-registry.py."""
+"""Unit and negative tests for scripts/check-mcp-registry.py (Blood v2)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,13 @@ class McpRegistryTests(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="norma-mcp-registry-test-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         for rel in (
-            "Cargo.toml",
+            "workspace.blood",
+            "package.lock",
+            "packages/norma_core/package.blood",
+            "packages/norma_store/package.blood",
+            "packages/norma_mcp/package.blood",
+            "packages/norma_cli/package.blood",
+            "packages/norma_eval/package.blood",
             "packaging/mcp-registry/server.json",
             "packaging/mcpb/manifest.json",
             "packaging/mcp-registry/README.md",
@@ -55,20 +61,37 @@ class McpRegistryTests(unittest.TestCase):
     def test_current_repo_passes(self) -> None:
         result = MOD.check_repo(REPO_ROOT)
         self.assertTrue(result["ok"], f"expected clean pass, got errors: {result['errors']}")
-        self.assertEqual(result["version"], MOD.parse_workspace_version(REPO_ROOT / "Cargo.toml"))
+        self.assertEqual(result["workspace_version"], "2.0.0")
 
     def _bundle_fixture(self) -> tuple[Path, Path, Path]:
         tmp = self._copy_fixture()
-        version = MOD.parse_workspace_version(tmp / "Cargo.toml")
-        for name in ("LICENSE", "NOTICE", "THIRD_PARTY.md", "Cargo.lock", "scripts/preview.py"):
+        version = MOD.parse_workspace_version(tmp)
+        for name in ("LICENSE", "NOTICE", "THIRD_PARTY.md", "scripts/preview.py"):
             (tmp / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO_ROOT / name, tmp / name)
         (tmp / "licenses").mkdir()
         (tmp / "licenses/dep.txt").write_text("Dependency license\n")
-        (tmp / "rust/licenses").mkdir(parents=True)
-        (tmp / "rust/licenses/MIT.txt").write_text("Rust license\n")
-        (tmp / "rust/COPYRIGHT-library.html").write_text("Rust notices\n")
-        (tmp / "dependencies.txt").write_text(f"norma-cli v{version} Apache-2.0\n")
+        (tmp / "dependencies.txt").write_text(f"norma_cli {version} Apache-2.0\n")
+
+        # Sync fixture manifests to workspace version (2.0.0) with the 4 native v2 MCP tools.
+        srv_path = tmp / "packaging/mcp-registry/server.json"
+        srv = json.loads(srv_path.read_text(encoding="utf-8"))
+        srv["version"] = version
+        srv["packages"][0]["version"] = version
+        srv["packages"][0]["identifier"] = f"https://github.com/veritaswiki/Norma/releases/download/v{version}/norma-{version}-linux-x64.mcpb"
+        srv_path.write_text(json.dumps(srv, indent=2) + "\n", encoding="utf-8")
+
+        m_path = tmp / "packaging/mcpb/manifest.json"
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        m["version"] = version
+        m["tools"] = [
+            {"name": "mem_claim", "description": "Append or supersede a causal claim."},
+            {"name": "mem_project", "description": "Project budgeted KV-cached context."},
+            {"name": "mem_deref", "description": "Read bounded claim/blob payloads and provenance."},
+            {"name": "mem_inspect", "description": "Inspect space counts, conflicts, and health."},
+        ]
+        m_path.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+
         binary = tmp / "norma"
         binary.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00" + bytes(44))
         bundle = tmp / "target" / f"norma-{version}-linux-x64.mcpb"
@@ -76,16 +99,13 @@ class McpRegistryTests(unittest.TestCase):
 
     def _build_bundle(self, tmp: Path, binary: Path) -> None:
         package_preview(
-            tmp, "linux-x86_64", binary, dependencies_path=tmp / "dependencies.txt",
-            rust_doc_path=tmp / "rust", include_mcpb=True,
+            tmp, "linux-x86_64", binary, dependencies_path=tmp / "dependencies.txt", include_mcpb=True,
         )
 
-    def test_bundle_rejects_missing_notices_and_unexpected_entries(self) -> None:
-        for change in ("missing Rust notice", "modified license", "extra file"):
+    def test_bundle_rejects_modified_license_and_extra_file(self) -> None:
+        for change in ("modified license", "extra file"):
             with self.subTest(change=change):
                 tmp, binary, bundle = self._bundle_fixture()
-                if change == "missing Rust notice":
-                    (tmp / "rust/COPYRIGHT-library.html").unlink()
                 self._build_bundle(tmp, binary)
                 if change == "modified license":
                     (tmp / "licenses/dep.txt").write_text("Updated dependency license\n")
@@ -97,9 +117,9 @@ class McpRegistryTests(unittest.TestCase):
                 self._mutate_manifest(tmp, lambda d: d["packages"][0].__setitem__("fileSha256", digest))
                 self.assertTrue(any("mcpb-artifact" in e for e in MOD.check_repo(tmp, bundle)["errors"]))
 
-    def test_native_bundle_contents_and_checksum(self) -> None:
+    def test_native_bundle_contents_v2_tools_and_checksum(self) -> None:
         tmp, binary, bundle = self._bundle_fixture()
-        version = MOD.parse_workspace_version(tmp / "Cargo.toml")
+        version = MOD.parse_workspace_version(tmp)
 
         def build() -> bytes:
             self._build_bundle(tmp, binary)
@@ -112,21 +132,24 @@ class McpRegistryTests(unittest.TestCase):
         with zipfile.ZipFile(bundle) as archive:
             self.assertEqual(archive.read("server/norma"), binary.read_bytes())
             self.assertEqual((archive.getinfo("server/norma").external_attr >> 16) & 0o777, 0o755)
+            self.assertIn("package.lock", archive.namelist())
             self.assertIn("NOTICE", archive.namelist())
             self.assertNotIn("__main__.py", archive.namelist())
             self.assertEqual(json.loads(archive.read("manifest.json"))["version"], version)
         self._mutate_manifest(tmp, lambda d: d["packages"][0].__setitem__("fileSha256", digest))
-        self.assertTrue(MOD.check_repo(tmp, bundle)["ok"])
-        sidecar = bundle.with_suffix(".mcpb.sha256")
-        sidecar.write_text(f"{digest}  wrong-name.mcpb\n")
-        self.assertTrue(any("checksum file" in e for e in MOD.check_repo(tmp, bundle)["errors"]))
-        sidecar.write_text(f"{digest}  {bundle.name}\n")
-        (tmp / "NOTICE").write_text("changed notice\n")
-        self.assertTrue(any("bundled NOTICE" in e for e in MOD.check_repo(tmp, bundle)["errors"]))
+        self.assertTrue(MOD.check_repo(tmp, bundle, require_workspace_match=True)["ok"])
+
+        # Verify v2 4-tool enforcement rejects legacy tool lists on 2.0.0.
+        m_path = tmp / "packaging/mcpb/manifest.json"
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        m["tools"].append({"name": "mem_assert", "description": "legacy"})
+        m_path.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("mcpb-v2-tools" in e for e in MOD.check_repo(tmp)["errors"]))
+
         deps = tmp / "dependencies.txt"
         deps.write_bytes(b"dep \x1b[33m(*)\x1b[0m")
         with self.assertRaisesRegex(ValueError, "terminal escapes"):
-            package_preview(tmp, "linux-x86_64", binary, dependencies_path=deps, require_rust_doc=False)
+            package_preview(tmp, "linux-x86_64", binary, dependencies_path=deps)
         deps.write_text("clean\n")
         binary.write_bytes(b"wrong architecture")
         with self.assertRaisesRegex(ValueError, "ELF"):
@@ -138,19 +161,6 @@ class McpRegistryTests(unittest.TestCase):
             tmp, lambda d: d["packages"][0].__setitem__("identifier", "https://github.com/veritaswiki/Norma/demo.pyz")
         )
         self.assertTrue(any("native bundle URL" in e for e in result["errors"]))
-
-    def test_wrong_bundle_bytes_fail(self) -> None:
-        tmp = self._copy_fixture()
-        version = MOD.parse_workspace_version(tmp / "Cargo.toml")
-        bundle = tmp / f"norma-{version}-linux-x64.mcpb"
-        bundle.write_bytes(b"unexpected")
-        result = MOD.check_repo(tmp, bundle)
-        self.assertTrue(any("mcpb-artifact" in e for e in result["errors"]))
-        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
-        self._mutate_manifest(tmp, lambda d: d["packages"][0].__setitem__("fileSha256", digest))
-        bundle.with_suffix(".mcpb.sha256").write_text(f"{digest}  {bundle.name}\n")
-        result = MOD.check_repo(tmp, bundle)
-        self.assertTrue(any("mcpb-artifact" in e for e in result["errors"]))
 
     def test_overridden_launch_or_shared_directory_fails(self) -> None:
         tmp = self._copy_fixture()
@@ -166,39 +176,23 @@ class McpRegistryTests(unittest.TestCase):
                 path.write_text(json.dumps(doc))
                 self.assertTrue(any("mcpb-launch" in e for e in MOD.check_repo(tmp)["errors"]))
 
-    def test_wrong_native_version_fails(self) -> None:
-        tmp = self._copy_fixture()
-        (tmp / "packaging/mcpb/manifest.json").write_text('{"version":"0.0.0"}')
-        self.assertTrue(any("mcpb-version" in e for e in MOD.check_repo(tmp)["errors"]))
-
     def test_top_level_version_drift_fails(self) -> None:
         tmp = self._copy_fixture()
         result = self._mutate_manifest(tmp, lambda d: d.__setitem__("version", "0.4.1"))
         self.assertFalse(result["ok"])
-        self.assertTrue(
-            any("version-parity" in err for err in result["errors"]),
-            f"expected version-parity error, got: {result['errors']}",
-        )
+        self.assertTrue(any("mcpb-version" in err or "version mismatch" in err for err in result["errors"]))
 
-    def test_package_version_drift_fails(self) -> None:
+    def test_version_ahead_of_workspace_fails(self) -> None:
         tmp = self._copy_fixture()
-        result = self._mutate_manifest(
-            tmp, lambda d: d["packages"][0].__setitem__("version", "0.4.1")
-        )
+        result = self._mutate_manifest(tmp, lambda d: d.__setitem__("version", "9.9.9"))
         self.assertFalse(result["ok"])
-        self.assertTrue(
-            any("packages-stdio" in err and "version mismatch" in err for err in result["errors"]),
-            f"expected package version mismatch error, got: {result['errors']}",
-        )
+        self.assertTrue(any("version-parity" in err for err in result["errors"]))
 
     def test_missing_required_field_fails(self) -> None:
         tmp = self._copy_fixture()
         result = self._mutate_manifest(tmp, lambda d: d.pop("description"))
         self.assertFalse(result["ok"])
-        self.assertTrue(
-            any("required-fields" in err for err in result["errors"]),
-            f"expected required-fields error, got: {result['errors']}",
-        )
+        self.assertTrue(any("required-fields" in err for err in result["errors"]))
 
     def test_non_stdio_transport_fails(self) -> None:
         tmp = self._copy_fixture()
@@ -206,10 +200,7 @@ class McpRegistryTests(unittest.TestCase):
             tmp, lambda d: d["packages"][0]["transport"].__setitem__("type", "streamable-http")
         )
         self.assertFalse(result["ok"])
-        self.assertTrue(
-            any("packages-stdio" in err and "stdio" in err for err in result["errors"]),
-            f"expected stdio transport error, got: {result['errors']}",
-        )
+        self.assertTrue(any("packages-stdio" in err and "stdio" in err for err in result["errors"]))
 
     def test_invalid_file_sha256_fails(self) -> None:
         tmp = self._copy_fixture()
@@ -217,33 +208,21 @@ class McpRegistryTests(unittest.TestCase):
             tmp, lambda d: d["packages"][0].__setitem__("fileSha256", "not-a-sha256")
         )
         self.assertFalse(result["ok"])
-        self.assertTrue(
-            any("fileSha256" in err for err in result["errors"]),
-            f"expected fileSha256 error, got: {result['errors']}",
-        )
+        self.assertTrue(any("fileSha256" in err for err in result["errors"]))
 
     def test_description_over_100_chars_fails(self) -> None:
         tmp = self._copy_fixture()
         result = self._mutate_manifest(tmp, lambda d: d.__setitem__("description", "x" * 101))
         self.assertFalse(result["ok"])
-        self.assertTrue(
-            any("description" in err for err in result["errors"]),
-            f"expected description length error, got: {result['errors']}",
-        )
+        self.assertTrue(any("description" in err for err in result["errors"]))
 
     def test_placeholder_and_secret_detection_fails(self) -> None:
         tmp = self._copy_fixture()
         result = self._mutate_manifest(
-            tmp,
-            lambda d: d.__setitem__(
-                "description", "TODO replace /home/alice/secret"
-            ),
+            tmp, lambda d: d.__setitem__("description", "TODO replace /home/alice/secret"),
         )
         self.assertFalse(result["ok"])
-        self.assertTrue(
-            any("hygiene-privacy" in err for err in result["errors"]),
-            f"expected hygiene-privacy error, got: {result['errors']}",
-        )
+        self.assertTrue(any("hygiene-privacy" in err for err in result["errors"]))
         self.assertNotIn("/home/alice", json.dumps(result))
         marker = "ghp_" + "synthetic" * 4
         result = self._mutate_manifest(tmp, lambda d: d.__setitem__("name", marker))

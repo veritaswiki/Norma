@@ -2,309 +2,784 @@ namespace norma_store
 
 @derive(Eq, Show)
 pub struct ClaimRequest {
-    pub space: str = "default"
-    pub scope: norma_core.Scope = norma_core.Scope.global()
-    pub slot: str
-    pub payload: norma_core.Payload
-    pub trust: norma_core.Trust = .Verified
-    pub session: str = "default"
-    pub evidence: str = ""
-    pub causes: Vec<str> = []
-    pub read_cut_seq: Option<u64> = .None
-    pub anchors: Vec<norma_core.Anchor> = []
-    pub blobs: Vec<str> = []
-    pub override_stale: bool = false
-    pub auto_offload_blob: bool = true
-    pub now_ms: Option<i64> = .None
-    pub idempotency_key: Option<str> = .None
+    pub space: str = "default", pub scope: norma_core.Scope = norma_core.Scope.global(), pub slot: str, pub payload: norma_core.Payload,
+    pub trust: norma_core.Trust = .Verified, pub session: str = "default", pub evidence: str = "", pub causes: Vec<str> = [],
+    pub read_cut_seq: Option<u64> = .None, pub anchors: Vec<norma_core.Anchor> = [], pub blobs: Vec<str> = [],
+    pub override_stale: bool = false, pub auto_offload_blob: bool = true, pub now_ms: Option<i64> = .None, pub idempotency_key: Option<str> = .None,
 }
 
 @derive(Eq, std.Json)
 pub struct ClaimResponse {
-    pub claim: norma_core.Claim
-    pub status: norma_core.DerivedStatus
-    pub merged: bool
-    pub superseded_ids: Vec<str>
-    pub conflict_id: Option<str>
-    pub redact_hits: Vec<norma_core.RedactHit>
+    pub claim: norma_core.Claim, pub status: norma_core.DerivedStatus, pub merged: bool,
+    pub superseded_ids: Vec<str>, pub conflict_id: Option<str>, pub redact_hits: Vec<norma_core.RedactHit>,
 }
 
 @derive(Eq, Show)
-pub struct PutBlobRequest {
-    pub kind: norma_core.BlobKind = .Text
-    pub hint: str = ""
-    pub data: Vec<u8>
-    pub now_ms: Option<i64> = .None
-}
+pub struct PutBlobRequest { pub kind: norma_core.BlobKind = .Text, pub hint: str = "", pub data: Vec<u8>, pub now_ms: Option<i64> = .None }
 
 @derive(Eq, Show, std.Json)
 pub struct BlobSlice {
-    pub meta: norma_core.BlobMeta
-    pub byte_offset: u64
-    pub byte_len: u64
-    pub total_bytes: u64
-    pub truncated: bool
+    pub meta: norma_core.BlobMeta, pub byte_offset: u64, pub byte_len: u64, pub total_bytes: u64, pub truncated: bool,
     @std.Json(omit_empty: true)
-    pub text_utf8: Option<str> = .None
+    pub text_utf8: Option<str> = .None,
 }
 
 @derive(Eq, Show)
 pub struct DerefRequest {
-    pub space: Option<str> = .None
-    pub ids: Vec<str> = []
-    pub byte_offset: u64 = 0u64
-    pub byte_limit: u64 = norma_core.MAX_DEREF_BYTES
-    pub include_provenance: bool = false
+    pub space: Option<str> = .None, pub ids: Vec<str> = [], pub byte_offset: u64 = 0u64,
+    pub byte_limit: u64 = norma_core.MAX_DEREF_BYTES, pub include_provenance: bool = false,
 }
 
 @derive(Eq, std.Json)
 pub struct DerefResponse {
-    pub claims: Vec<norma_core.Claim>
-    pub blobs: Vec<BlobSlice>
-    pub provenance: Vec<norma_core.Claim>
-    pub not_found: Vec<str>
-    pub total_bytes: u64
-    pub truncated: bool
+    pub claims: Vec<norma_core.Claim>, pub blobs: Vec<BlobSlice>, pub provenance: Vec<norma_core.Claim>,
+    pub not_found: Vec<str>, pub total_bytes: u64, pub truncated: bool,
 }
 
 @derive(Eq, Show)
 pub struct InspectRequest {
-    pub space: Option<str> = .None
-    pub slot: Option<str> = .None
-    pub list_contested: bool = false
-    pub list_tentative: bool = false
-    pub list_drifted: bool = false
-    pub check_anchors: bool = false
-    pub workspace_dir: Option<str> = .None
-    pub limit: u64 = 50u64
-    pub now_ms: Option<i64> = .None
+    pub space: Option<str> = .None, pub slot: Option<str> = .None, pub list_contested: bool = false, pub list_tentative: bool = false,
+    pub list_drifted: bool = false, pub check_anchors: bool = false, pub workspace_dir: Option<str> = .None, pub limit: u64 = 50u64, pub now_ms: Option<i64> = .None,
 }
 
 @derive(Eq, std.Json)
 pub struct InspectResponse {
-    pub space: Option<str>
-    pub head_seq: u64
-    pub spaces: Vec<str>
-    pub total_claims: u64
-    pub total_blobs: u64
-    pub counts: Map<str, u64>
-    pub contested: Vec<ConflictSummary>
-    pub tentative: Vec<norma_core.Claim>
-    pub drifted: Vec<norma_core.Claim>
-    pub history: Vec<norma_core.Claim>
+    pub space: Option<str>, pub head_seq: u64, pub spaces: Vec<str>, pub total_claims: u64, pub total_blobs: u64,
+    pub counts: Map<str, u64>, pub contested: Vec<ConflictSummary>, pub tentative: Vec<norma_core.Claim>, pub drifted: Vec<norma_core.Claim>, pub history: Vec<norma_core.Claim>,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct DoctorReport {
-    pub healthy: bool
-    pub version: str
-    pub head_seq: u64
-    pub total_claims: u64
-    pub total_blobs: u64
-    pub log_chain_ok: bool
-    pub redactor_ok: bool
-    pub permissions_ok: bool
-    pub checks: Vec<str>
-    pub errors: Vec<str>
+    pub healthy: bool, pub version: str, pub head_seq: u64, pub total_claims: u64, pub total_blobs: u64,
+    pub log_chain_ok: bool, pub redactor_ok: bool, pub permissions_ok: bool, pub checks: Vec<str>, pub errors: Vec<str>,
 }
 
-@derive(Eq, Show, std.Json)
-pub struct CompactReport {
-    pub dry_run: bool
-    pub before_bytes: u64
-    pub after_bytes: u64
-    pub swept_blobs: u64
-    pub total_claims: u64
-}
+@derive(Copy, Eq, Show, std.Json)
+pub struct CompactReport { pub dry_run: bool, pub before_bytes: u64, pub after_bytes: u64, pub swept_blobs: u64, pub total_claims: u64 }
 
 @derive(Eq, Show, std.Json)
-pub struct ExportReport {
-    pub format: str
-    pub claims_exported: u64
-    pub blobs_exported: u64
-    pub digest_hex: str
-}
+pub struct ExportReport { pub format: str, pub claims_exported: u64, pub blobs_exported: u64, pub digest_hex: str }
 
-@derive(Eq, Show, std.Json)
-pub struct ImportReport {
-    pub verify_only: bool
-    pub dry_run: bool
-    pub claims_imported: u64
-    pub skipped: u64
-    pub head_seq: u64
-}
+@derive(Copy, Eq, Show)
+pub enum ImportMode { Apply, DryRun, VerifyOnly }
 
-@derive(Eq, Show, std.Json)
-pub struct SyncReport {
-    pub local_before: u64
-    pub remote_seen: u64
-    pub merged_added: u64
-    pub head_seq: u64
-    pub contested_slots: u64
-}
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImportReport { pub verify_only: bool, pub dry_run: bool, pub claims_imported: u64, pub skipped: u64, pub head_seq: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SyncReport { pub local_before: u64, pub remote_seen: u64, pub merged_added: u64, pub head_seq: u64, pub contested_slots: u64 }
+
+priv const FRAME_TTL_MS: i64 = 3_600_000i64
+priv const I64_MIN_S: i64 = -4_000_000_000_000_000_000i64
+priv const I64_MAX_S: i64 = 4_000_000_000_000_000_000i64
+
+@derive(Copy)
+priv struct SpaceCounts { pub active: u64, pub contested: u64, pub tentative: u64, pub historical: u64, pub drifted: u64 }
+priv struct CachedSpace { pub head_seq: u64, pub check_files: bool, pub anchors_sig: str, pub valid_from_ms: i64, pub valid_until_ms: i64, pub counts: SpaceCounts, pub index: SpaceIndex }
+priv struct CachedFrame { pub expires_ms: i64, pub head_seq: u64, pub anchors_sig: str, pub valid_from_ms: i64, pub valid_until_ms: i64, pub response: ProjectResponse }
+priv struct StoreCache { pub spaces: Map<str, CachedSpace>, pub frames: Map<str, CachedFrame>, pub redactor: Option<norma_core.Redactor> }
 
 // Linear handle owning open log Fd & advisory flock in RW mode (zero lock/fd leaks at compile time).
 pub linear struct Store {
-    priv data_dir: str
-    priv cfg: StoreConfig
-    priv head: u64
+    priv data_dir: str, priv cfg: StoreConfig, priv lock_fd: Option<std.os.Fd>, priv log_fd: Option<std.os.Fd>,
+    priv log_size: u64, priv chain_hash: [u8; 32], priv head: u64, priv claims: Vec<norma_core.Claim>,
+    priv claim_id_first: Map<u64, u64>, priv claim_id_dups: Map<u64, Vec<u64>>,
+    priv short_id_first: Map<u32, u64>, priv short_id_dups: Map<u32, Vec<u64>>,
+    priv slot_hist_first: Map<u64, u64>, priv slot_hist_rest: Map<u64, Vec<u64>>,
+    priv idempotency_idx: Map<str, u64>, priv blobs: BlobCatalog, priv cache: std.sync.Shared<std.sync.Mutex<StoreCache>>,
 }
 
-pub fn Store.open(data_dir: str, cfg: StoreConfig) -> Store
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    Store { data_dir: data_dir.clone(), cfg: cfg, head: 0u64 }
+priv fn now_ms_or(opt: Option<i64>) -> i64 needs { std.sys.Clock } { match opt { .Some(v) => v, .None => std.time.wall_ns() / 1_000_000i64 } }
+
+priv fn multi_add_u64(mut first: Map<u64, u64>, mut rest: Map<u64, Vec<u64>>, key: u64, val: u64) {
+    if first.contains(key) { rest.push_entry(key, val) } else { first.insert(key, val) }
+}
+priv fn multi_add_u32(mut first: Map<u32, u64>, mut rest: Map<u32, Vec<u64>>, key: u32, val: u64) {
+    if first.contains(key) { rest.push_entry(key, val) } else { first.insert(key, val) }
 }
 
-pub fn Store.open_ro(data_dir: str) -> Store
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    Store.open(data_dir, StoreConfig { read_only: true })?
+priv fn index_claim_o1(
+    c: norma_core.Claim, idx: u64,
+    mut id_f: Map<u64, u64>, mut id_d: Map<u64, Vec<u64>>,
+    mut sh_f: Map<u32, u64>, mut sh_d: Map<u32, Vec<u64>>,
+    mut hi_f: Map<u64, u64>, mut hi_r: Map<u64, Vec<u64>>,
+) {
+    multi_add_u64(mut id_f, mut id_d, claim_id_hash64(c.id), idx)
+    if claim_id_prefix_u32(c.id) is .Some(p32) { multi_add_u32(mut sh_f, mut sh_d, p32, idx) }
+    multi_add_u64(mut hi_f, mut hi_r, slot_hash64(c.space, c.scope, c.slot), idx)
 }
+
+priv fn claim_idx_of(s: Store, id: str) -> Option<u64> {
+    lookup_claim_idx_raw(s.claims.view_of(), s.claim_id_first, s.claim_id_dups, id)
+}
+
+priv fn redact_text_cached(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>, text: str, mode: norma_core.RedactMode) -> (str, Vec<norma_core.RedactHit>) fails { StoreError } {
+    let res: Result<(str, Vec<norma_core.RedactHit>), norma_core.CoreError> = cache.with_mutex { mut c =>
+        if c.redactor.is_none() { c.redactor = .Some(norma_core.Redactor.compiled()) }
+        match c.redactor { .Some(r) => try r.redact_text(text, mode), .None => .Ok((text.clone(), [])) }
+    }
+    match move res { .Ok(v) => move v, .Err(e) => fail core_err(e) }
+}
+priv fn redact_payload_cached(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>, payload: norma_core.Payload, mode: norma_core.RedactMode) -> (norma_core.Payload, Vec<norma_core.RedactHit>) fails { StoreError } {
+    let res: Result<(norma_core.Payload, Vec<norma_core.RedactHit>), norma_core.CoreError> = cache.with_mutex { mut c =>
+        if c.redactor.is_none() { c.redactor = .Some(norma_core.Redactor.compiled()) }
+        match c.redactor { .Some(r) => try r.redact_payload(payload, mode), .None => .Ok((payload.clone(), [])) }
+    }
+    match move res { .Ok(v) => move v, .Err(e) => fail core_err(e) }
+}
+priv fn redactor_self_test_cached(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>) -> bool {
+    cache.with_mutex { mut c =>
+        if c.redactor.is_none() { c.redactor = .Some(norma_core.Redactor.compiled()) }
+        match c.redactor { .Some(r) => r.self_test(), .None => false }
+    }
+}
+
+priv fn open_finish(
+    data_dir: str, cfg: StoreConfig, move lock_fd: Option<std.os.Fd>, move log_fd: Option<std.os.Fd>,
+    log_size: u64, head: u64, chain_hash: [u8; 32], move claims: Vec<norma_core.Claim>, move blobs: BlobCatalog,
+) -> Store {
+    let id_f: Map<u64, u64> = Map.with_capacity(claims.len()); let id_d: Map<u64, Vec<u64>> = Map.new()
+    let sh_f: Map<u32, u64> = Map.with_capacity(claims.len()); let sh_d: Map<u32, Vec<u64>> = Map.new()
+    let hi_f: Map<u64, u64> = Map.with_capacity(claims.len()); let hi_r: Map<u64, Vec<u64>> = Map.new()
+    for i in 0u64..claims.len() { index_claim_o1(claims[i], i, mut id_f, mut id_d, mut sh_f, mut sh_d, mut hi_f, mut hi_r) }
+    Store {
+        data_dir: data_dir.clone(), cfg: cfg, lock_fd: move lock_fd, log_fd: move log_fd, log_size: log_size, chain_hash: chain_hash,
+        head: head, claims: move claims, claim_id_first: move id_f, claim_id_dups: move id_d,
+        short_id_first: move sh_f, short_id_dups: move sh_d, slot_hist_first: move hi_f, slot_hist_rest: move hi_r,
+        idempotency_idx: Map.new(), blobs: move blobs,
+        cache: std.sync.Shared.new_mutex(StoreCache { spaces: Map.new(), frames: Map.new(), redactor: .None }),
+    }
+}
+
+priv fn open_rw_inner(data_dir: str, cfg: StoreConfig, move lock_fd: std.os.Fd) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let snap = match try load_snap(data_dir) { .Ok(v) => move v, .Err(e) => { std.sys.Fs.close_quiet(move lock_fd); fail e } }
+    let log_path = std.path.join(data_dir, "norma.log")
+    let log_ex = match try std.sys.Fs.exists(log_path) { .Ok(v) => v, .Err(e) => { std.sys.Fs.close_quiet(move lock_fd); fail io_err(e, "log-exists") } }
+    let log_fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_path), .ReadWriteCreateNoFollow, 0o600u32) {
+        .Ok(fd) => move fd, .Err(e) => { std.sys.Fs.close_quiet(move lock_fd); fail io_err(e, "log-open") }
+    }
+    let init_res: Result<(LogReplay, BlobCatalog), StoreError> = try {
+        if !log_ex { try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))? } catch { e => fail io_err(e, "log-sync-dir") } }
+        let rep = replay_log_bytes(read_opt_file(log_path, "log-read")?.view_of(), snap.head_seq, snap.root_hash)?
+        if rep.had_torn_tail || rep.had_stale_prefix {
+            try { std.sys.Fs.truncate(log_fd, rep.valid_end)?; std.sys.Fs.sync(log_fd, .Stable)? } catch { e => fail io_err(e, "log-recover") }
+        }
+        let blobs = load_blobs_catalog(data_dir)?
+        if blobs.had_torn_tail {
+            let bfd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(data_dir, "norma.blobs")), .ReadWriteNoFollow, 0o600u32)? } catch { e => fail io_err(e, "blobs-open") }
+            defer std.sys.Fs.close_quiet(move bfd)
+            try { std.sys.Fs.truncate(bfd, blobs.file_len)?; std.sys.Fs.sync(bfd, .Stable)? } catch { e => fail io_err(e, "blobs-recover") }
+            blobs.had_torn_tail = false
+        }
+        (move rep, move blobs)
+    }
+    match move init_res {
+        .Err(e) => { std.sys.Fs.close_quiet(move log_fd); std.sys.Fs.close_quiet(move lock_fd); fail e }
+        .Ok(pair) => {
+            let (rep, blobs) = move pair; let all = move snap.claims; for c in move rep.claims { all.push(move c) }
+            open_finish(data_dir, cfg, .Some(move lock_fd), .Some(move log_fd), rep.valid_end, rep.head_seq, rep.chain_hash, move all, move blobs)
+        }
+    }
+}
+
+pub fn Store.open(data_dir: str, cfg: StoreConfig) -> Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let _t0 = std.sys.Clock.now()
+    if cfg.read_only {
+        check_dir_security(data_dir)?; let snap = load_snap(data_dir)?
+        let rep = replay_log_bytes(read_opt_file(std.path.join(data_dir, "norma.log"), "read-log")?.view_of(), snap.head_seq, snap.root_hash)?
+        let blobs = load_blobs_catalog(data_dir)?; let all = move snap.claims; for c in move rep.claims { all.push(move c) }
+        return open_finish(data_dir, cfg, .None, .None, rep.valid_end, rep.head_seq, rep.chain_hash, move all, move blobs)
+    }
+    ensure_dir_0700(data_dir)?; check_dir_security(data_dir)?
+    let lpath = std.path.join(data_dir, "norma.lock")
+    let lex = try { std.sys.Fs.exists(lpath)? } catch { e => fail io_err(e, "lock-exists") }
+    let lfd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lpath), .ReadWriteCreateNoFollow, 0o600u32)? } catch { e => fail io_err(e, "lock-open") }
+    if (try std.sys.Fs.lock(lfd, .Exclusive)) is .Err(e) { std.sys.Fs.close_quiet(move lfd); fail io_err(e, "lock") }
+    if !lex { if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))) is .Err(e) { std.sys.Fs.close_quiet(move lfd); fail io_err(e, "lock-sync-dir") } }
+    open_rw_inner(data_dir, cfg, move lfd)?
+}
+
+pub fn Store.open_ro(data_dir: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } { Store.open(data_dir, StoreConfig { read_only: true })? }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { data_dir, cfg, head } = move s
-    let _ = (data_dir, cfg, head)
+    let Store { lock_fd, log_fd, cache, .. } = move s
+    match move log_fd { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
+    match move lock_fd { .Some(fd) => { let _u = match try std.sys.Fs.lock(fd, .Unlock) { .Ok(_) => true, .Err(_) => false }; std.sys.Fs.close_quiet(move fd) }, .None => () }
+    std.sync.Shared.release_mutex(move cache)
 }
 
 pub fn Store.head_seq(s: Store) -> u64 { s.head }
-
-pub fn Store.all_claims(s: Store, space: Option<str>) -> Vec<norma_core.Claim> { [] }
-
-pub fn Store.claim(mut s: Store, req: ClaimRequest) -> ClaimResponse
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    fail StoreError.InvalidInput { field: "store", reason: "not implemented" }
+pub fn Store.all_claims(s: Store, space: Option<str>) -> Vec<norma_core.Claim> {
+    let .Some(sp) = space else { return s.claims.clone() }
+    let out: Vec<norma_core.Claim> = []; for c in s.claims { if c.space == sp { out.push(c.clone()) } }; out
 }
 
-pub fn Store.claim_batch(mut s: Store, reqs: Vec<ClaimRequest>) -> Vec<ClaimResponse>
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    []
+priv fn slot_hist_indices(s: Store, space: str, scope: norma_core.Scope, slot: str) -> Vec<u64> {
+    let h = slot_hash64(space, scope, slot); let out: Vec<u64> = []
+    if s.slot_hist_first.get_view(h) is .Some(i0) {
+        let c0 = s.claims[i0]
+        if c0.space == space && c0.scope == scope && c0.slot == slot { out.push(i0) }
+    }
+    if s.slot_hist_rest.get_view(h) is .Some(rest) {
+        for i in rest {
+            let c = s.claims[i]
+            if c.space == space && c.scope == scope && c.slot == slot { out.push(i) }
+        }
+    }
+    out
 }
 
-pub fn Store.put_blob(mut s: Store, req: PutBlobRequest) -> norma_core.BlobMeta
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    fail StoreError.InvalidInput { field: "blob", reason: "not implemented" }
+priv fn collect_causal_slice(s: Store, space: str, scope: norma_core.Scope, slot: str, extra: [str]) -> Vec<norma_core.Claim> {
+    let seen: Set<u64> = Set.new(); let q: Vec<u64> = []
+    for i in slot_hist_indices(s, space, scope, slot) { if seen.insert(i) { q.push(i) } }
+    for cid in extra { if claim_idx_of(s, cid) is .Some(iv) && seen.insert(iv) { q.push(iv) } }
+    let qi: u64 = 0u64
+    while qi < q.len() {
+        let cur = s.claims[q[qi]]; qi += 1u64
+        for pid in cur.causes { if claim_idx_of(s, pid) is .Some(piv) && seen.insert(piv) { q.push(piv) } }
+    }
+    q.sort_u64(); let out: Vec<norma_core.Claim> = Vec.with_capacity(q.len()); for idx in q { out.push(s.claims[idx].clone()) }; out
 }
 
-pub fn Store.project(s: Store, req: ProjectRequest) -> ProjectResponse
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    ProjectResponse {
-        space: req.space.clone(),
-        head_seq: s.head,
-        prefix_hash: norma_core.compute_blob_id(b""),
-        prefix_unchanged: false,
-        tokens_used: 8u32,
-        tokens_budget: req.max_tokens,
-        full_text: "[SCOPED_DELTA]\n[/SCOPED_DELTA]",
-        prefix_block: "",
-        handles_block: "",
-        delta_block: "[SCOPED_DELTA]\n[/SCOPED_DELTA]",
-        hits: [],
-        conflicts: [],
-        emitted_blobs: [],
-        overflow_handles: [],
+priv fn resolve_read_cut_causes(s: Store, space: str, scope: norma_core.Scope, slot: str, cut_seq: u64) -> Vec<str> {
+    let idxs = slot_hist_indices(s, space, scope, slot)
+    let elig: Vec<u64> = []; let dom: Set<str> = Set.new()
+    for i in idxs { if s.claims[i].seq <= cut_seq { elig.push(i); for p in s.claims[i].causes { let _ = dom.insert(p.clone()) } } }
+    let tips: Vec<str> = []; for i in elig { let id = s.claims[i].id; if !dom.contains_str(id) { tips.push(id.clone()) } }; tips
+}
+
+priv fn append_claim_to_log(mut s: Store, claim: norma_core.Claim, sync_now: bool) needs { std.sys.Fs } fails { StoreError } {
+    let (frame, new_hash) = encode_log_frame(claim, s.chain_hash)?
+    let .Some(fd) = s.log_fd else { fail StoreError.ReadOnlyStore }
+    write_all_at(fd, s.log_size, frame.view_of())?
+    if sync_now { try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "log-sync") } }
+    s.log_size += frame.len(); s.chain_hash = new_hash; s.head = claim.seq
+    index_claim_o1(claim, s.claims.len(), mut s.claim_id_first, mut s.claim_id_dups, mut s.short_id_first, mut s.short_id_dups, mut s.slot_hist_first, mut s.slot_hist_rest)
+    s.claims.push(claim.clone())
+    s.cache.with_mutex { mut c => c.spaces.clear(); c.frames.clear() }
+}
+
+priv fn checkpoint_if_needed(mut s: Store, force: bool) needs { std.sys.Fs } fails { StoreError } {
+    if !force && (s.cfg.durability == .Bulk || s.log_size <= WAL_CHECKPOINT_BYTES) { return }
+    let _ = save_snap(s.data_dir, s.head, s.chain_hash, s.claims.view_of())?
+    if s.log_fd is .Some(fd) {
+        try { std.sys.Fs.truncate(fd, 0u64)?; std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "checkpoint-sync") }
+        s.log_size = 0u64
     }
 }
 
-pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    DerefResponse {
-        claims: [],
-        blobs: [],
-        provenance: [],
-        not_found: [],
-        total_bytes: 0u64,
-        truncated: false,
+priv fn is_claim_drifted_local(c: norma_core.Claim, now_ms: i64, check_files: bool, intact: Map<str, bool>) -> bool {
+    for a in c.anchors {
+        match a {
+            .LeaseUntilMs { unix_ms } => if now_ms >= unix_ms { return true }
+            .FileDigest { path, blake3_hex } => if check_files {
+                let ok = match intact.get_view_str("$path\x00$blake3_hex") { .Some(v) => v, .None => false }
+                if !ok { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn claim_one(mut s: Store, req: ClaimRequest, sync_now: bool) -> ClaimResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    if std.text.trim_view(req.space).is_empty() { fail StoreError.InvalidInput { field: "space", reason: "must not be empty" } }
+    if std.text.trim_view(req.slot).is_empty() { fail StoreError.InvalidInput { field: "slot", reason: "must not be empty" } }
+    if std.text.trim_view(req.session).is_empty() { fail StoreError.InvalidInput { field: "session", reason: "must not be empty" } }
+    let now_ms = now_ms_or(req.now_ms)
+    if req.idempotency_key is .Some(ikey) && s.idempotency_idx.get_view_str(ikey) is .Some(iv) {
+        let ex = s.claims[iv].clone(); let sl = collect_causal_slice(s, ex.space, ex.scope, ex.slot, [])
+        let fl = norma_core.fold_space(ex.space, sl.view_of(), norma_core.RealityCheck { now_ms: now_ms })
+        return ClaimResponse { claim: ex.clone(), status: fl.status_by_id.get_cloned_str(ex.id) ?? .Active, merged: true, superseded_ids: [], conflict_id: fl.conflict_by_id.get_cloned_str(ex.id), redact_hits: [] }
+    }
+    let (clean_slot, h_slot) = redact_text_cached(s.cache, req.slot, s.cfg.redact_mode)?
+    let (clean_ev, h_ev) = redact_text_cached(s.cache, req.evidence, s.cfg.redact_mode)?
+    let (payload, hits) = redact_payload_cached(s.cache, req.payload, s.cfg.redact_mode)?
+    for h in move h_ev { hits.push(move h) }; for h in move h_slot { hits.push(move h) }
+    let blobs_vec = req.blobs.clone()
+    if req.auto_offload_blob && payload is .Fact { value, .. } && norma_core.estimate_tokens(value) > norma_core.MAX_CLAIM_TOKENS {
+        let rv = std.bytes.of_str(value); let dv: Vec<u8> = Vec.with_capacity(rv.len()); for b in rv { dv.push(b) }
+        let meta = s.put_blob(PutBlobRequest { kind: .Text, hint: clean_slot.clone(), data: move dv, now_ms: .Some(now_ms) })?
+        blobs_vec.push(meta.blob_id.clone()); payload = .Blob { blob_id: move meta.blob_id, hint: clean_slot.clone() }
+    }
+    try { norma_core.validate_payload(clean_slot, payload)? } catch { e => fail core_err(e) }
+    let causes_raw = if req.causes.is_empty() && req.read_cut_seq is .Some(cs) { resolve_read_cut_causes(s, req.space, req.scope, clean_slot, cs) } else { req.causes.clone() }
+    let cset: Set<str> = Set.new(); let causes: Vec<str> = []
+    for c_id in causes_raw { if !c_id.is_empty() && cset.insert(c_id.clone()) { causes.push(c_id.clone()) } }
+    causes.sort()
+    let phash = norma_core.compute_payload_hash(payload)
+    let cid = norma_core.compute_claim_id(req.space, req.scope, clean_slot, phash, req.trust, req.session, causes.view_of(), req.anchors.view_of(), now_ms)
+    let sh = slot_hash64(req.space, req.scope, clean_slot)
+    if causes.is_empty() && !s.slot_hist_first.contains(sh) && claim_idx_of(s, cid) is .None {
+        let nc = norma_core.Claim {
+            id: move cid, seq: s.head + 1u64, space: req.space.clone(), scope: req.scope.clone(), slot: move clean_slot,
+            payload: move payload, payload_hash: move phash, trust: req.trust, session: req.session.clone(),
+            evidence: move clean_ev, causes: [], anchors: req.anchors.clone(), blobs: move blobs_vec, created_ms: now_ms,
+        }
+        let st = if nc.payload is .Retract { .. } { norma_core.DerivedStatus.Historical }
+            else if nc.trust == .Hypothesis { norma_core.DerivedStatus.Tentative }
+            else if is_claim_drifted_local(nc, now_ms, false, Map.new()) { norma_core.DerivedStatus.Drifted }
+            else { norma_core.DerivedStatus.Active }
+        append_claim_to_log(mut s, nc, sync_now)?
+        if req.idempotency_key is .Some(ikey) { s.idempotency_idx.insert(ikey.clone(), s.claims.len() - 1u64) }
+        return ClaimResponse { claim: move nc, status: st, merged: false, superseded_ids: [], conflict_id: .None, redact_hits: move hits }
+    }
+    let slice = collect_causal_slice(s, req.space, req.scope, clean_slot, causes.view_of())
+    let pre = norma_core.fold_space(req.space, slice.view_of(), norma_core.RealityCheck { now_ms: now_ms })
+    try { norma_core.check_stale_resurrection(pre, req.scope, clean_slot, phash, causes.view_of(), req.override_stale)? } catch { e => fail core_err(e) }
+    if claim_idx_of(s, cid) is .Some(iv) {
+        let ex = s.claims[iv].clone()
+        return ClaimResponse { claim: ex.clone(), status: pre.status_by_id.get_cloned_str(ex.id) ?? .Active, merged: true, superseded_ids: [], conflict_id: pre.conflict_by_id.get_cloned_str(ex.id), redact_hits: move hits }
+    }
+    let sup: Vec<str> = []
+    if pre.frontiers.get_view_str(norma_core.slot_key(req.scope, clean_slot)) is .Some(fr) {
+        let ptips: Vec<norma_core.Claim> = match fr { .Active { tips } => tips.clone(), .Contested { tips, .. } => tips.clone(), .Tentative { tips } => tips.clone(), _ => [] }
+        for pt in ptips { if cset.contains_str(pt.id) { sup.push(pt.id.clone()) } }
+    }
+    let nc = norma_core.Claim {
+        id: move cid, seq: s.head + 1u64, space: req.space.clone(), scope: req.scope.clone(), slot: move clean_slot,
+        payload: move payload, payload_hash: move phash, trust: req.trust, session: req.session.clone(),
+        evidence: move clean_ev, causes: move causes, anchors: req.anchors.clone(), blobs: move blobs_vec, created_ms: now_ms,
+    }
+    append_claim_to_log(mut s, nc, sync_now)?
+    if req.idempotency_key is .Some(ikey) { s.idempotency_idx.insert(ikey.clone(), s.claims.len() - 1u64) }
+    slice.push(nc.clone())
+    let post = norma_core.fold_space(nc.space, slice.view_of(), norma_core.RealityCheck { now_ms: now_ms })
+    ClaimResponse { claim: nc.clone(), status: post.status_by_id.get_cloned_str(nc.id) ?? .Active, merged: false, superseded_ids: move sup, conflict_id: post.conflict_by_id.get_cloned_str(nc.id), redact_hits: move hits }
+}
+
+pub fn Store.claim(mut s: Store, req: ClaimRequest) -> ClaimResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let res = claim_one(mut s, req, s.cfg.durability != .Bulk)?; checkpoint_if_needed(mut s, false)?; res
+}
+
+pub fn Store.claim_batch(mut s: Store, reqs: Vec<ClaimRequest>) -> Vec<ClaimResponse> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    if reqs.len() > MAX_BATCH_CLAIMS { fail StoreError.InvalidInput { field: "batch", reason: "exceeds max 2048 claims" } }
+    let out: Vec<ClaimResponse> = Vec.with_capacity(reqs.len())
+    for req in reqs { out.push(claim_one(mut s, req, s.cfg.durability == .Full)?) }
+    if s.cfg.durability == .Normal && !out.is_empty() && s.log_fd is .Some(fd) { try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "batch-sync") } }
+    checkpoint_if_needed(mut s, false)?; out
+}
+
+priv fn copy_slice_u8(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len()); for b in data { out.push(b) }; out
+}
+
+priv fn redact_blob_bytes(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>, data: [u8], mode: norma_core.RedactMode) -> Vec<u8> fails { StoreError } {
+    if data.len() == 0u64 { return [] }
+    let text = match try std.bytes.to_str(data) { .Ok(s) => s, .Err(_) => std.text.from_utf8_lossy(data) }
+    let (clean, hits) = redact_text_cached(cache, text, mode)?
+    if hits.is_empty() { copy_slice_u8(data) } else { std.bytes.of_str(clean) }
+}
+
+pub fn Store.put_blob(mut s: Store, req: PutBlobRequest) -> norma_core.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    if req.data.len() > MAX_LOG_FRAME_BYTES { fail StoreError.InvalidInput { field: "data", reason: "blob exceeds max size" } }
+    let (clean_hint, _) = redact_text_cached(s.cache, req.hint, s.cfg.redact_mode)?
+    let clean_data = redact_blob_bytes(s.cache, req.data.view_of(), s.cfg.redact_mode)?
+    let bid = norma_core.compute_blob_id(clean_data.view_of())
+    if s.blobs.metas.get_view_str(bid) is .Some(ex) { return ex.to_owned() }
+    let meta = norma_core.BlobMeta { blob_id: move bid, kind: req.kind, byte_len: clean_data.len(), est_tokens: norma_core.estimate_tokens_bytes(clean_data.view_of()), hint: move clean_hint, created_ms: now_ms_or(req.now_ms) }
+    append_blob_frame(s.data_dir, mut s.blobs, meta, clean_data.view_of(), s.cfg.durability != .Bulk)?; meta
+}
+
+priv fn collect_space_anchors(claims: [norma_core.Claim], space: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []; let seen: Set<str> = Set.new()
+    for c in claims {
+        if c.space != space { continue }
+        for a in c.anchors { if a is .FileDigest { path, blake3_hex } && seen.insert("$path\x00$blake3_hex") { out.push((path.clone(), blake3_hex.clone())) } }
+    }
+    out
+}
+
+priv fn lease_window(claims: [norma_core.Claim], space: str, now_ms: i64) -> (i64, i64) {
+    let vf = I64_MIN_S; let vu = I64_MAX_S
+    for c in claims {
+        if c.space != space { continue }
+        for a in c.anchors { if a is .LeaseUntilMs { unix_ms } { if unix_ms <= now_ms && unix_ms > vf { vf = unix_ms }; if unix_ms > now_ms && unix_ms < vu { vu = unix_ms } } }
+    }
+    (vf, vu)
+}
+
+priv fn anchors_sig(m: Map<str, bool>) -> str {
+    if m.is_empty() { return "" }
+    let keys = m.keys(); keys.sort(); let h = std.hash.Blake3.new()
+    for k in keys { h.update(std.bytes.of_str(k)); h.update(if (if m.get_view_str(k) is .Some(b) { b } else { false }) { b"\x01" } else { b"\x00" }) }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn frame_cache_key(req: ProjectRequest) -> str {
+    let b = std.text.Builder.with_capacity(128u64)
+    b.push_str(req.space); b.push_byte('|'); b.push_str(req.session); b.push_byte('|'); b.push_str(req.target_scope.canonical_str()); b.push_byte('|'); b.push_str(req.query); b.push_byte('|')
+    for e in req.active_entities { b.push_str(e); b.push_byte(',') }
+    b.push_byte('|'); b.push_u64(req.max_tokens.to_u64()); b.push_byte('|'); b.push_u64(req.limit)
+    b.push_byte('|'); b.push_bool(req.include_tentative); b.push_byte('|'); b.push_bool(req.check_anchors); b.push_byte('|'); b.push_bool(req.reveal_contested)
+    b.push_byte('|'); b.push_bool(req.include_evidence); b.push_byte('|'); b.push_bool(req.explain); b.push_byte('|')
+    if req.known_prefix_hash is .Some(kh) { b.push_str(kh) }
+    b.finish()
+}
+
+priv fn build_cached_space(s: Store, space: str, now_ms: i64, check_anchors: bool, intact: Map<str, bool>, asig: str) -> CachedSpace {
+    let (vf, vu) = lease_window(s.claims.view_of(), space, now_ms)
+    let raw_items: Vec<(u32, bool)> = []; let contested: Vec<ContestedEntry> = []; let drifted_indices: Vec<u32> = []
+    let n_a: u64 = 0u64; let n_c: u64 = 0u64; let n_t: u64 = 0u64; let n_h: u64 = 0u64; let n_d: u64 = 0u64
+    let multi_idxs: Vec<u64> = []
+    s.slot_hist_first.for_each { kh, i0 =>
+        let c = s.claims[i0]
+        match s.slot_hist_rest.get_view(kh) {
+            .None => {
+                if c.space != space { return }
+                if c.causes.is_empty() {
+                    if c.payload is .Retract { .. } { n_h += 1u64; return }
+                    if c.trust == .Hypothesis { n_t += 1u64; raw_items.push((i0.to_u32(), true)); return }
+                    if is_claim_drifted_local(c, now_ms, check_anchors, intact) { n_d += 1u64; drifted_indices.push(i0.to_u32()); return }
+                    n_a += 1u64; raw_items.push((i0.to_u32(), false))
+                } else { multi_idxs.push(i0) }
+            }
+            .Some(rest) => {
+                if c.space == space { multi_idxs.push(i0) }
+                for ri in rest { if s.claims[ri].space == space { multi_idxs.push(ri) } }
+            }
+        }
+    }
+    let seen_sk: Set<str> = Set.new(); let multi_slots: Vec<(str, u64)> = []
+    for idx in multi_idxs {
+        let c = s.claims[idx]; let sk = norma_core.slot_key(c.scope, c.slot)
+        if seen_sk.insert(sk.clone()) { multi_slots.push((move sk, idx)) }
+    }
+    multi_slots.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for pair in multi_slots {
+        let (sk, i0) = pair; let c0 = s.claims[i0]
+        let slice = collect_causal_slice(s, c0.space, c0.scope, c0.slot, [])
+        let fl = norma_core.fold_space(space, slice.view_of(), norma_core.RealityCheck { now_ms: now_ms, check_files: check_anchors, intact_files: intact.clone() })
+        if fl.history_by_slot.get_view_str(sk) is .Some(hids) {
+            for hid in hids {
+                if fl.status_by_id.get_view_str(hid) is .Some(st) {
+                    match st { .Active => n_a += 1u64, .Contested => n_c += 1u64, .Tentative => n_t += 1u64, .Historical => n_h += 1u64, .Drifted => n_d += 1u64 }
+                }
+            }
+        }
+        if fl.frontiers.get_view_str(sk) is .Some(fr) {
+            match fr {
+                .Active { tips } => {
+                    let is_set = !tips.is_empty() && match tips[0].payload { .Fact { cardinality, .. } => cardinality == .Set, _ => false }
+                    if is_set || tips.len() <= 1u64 {
+                        for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { raw_items.push((ci.to_u32(), false)) } }
+                    } else {
+                        let best_i: u64 = 0u64
+                        for i in 1u64..tips.len() { if cmp_canonical_tip(tips[i], tips[best_i]) == .Less { best_i = i } }
+                        if claim_idx_of(s, tips[best_i].id) is .Some(ci) { raw_items.push((ci.to_u32(), false)) }
+                    }
+                }
+                .Tentative { tips } => for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { raw_items.push((ci.to_u32(), true)) } }
+                .Contested { conflict_id, tips } => if !tips.is_empty() {
+                    let tids: Vec<u32> = Vec.with_capacity(tips.len())
+                    for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { tids.push(ci.to_u32()) } }
+                    if !tids.is_empty() { contested.push(ContestedEntry { conflict_id: conflict_id.clone(), slot: tips[0].slot.clone(), tip_indices: move tids }) }
+                }
+                .Drifted { tips } => for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { drifted_indices.push(ci.to_u32()) } }
+                _ => ()
+            }
+        }
+    }
+    let idx = build_space_index_from_items(move raw_items, move contested, move drifted_indices, s.claims.view_of(), s.claim_id_first, s.claim_id_dups)
+    let counts = SpaceCounts { active: n_a, contested: n_c, tentative: n_t, historical: n_h, drifted: n_d }
+    CachedSpace { head_seq: s.head, check_files: check_anchors, anchors_sig: asig.clone(), valid_from_ms: vf, valid_until_ms: vu, counts: counts, index: move idx }
+}
+
+pub fn Store.project(s: Store, req: ProjectRequest) -> ProjectResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now_ms = now_ms_or(req.now_ms)
+    let intact = if req.check_anchors { verify_file_anchor_batch(collect_space_anchors(s.claims.view_of(), req.space).view_of(), req.workspace_dir) } else { Map.new() }
+    let asig = anchors_sig(intact); let fkey = frame_cache_key(req)
+    let hit_frame: Option<ProjectResponse> = s.cache.with_mutex { mut c =>
+        match c.frames.get_view_str(fkey) {
+            .Some(fr) => if fr.head_seq == s.head && fr.anchors_sig == asig && now_ms < fr.expires_ms && now_ms >= fr.valid_from_ms && now_ms < fr.valid_until_ms { Option.Some(fr.response.clone()) } else { Option.None }
+            .None => Option.None
+        }
+    }
+    if hit_frame is .Some(resp) { return resp }
+    let (rec_out, vf_ms, vu_ms) = s.cache.with_mutex { mut c =>
+        let valid_hit = match c.spaces.get_view_str(req.space) {
+            .Some(cs) => cs.head_seq == s.head && cs.check_files == req.check_anchors && cs.anchors_sig == asig && now_ms >= cs.valid_from_ms && now_ms < cs.valid_until_ms
+            .None => false
+        }
+        if valid_hit && c.spaces.get_view_str(req.space) is .Some(cs) {
+            (run_recall(req, s.claims.view_of(), cs.index, s.blobs, now_ms), cs.valid_from_ms, cs.valid_until_ms)
+        } else {
+            let cs = build_cached_space(s, req.space, now_ms, req.check_anchors, intact, asig)
+            let ro = run_recall(req, s.claims.view_of(), cs.index, s.blobs, now_ms); let vf = cs.valid_from_ms; let vu = cs.valid_until_ms
+            c.spaces.insert(req.space.clone(), move cs); (move ro, vf, vu)
+        }
+    }
+    let proj = try {
+        norma_core.project(norma_core.ProjectInput {
+            space: req.space.clone(), target_scope: req.target_scope.clone(), head_seq: s.head, budget_tokens: req.max_tokens,
+            known_prefix_hash: req.known_prefix_hash.clone(), reveal_contested: req.reveal_contested,
+            truth_table: move rec_out.truth_table, ranked_delta: move rec_out.ranked_delta, contested: move rec_out.contested_notices,
+        })?
+    } catch { e => fail core_err(e) }
+    let evidence: Option<EvidenceReport> = if req.include_evidence {
+        let gaps: Vec<str> = []; let has_q = !std.text.trim_view(req.query).is_empty() || !req.active_entities.is_empty()
+        if has_q && rec_out.hits.is_empty() { gaps.push("no active match for query") }
+        if !rec_out.conflicts.is_empty() { gaps.push("contested slots require arbitration") }
+        if rec_out.drifted_count > 0u64 { gaps.push("drifted anchors detected") }
+        let unexp = proj.emitted_blobs.clone(); for oh in proj.overflow_handles { unexp.push(oh.clone()) }
+        Option.Some(EvidenceReport { sufficient: gaps.is_empty() && (!has_q || !rec_out.hits.is_empty()), contested_count: rec_out.conflicts.len(), drifted_count: rec_out.drifted_count, coverage_gaps: move gaps, unexpanded_blobs: move unexp, arbitration_slots: rec_out.conflicts.clone() })
+    } else { Option.None }
+    let resp = ProjectResponse {
+        space: req.space.clone(), head_seq: s.head, prefix_hash: move proj.prefix_hash, prefix_unchanged: proj.prefix_unchanged,
+        tokens_used: proj.tokens_used, tokens_budget: proj.tokens_budget, full_text: move proj.full_text, prefix_block: move proj.prefix_block,
+        handles_block: move proj.handles_block, delta_block: move proj.delta_block, hits: move rec_out.hits, conflicts: move rec_out.conflicts,
+        emitted_blobs: move proj.emitted_blobs, overflow_handles: move proj.overflow_handles, evidence: move evidence, explanation: move rec_out.explanation,
+    }
+    s.cache.with_mutex { mut c =>
+        if c.frames.len() >= 16u64 { c.frames.clear() }
+        c.frames.insert(move fkey, CachedFrame { expires_ms: now_ms + FRAME_TTL_MS, head_seq: s.head, anchors_sig: move asig, valid_from_ms: vf_ms, valid_until_ms: vu_ms, response: resp.clone() })
+    }
+    resp
+}
+
+priv fn strip_handle(raw: str) -> str {
+    let s = std.text.trim(raw)
+    let a = try { std.text.strip_prefix(s, "@claim:")? } catch { std.NotFound { .. } => s }
+    try { std.text.strip_prefix(a, "@blob:")? } catch { std.NotFound { .. } => a }
+}
+
+priv fn find_claim_o1(s: Store, id: str, space: Option<str>) -> Option<u64> {
+    if claim_idx_of(s, id) is .Some(iv) { return if space is .Some(sp) && s.claims[iv].space != sp { .None } else { .Some(iv) } }
+    if claim_id_prefix_u32(id) is .Some(p32) {
+        if s.short_id_first.get_view(p32) is .Some(i0) && std.text.starts_with(s.claims[i0].id, id) && !(space is .Some(sp) && s.claims[i0].space != sp) { return .Some(i0) }
+        if s.short_id_dups.get_view(p32) is .Some(idxs) {
+            for i in idxs { if std.text.starts_with(s.claims[i].id, id) && !(space is .Some(sp) && s.claims[i].space != sp) { return .Some(i) } }
+        }
+    } else if id.len() >= 4u64 {
+        for i in 0u64..s.claims.len() { if std.text.starts_with(s.claims[i].id, id) && !(space is .Some(sp) && s.claims[i].space != sp) { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn resolve_blob_id(cat: BlobCatalog, id: str) -> Option<str> {
+    if cat.metas.contains_str(id) { return .Some(id.clone()) }
+    if id.len() < 6u64 { return .None }
+    let found: Option<str> = .None
+    cat.metas.for_each { k, _v => if found.is_none() && std.text.starts_with(k, id) { found = .Some(k.clone()) } }
+    found
+}
+
+pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let _t0 = std.sys.Clock.now()
+    if req.byte_limit == 0u64 || req.byte_limit > norma_core.MAX_DEREF_BYTES { fail StoreError.InvalidInput { field: "byte_limit", reason: "must be in 1..=16384" } }
+    if req.ids.len() > MAX_DEREF_ITEMS { fail StoreError.InvalidInput { field: "ids", reason: "exceeds max 20 items" } }
+    let claims: Vec<norma_core.Claim> = []; let blobs: Vec<BlobSlice> = []; let prov: Vec<norma_core.Claim> = []
+    let pseen: Set<str> = Set.new(); let nf: Vec<str> = []; let total_b: u64 = 0u64; let trunc = false
+    for raw_id in req.ids {
+        let id = strip_handle(raw_id)
+        if std.text.starts_with(id, "b3:") {
+            if resolve_blob_id(s.blobs, id) is .Some(fbid) {
+                let rem = if total_b < req.byte_limit { req.byte_limit - total_b } else { 0u64 }
+                if rem == 0u64 { trunc = true; continue }
+                let sl = read_blob_slice(s.data_dir, s.blobs, fbid, req.byte_offset, rem)?
+                total_b += sl.byte_len; if sl.truncated { trunc = true }; blobs.push(move sl)
+            } else { nf.push(raw_id.clone()) }
+        } else if find_claim_o1(s, id, req.space) is .Some(ci) {
+            let c = s.claims[ci].clone(); let est = std.json.encode(c).len()
+            if total_b + est > req.byte_limit && !claims.is_empty() { trunc = true; continue }
+            total_b += est; if total_b > req.byte_limit { trunc = true }
+            if req.include_provenance {
+                let q = c.causes.clone(); let qi: u64 = 0u64
+                while qi < q.len() {
+                    let pid = q[qi]; qi += 1u64; if !pseen.insert(pid.clone()) { continue }
+                    if claim_idx_of(s, pid) is .Some(piv) { let pc = s.claims[piv].clone(); for gp in pc.causes { q.push(gp.clone()) }; prov.push(move pc) }
+                }
+            }
+            claims.push(move c)
+        } else { nf.push(raw_id.clone()) }
+    }
+    prov.sort_by { a, b => if a.seq != b.seq { if a.seq > b.seq { .Less } else { .Greater } } else { std.text.cmp(a.id, b.id) } }
+    DerefResponse { claims: move claims, blobs: move blobs, provenance: move prov, not_found: move nf, total_bytes: total_b, truncated: trunc }
+}
+
+priv fn collect_inspect_from_cached(
+    claims: [norma_core.Claim], cs: CachedSpace, req: InspectRequest,
+    mut tot: SpaceCounts, mut contested: Vec<ConflictSummary>,
+    mut tentative: Vec<norma_core.Claim>, mut drifted: Vec<norma_core.Claim>,
+) {
+    tot.active += cs.counts.active; tot.contested += cs.counts.contested
+    tot.tentative += cs.counts.tentative; tot.historical += cs.counts.historical; tot.drifted += cs.counts.drifted
+    if req.list_contested {
+        for ce in cs.index.contested {
+            if contested.len() >= req.limit { break }
+            let tids: Vec<str> = []; for ti in ce.tip_indices { tids.push(claims[ti.to_u64()].id.clone()) }
+            contested.push(ConflictSummary { slot: ce.slot.clone(), conflict_id: ce.conflict_id.clone(), tip_count: tids.len(), tip_ids: move tids })
+        }
+    }
+    if req.list_tentative {
+        for d in cs.index.docs {
+            if tentative.len() >= req.limit { break }
+            if d.is_tentative { tentative.push(claims[d.claim_idx.to_u64()].clone()) }
+        }
+    }
+    if req.list_drifted {
+        for di in cs.index.drifted_indices {
+            if drifted.len() >= req.limit { break }
+            drifted.push(claims[di.to_u64()].clone())
+        }
     }
 }
 
-pub fn Store.inspect(s: Store, req: InspectRequest) -> InspectResponse
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
+pub fn Store.inspect(s: Store, req: InspectRequest) -> InspectResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if req.limit == 0u64 { fail StoreError.InvalidInput { field: "limit", reason: "must be >= 1" } }
+    let now_ms = now_ms_or(req.now_ms); let sp_set: Set<str> = Set.new(); for c in s.claims { let _ = sp_set.insert(c.space.clone()) }
+    let spaces = sp_set.items(); spaces.sort()
+    let targets: Vec<str> = match req.space { .Some(sp) => [sp.clone()], .None => spaces.clone() }
+    let tot = SpaceCounts { active: 0u64, contested: 0u64, tentative: 0u64, historical: 0u64, drifted: 0u64 }
+    let contested: Vec<ConflictSummary> = []; let tentative: Vec<norma_core.Claim> = []; let drifted: Vec<norma_core.Claim> = []; let history: Vec<norma_core.Claim> = []
+    for sp in targets {
+        let intact = if req.check_anchors { verify_file_anchor_batch(collect_space_anchors(s.claims.view_of(), sp).view_of(), req.workspace_dir) } else { Map.new() }
+        let asig = anchors_sig(intact)
+        s.cache.with_mutex { mut c =>
+            let valid_hit = match c.spaces.get_view_str(sp) {
+                .Some(cs) => cs.head_seq == s.head && cs.check_files == req.check_anchors && cs.anchors_sig == asig && now_ms >= cs.valid_from_ms && now_ms < cs.valid_until_ms
+                .None => false
+            }
+            if valid_hit && c.spaces.get_view_str(sp) is .Some(cs) {
+                collect_inspect_from_cached(s.claims.view_of(), cs, req, mut tot, mut contested, mut tentative, mut drifted)
+            } else {
+                let cs = build_cached_space(s, sp, now_ms, req.check_anchors, intact, asig)
+                collect_inspect_from_cached(s.claims.view_of(), cs, req, mut tot, mut contested, mut tentative, mut drifted)
+                c.spaces.insert(sp.clone(), move cs)
+            }
+        }
+        if req.slot is .Some(ws) { for cl in s.claims { if cl.space == sp && cl.slot == ws { history.push(cl.clone()) } } }
+    }
+    history.sort_by { a, b => if a.seq != b.seq { if a.seq > b.seq { .Less } else { .Greater } } else { std.text.cmp(a.id, b.id) } }
+    if history.len() > req.limit { let tr: Vec<norma_core.Claim> = []; for i in 0u64..req.limit { tr.push(history[i].clone()) }; history = move tr }
     let counts: Map<str, u64> = Map.new()
-    counts.insert("active", 0u64)
-    counts.insert("contested", 0u64)
-    counts.insert("tentative", 0u64)
-    counts.insert("historical", 0u64)
-    counts.insert("drifted", 0u64)
-    InspectResponse {
-        space: req.space.clone(),
-        head_seq: s.head,
-        spaces: [],
-        total_claims: 0u64,
-        total_blobs: 0u64,
-        counts: move counts,
-        contested: [],
-        tentative: [],
-        drifted: [],
-        history: [],
-    }
+    counts.insert("active", tot.active); counts.insert("contested", tot.contested); counts.insert("tentative", tot.tentative); counts.insert("historical", tot.historical); counts.insert("drifted", tot.drifted)
+    InspectResponse { space: req.space.clone(), head_seq: s.head, spaces: move spaces, total_claims: s.claims.len(), total_blobs: s.blobs.metas.len(), counts: move counts, contested: move contested, tentative: move tentative, drifted: move drifted, history: move history }
 }
 
 pub fn Store.doctor(s: Store) -> DoctorReport needs { std.sys.Fs, std.sys.Clock } {
-    DoctorReport {
-        healthy: true,
-        version: norma_core.NORMA_VERSION,
-        head_seq: s.head,
-        total_claims: 0u64,
-        total_blobs: 0u64,
-        log_chain_ok: true,
-        redactor_ok: true,
-        permissions_ok: true,
-        checks: [],
-        errors: [],
+    let _t0 = std.sys.Clock.now(); let checks: Vec<str> = []; let errors: Vec<str> = []
+    let p_ok = try { check_dir_security(s.data_dir)?; checks.push("permissions:ok"); true } catch { e => { errors.push("permissions:$e"); false } }
+    let l_ok = try {
+        let sn = load_snap(s.data_dir)?
+        let _ = replay_log_bytes(read_opt_file(std.path.join(s.data_dir, "norma.log"), "doctor-log")?.view_of(), sn.head_seq, sn.root_hash)?
+        checks.push("log_chain:ok"); true
+    } catch { e => { errors.push("log_chain:$e"); false } }
+    let b_ok = try { let _ = load_blobs_catalog(s.data_dir)?; checks.push("blobs:ok"); true } catch { e => { errors.push("blobs:$e"); false } }
+    let r_ok = redactor_self_test_cached(s.cache)
+    if r_ok { checks.push("redactor:ok") } else { errors.push("redactor:self_test failed") }
+    DoctorReport { healthy: p_ok && l_ok && b_ok && r_ok && errors.is_empty(), version: norma_core.NORMA_VERSION, head_seq: s.head, total_claims: s.claims.len(), total_blobs: s.blobs.metas.len(), log_chain_ok: l_ok, redactor_ok: r_ok, permissions_ok: p_ok, checks: move checks, errors: move errors }
+}
+
+pub fn Store.compact(mut s: Store, dry_run: bool) -> CompactReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let _t0 = std.sys.Clock.now(); if !dry_run && s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    let before = file_size_or_zero(std.path.join(s.data_dir, "norma.log")) + file_size_or_zero(std.path.join(s.data_dir, "norma.snap")) + file_size_or_zero(std.path.join(s.data_dir, "norma.blobs"))
+    let keep: Set<str> = Set.new()
+    for c in s.claims { if c.payload is .Blob { blob_id, .. } { let _ = keep.insert(blob_id.clone()) }; for b in c.blobs { let _ = keep.insert(b.clone()) } }
+    if dry_run {
+        let sw: u64 = 0u64; let kb: u64 = 0u64
+        s.blobs.locs.for_each { id, loc => if keep.contains_str(id) { kb += BLOB_HDR_LEN + loc.meta_len.to_u64() + loc.zstd_len.to_u64() } else { sw += 1u64 } }
+        let z = std.compress.zstd.compress(std.bytes.of_str(encode_snap_body_json(s.claims.view_of())))
+        return CompactReport { dry_run: true, before_bytes: before, after_bytes: SNAP_HDR_LEN + z.len() + kb, swept_blobs: sw, total_claims: s.claims.len() }
     }
+    let swept = rewrite_blobs_filtered(s.data_dir, mut s.blobs, keep)?; checkpoint_if_needed(mut s, true)?
+    let after = file_size_or_zero(std.path.join(s.data_dir, "norma.log")) + file_size_or_zero(std.path.join(s.data_dir, "norma.snap")) + file_size_or_zero(std.path.join(s.data_dir, "norma.blobs"))
+    CompactReport { dry_run: false, before_bytes: before, after_bytes: after, swept_blobs: swept, total_claims: s.claims.len() }
 }
 
-pub fn Store.compact(mut s: Store, dry_run: bool) -> CompactReport
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    CompactReport {
-        dry_run: dry_run,
-        before_bytes: 0u64,
-        after_bytes: 0u64,
-        swept_blobs: 0u64,
-        total_claims: 0u64,
+pub fn Store.export_jsonl(s: Store, out_path: str, space: Option<str>) -> ExportReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let _t0 = std.sys.Clock.now(); let items = s.all_claims(space); let b = std.bytes.Bytes.new()
+    for c in items { b.push_str(std.json.encode(c)); b.push_byte('\n') }
+    let digest = std.enc.hex_32(std.hash.blake3(b.view_of()))
+    write_atomic_durable(out_path, b.view_of(), 0o600u32, .Stable)?
+    ExportReport { format: "jsonl", claims_exported: items.len(), blobs_exported: 0u64, digest_hex: move digest }
+}
+
+pub fn Store.export_backup(s: Store, out_dir: str) -> ExportReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let _t0 = std.sys.Clock.now(); ensure_dir_0700(out_dir)?; let _ = save_snap(out_dir, s.head, s.chain_hash, s.claims.view_of())?
+    let h = std.hash.Blake3.new(); h.update((try { std.sys.Fs.read(std.path.join(out_dir, "norma.snap"))? } catch { e => fail io_err(e, "backup-read") }).view_of())
+    let braw = read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "backup-blobs-read")?; let bcnt: u64 = 0u64
+    if !braw.is_empty() { write_atomic_durable(std.path.join(out_dir, "norma.blobs"), braw.view_of(), 0o600u32, .Stable)?; h.update(braw.view_of()); bcnt = s.blobs.metas.len() }
+    ExportReport { format: "snapshot", claims_exported: s.claims.len(), blobs_exported: bcnt, digest_hex: std.enc.hex_32(h.finish()) }
+}
+
+pub fn Store.export_markdown(s: Store, out_dir: str, space: Option<str>) -> ExportReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    ensure_dir_0700(out_dir)?; let now_ms = now_ms_or(.None); let items = s.all_claims(space); let sp_set: Set<str> = Set.new()
+    for c in items { let _ = sp_set.insert(c.space.clone()) }
+    let spaces = sp_set.items(); spaces.sort(); let md = std.text.Builder.new(); md.push_line("# Norma Memory Export")
+    for sp in spaces {
+        md.push_line(""); md.push_str("## Space: "); md.push_line(sp)
+        let fl = norma_core.fold_space(sp, s.claims.view_of(), norma_core.RealityCheck { now_ms: now_ms })
+        let fkeys = fl.frontiers.keys(); fkeys.sort()
+        for fk in fkeys {
+            let .Some(fv) = fl.frontiers.get_view_str(fk) else { continue }
+            match fv {
+                .Active { tips } => for t in tips { md.push_str("- "); md.push_line(norma_core.format_claim_line(t)) }
+                .Contested { conflict_id, tips } => if !tips.is_empty() { md.push_str("- "); md.push_line(norma_core.format_conflict_line(norma_core.ContestedNotice { slot: tips[0].slot.clone(), conflict_id: conflict_id.clone(), count: tips.len(), tips: tips.clone() }, false)) }
+                _ => ()
+            }
+        }
     }
+    let text = md.finish(); let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text)))
+    write_atomic_durable(std.path.join(out_dir, "index.md"), std.bytes.of_str(text), 0o600u32, .Stable)?
+    ExportReport { format: "markdown", claims_exported: items.len(), blobs_exported: 0u64, digest_hex: move digest }
 }
 
-pub fn Store.export_jsonl(s: Store, out_path: str, space: Option<str>) -> ExportReport
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    ExportReport { format: "jsonl", claims_exported: 0u64, blobs_exported: 0u64, digest_hex: "" }
+priv fn parse_jsonl_claims(in_path: str) -> Vec<norma_core.Claim> needs { std.sys.Fs } fails { StoreError } {
+    let text = try { std.sys.Fs.read_text(in_path)? } catch {
+        std.sys.IoError { kind, .. } => fail StoreError.Io { kind: kind, label: "read-jsonl" }
+        std.Malformed { .. } => fail StoreError.InvalidInput { field: "jsonl", reason: "invalid utf-8" }
+    }
+    let out: Vec<norma_core.Claim> = []
+    for line in std.text.lines(text) {
+        let tr = std.text.trim_view(line); if tr.is_empty() { continue }
+        let c = try { std.json.decode<norma_core.Claim>(tr.to_owned())? } catch { std.json.Bad { .. } => fail StoreError.InvalidInput { field: "jsonl", reason: "invalid claim json" } }
+        if c.id.is_empty() || c.space.is_empty() || c.slot.is_empty() { fail StoreError.InvalidInput { field: "jsonl", reason: "missing required claim fields" } }
+        if norma_core.compute_payload_hash(c.payload) != c.payload_hash { fail StoreError.InvalidInput { field: "jsonl", reason: "claim payload_hash mismatch" } }
+        let want_id = norma_core.compute_claim_id(c.space, c.scope, c.slot, c.payload_hash, c.trust, c.session, c.causes.view_of(), c.anchors.view_of(), c.created_ms)
+        if c.id != want_id { fail StoreError.InvalidInput { field: "jsonl", reason: "claim id mismatch" } }
+        out.push(move c)
+    }
+    out
 }
 
-pub fn Store.export_backup(s: Store, out_dir: str) -> ExportReport
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    ExportReport { format: "snapshot", claims_exported: 0u64, blobs_exported: 0u64, digest_hex: "" }
+pub fn Store.import_jsonl(mut s: Store, in_path: str, mode: ImportMode) -> ImportReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let verify_only = mode == .VerifyOnly; let dry_run = mode == .DryRun
+    if mode == .Apply && s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    let to_add: Vec<norma_core.Claim> = []; let skipped: u64 = 0u64
+    for c in move parse_jsonl_claims(in_path)? {
+        if s.cfg.redact_mode == .StrictReject { let _ = redact_payload_cached(s.cache, c.payload, .StrictReject)? }
+        if claim_idx_of(s, c.id) is .Some(_) { skipped += 1u64 } else { to_add.push(move c) }
+    }
+    let added = to_add.len()
+    if mode == .Apply && !to_add.is_empty() { let _ = s.merge_claims(to_add)? }
+    ImportReport { verify_only: verify_only, dry_run: dry_run, claims_imported: added, skipped: skipped, head_seq: s.head }
 }
 
-pub fn Store.export_markdown(s: Store, out_dir: str, space: Option<str>) -> ExportReport
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    ExportReport { format: "markdown", claims_exported: 0u64, blobs_exported: 0u64, digest_hex: "" }
+pub fn Store.merge_claims(mut s: Store, remote_claims: Vec<norma_core.Claim>) -> SyncReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    let local_before = s.claims.len(); let remote_seen = remote_claims.len(); let added: u64 = 0u64
+    for c in move norma_core.merge_claim_logs(s.claims.view_of(), remote_claims.view_of()) {
+        if claim_idx_of(s, c.id) is .Some(_) { continue }
+        let assigned = norma_core.Claim {
+            id: c.id, seq: s.head + 1u64, space: c.space, scope: c.scope, slot: c.slot, payload: c.payload,
+            payload_hash: c.payload_hash, trust: c.trust, session: c.session, evidence: c.evidence,
+            causes: c.causes, anchors: c.anchors, blobs: c.blobs, created_ms: c.created_ms,
+        }
+        append_claim_to_log(mut s, assigned, s.cfg.durability == .Full)?; added += 1u64
+    }
+    if added > 0u64 && s.cfg.durability == .Normal && s.log_fd is .Some(fd) { try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "merge-sync") } }
+    checkpoint_if_needed(mut s, false)?
+    let sp_set: Set<str> = Set.new(); for c in s.claims { let _ = sp_set.insert(c.space.clone()) }
+    let contested_slots: u64 = 0u64; let now_ms = now_ms_or(.None)
+    for sp in sp_set.items() {
+        norma_core.fold_space(sp, s.claims.view_of(), norma_core.RealityCheck { now_ms: now_ms }).frontiers.for_each { _k, fr => if fr is .Contested { .. } { contested_slots += 1u64 } }
+    }
+    SyncReport { local_before: local_before, remote_seen: remote_seen, merged_added: added, head_seq: s.head, contested_slots: contested_slots }
 }
 
-pub fn Store.import_jsonl(mut s: Store, in_path: str, verify_only: bool, dry_run: bool) -> ImportReport
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    ImportReport { verify_only: verify_only, dry_run: dry_run, claims_imported: 0u64, skipped: 0u64, head_seq: s.head }
-}
-
-pub fn Store.merge_claims(mut s: Store, remote_claims: Vec<norma_core.Claim>) -> SyncReport
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    SyncReport { local_before: 0u64, remote_seen: remote_claims.len(), merged_added: 0u64, head_seq: s.head, contested_slots: 0u64 }
-}
-
-pub fn Store.sync_from_jsonl(mut s: Store, remote_path: str) -> SyncReport
-    needs { std.sys.Fs, std.sys.Clock } fails { StoreError }
-{
-    SyncReport { local_before: 0u64, remote_seen: 0u64, merged_added: 0u64, head_seq: s.head, contested_slots: 0u64 }
+pub fn Store.sync_from_jsonl(mut s: Store, remote_path: str) -> SyncReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    s.merge_claims(parse_jsonl_claims(remote_path)?)?
 }

@@ -1,6 +1,47 @@
 namespace norma_eval
 
-test "v2 eval scorecard JSON roundtrip" {
+priv fn make_test_claim(slot: str, val: str, session: str, causes: Vec<str>, ts: i64) -> norma_core.Claim {
+    let payload = fact_payload(val)
+    let ph = norma_core.compute_payload_hash(payload)
+    let id = norma_core.compute_claim_id(
+        "default",
+        norma_core.Scope.global(),
+        slot,
+        ph,
+        .Verified,
+        session,
+        causes,
+        [],
+        ts,
+    )
+    norma_core.Claim {
+        id: id,
+        seq: ts.to_u64(),
+        space: "default",
+        scope: norma_core.Scope.global(),
+        slot: slot.clone(),
+        payload: payload,
+        payload_hash: ph,
+        trust: .Verified,
+        session: session.clone(),
+        evidence: "prop",
+        causes: causes.clone(),
+        anchors: [],
+        blobs: [],
+        created_ms: ts,
+    }
+}
+
+priv fn gen_ascii_str(mut random: std.Tape, max_len: u64) -> str {
+    let n = random.uint_span(0u64, max_len)
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        b.push_byte((32u64 + random.pick(94u64)).to_u8())
+    }
+    std.text.from_utf8_lossy(b.into_vec())
+}
+
+test "v2 eval scorecard and truth decay JSON roundtrip" {
     let card = EvalScorecard {
         ok: true,
         passed: true,
@@ -16,4 +57,98 @@ test "v2 eval scorecard JSON roundtrip" {
     let enc = std.json.encode(card)
     let dec = std.json.decode<EvalScorecard>(enc)?
     assert dec == card
+
+    let td = TruthDecayReport {
+        ok: true,
+        passed: true,
+        version: norma_core.NORMA_VERSION,
+        seed: FIXED_SEED,
+        supersession_ok: true,
+        contested_forks_ok: true,
+        anti_laundering_ok: true,
+        file_anchor_drift_ok: true,
+        crdt_sync_ok: true,
+        deterministic_repro_ok: true,
+        proof_hash: "00",
+        latency_p50_us: 10u64,
+        latency_p99_us: 20u64,
+    }
+    let dec_td = std.json.decode<TruthDecayReport>(std.json.encode(td))?
+    assert dec_td == td
+}
+
+test "prop: TokenCounter monoid associativity and full-buffer equivalence" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let a = gen_ascii_str(mut random, 48u64)
+    let b = gen_ascii_str(mut random, 48u64)
+    let c = gen_ascii_str(mut random, 48u64)
+    let ca = norma_core.TokenCounter.new()
+    ca.extend_bytes(std.bytes.of_str(a))
+    let cb = norma_core.TokenCounter.new()
+    cb.extend_bytes(std.bytes.of_str(b))
+    let cc = norma_core.TokenCounter.new()
+    cc.extend_bytes(std.bytes.of_str(c))
+    let left = norma_core.TokenCounter.merge(norma_core.TokenCounter.merge(ca, cb), cc)
+    let right = norma_core.TokenCounter.merge(ca, norma_core.TokenCounter.merge(cb, cc))
+    assert left == right
+    let joined = "$a$b$c"
+    assert left.tokens() == norma_core.estimate_tokens(joined)
+}
+
+test "prop: Redactor idempotence on arbitrary ASCII inputs" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let redactor = norma_core.Redactor.compiled()
+    let raw = gen_ascii_str(mut random, 96u64)
+    let (once, _) = redactor.redact_text(raw, .Redact)?
+    let (twice, _) = redactor.redact_text(once, .Redact)?
+    assert once == twice
+}
+
+test "prop: CRDT merge_claim_logs commutativity associativity idempotence and fold determinism" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let na = random.uint_span(1u64, 5u64)
+    let nb = random.uint_span(1u64, 5u64)
+    let nc = random.uint_span(1u64, 4u64)
+    let log_a: Vec<norma_core.Claim> = []
+    let log_b: Vec<norma_core.Claim> = []
+    let log_c: Vec<norma_core.Claim> = []
+    for i in 0u64..na {
+        let s = "slot.${random.pick(3u64)}"
+        let v = "va_${random.pick(8u64)}"
+        log_a.push(make_test_claim(s, v, "sa", [], 1000i64 + i.to_i64()))
+    }
+    for i in 0u64..nb {
+        let s = "slot.${random.pick(3u64)}"
+        let v = "vb_${random.pick(8u64)}"
+        log_b.push(make_test_claim(s, v, "sb", [], 2000i64 + i.to_i64()))
+    }
+    for i in 0u64..nc {
+        let s = "slot.${random.pick(3u64)}"
+        let v = "vc_${random.pick(8u64)}"
+        log_c.push(make_test_claim(s, v, "sc", [], 3000i64 + i.to_i64()))
+    }
+    let real = norma_core.RealityCheck { now_ms: 9000i64 }
+    let fab = norma_core.fold_space("default", norma_core.merge_claim_logs(log_a, log_b), real)
+    let fba = norma_core.fold_space("default", norma_core.merge_claim_logs(log_b, log_a), real)
+    assert fab.frontiers == fba.frontiers
+    assert fab.status_by_id == fba.status_by_id
+
+    let fa = norma_core.fold_space("default", log_a, real)
+    let faa = norma_core.fold_space("default", norma_core.merge_claim_logs(log_a, log_a), real)
+    assert fa.frontiers == faa.frontiers
+
+    let f_ab_c = norma_core.fold_space("default", norma_core.merge_claim_logs(norma_core.merge_claim_logs(log_a, log_b), log_c), real)
+    let f_a_bc = norma_core.fold_space("default", norma_core.merge_claim_logs(log_a, norma_core.merge_claim_logs(log_b, log_c)), real)
+    assert f_ab_c.frontiers == f_a_bc.frontiers
+    assert f_ab_c.status_by_id == f_a_bc.status_by_id
+}
+
+test "sim_fs_cut_sweep and FaultFs crash proof" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, NormaCutTarget } {
+        let rep = run_crash_sweep_report()
+        assert rep.ok
+        assert rep.sim_edges > 0u64
+        assert rep.sim_checks > 0u64
+        assert run_crash_sweep_summary()
+    }
 }

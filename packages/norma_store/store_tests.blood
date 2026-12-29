@@ -1,17 +1,640 @@
 namespace norma_store
 
-test "ReadOnlyFs blocks writes under MemFs" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/ro-test")?
-        let blocked = provide { ReadOnlyFs } {
-            try {
-                std.sys.Fs.write("/ro-test/x.bin", [1u8])?
-                false
-            } catch {
-                std.sys.IoError { kind: .Denied, .. } => true
-                std.sys.IoError { .. } => false
-            }
+priv fn fact_req(slot: str, val: str) -> ClaimRequest {
+    ClaimRequest {
+        slot: slot.clone(),
+        payload: .Fact { value: val.clone(), value_type: .Text, cardinality: .Single },
+        now_ms: .Some(1_000i64),
+    }
+}
+
+priv fn expect_rebuild_err(e: StoreError) -> bool {
+    let msg = "$e"
+    e is .RebuildRequired { .. } && std.text.contains(msg, "rebuild required")
+}
+
+priv fn expect_stale_err(e: StoreError) -> bool {
+    let msg = "$e"
+    e is .StaleResurrectionBlocked { .. } && std.text.contains(msg, "stale resurrection blocked")
+}
+
+test "ReadOnlyFs blocks mutations and opens empty 0700 dir cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir_mode("/ro-empty", 0o700u32)?
+        let blocked_w = provide { ReadOnlyFs } {
+            try { std.sys.Fs.write("/ro-empty/x.bin", [1u8])?; false } catch { std.sys.IoError { kind: .Denied, .. } => true, std.sys.IoError { .. } => false }
+        }
+        let blocked_rc = provide { ReadOnlyFs } {
+            try { let fd = std.sys.Fs.open("/ro-empty/y.bin", .ReadCreate)?; std.sys.Fs.close_quiet(move fd); false } catch { std.sys.IoError { kind: .Denied, .. } => true, std.sys.IoError { .. } => false }
+        }
+        assert blocked_w && blocked_rc
+        let (head, healthy, hits_len, ro_blocked) = provide { ReadOnlyFs } {
+            let ro = Store.open_ro("/ro-empty")?
+            defer Store.close(move ro)
+            let doc = ro.doctor()
+            let proj = ro.project(ProjectRequest { query: "gateway" })?
+            let claim_ro = match try ro.claim(fact_req("a.b", "1")) { .Err(StoreError.ReadOnlyStore) => true, _ => false }
+            (ro.head_seq(), doc.healthy, proj.hits.len(), claim_ro)
+        }
+        assert head == 0u64 && healthy && hits_len == 0u64 && ro_blocked
+    }
+}
+
+test "supersession, read_cut_seq, and StaleResurrectionBlocked" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/sup-db", StoreConfig {})?
+        defer Store.close(move s)
+        let r1 = s.claim(fact_req("gateway.timeout", "30s"))?
+        assert r1.status == .Active && s.head_seq() == 1u64
+        let r2 = s.claim(ClaimRequest {
+            slot: "gateway.timeout",
+            payload: .Fact { value: "60s", value_type: .Text, cardinality: .Single },
+            causes: [r1.claim.id.clone()],
+            now_ms: .Some(2_000i64),
+        })?
+        assert r2.status == .Active && r2.superseded_ids.len() == 1u64 && r2.superseded_ids[0] == r1.claim.id
+        let blocked = match try s.claim(ClaimRequest {
+            slot: "gateway.timeout",
+            payload: .Fact { value: "30s", value_type: .Text, cardinality: .Single },
+            causes: [r2.claim.id.clone()],
+            now_ms: .Some(3_000i64),
+        }) {
+            .Err(e) => expect_stale_err(e)
+            .Ok(_) => false
         }
         assert blocked
+        let r3 = s.claim(ClaimRequest {
+            slot: "gateway.timeout",
+            payload: .Fact { value: "30s", value_type: .Text, cardinality: .Single },
+            read_cut_seq: .Some(s.head_seq()),
+            override_stale: true,
+            now_ms: .Some(4_000i64),
+        })?
+        assert r3.status == .Active && r3.superseded_ids.len() == 1u64
+        let pr = s.project(ProjectRequest { query: "gateway.timeout", now_ms: .Some(5_000i64) })?
+        assert pr.hits.len() == 1u64 && pr.hits[0].claim.id == r3.claim.id
+    }
+}
+
+test "contested forks stay value-free and resolve via merge claim" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/fork-db", StoreConfig {})?
+        defer Store.close(move s)
+        let c1 = s.claim(fact_req("svc:api.port", "8080"))?
+        let c2 = s.claim(ClaimRequest {
+            slot: "svc:api.port",
+            payload: .Fact { value: "9090", value_type: .Text, cardinality: .Single },
+            now_ms: .Some(2_000i64),
+        })?
+        assert c2.status == .Contested && c2.conflict_id.is_some()
+        let pr = s.project(ProjectRequest { query: "svc:api.port", include_evidence: true, reveal_contested: false, now_ms: .Some(3_000i64) })?
+        assert pr.conflicts.len() == 1u64 && pr.conflicts[0].tip_count == 2u64
+        assert std.text.contains(pr.full_text, "[!CONFLICT")
+        assert !std.text.contains(pr.full_text, "8080") && !std.text.contains(pr.full_text, "9090")
+        assert pr.evidence is .Some(ev) && !ev.sufficient && ev.contested_count == 1u64
+        let c3 = s.claim(ClaimRequest {
+            slot: "svc:api.port",
+            payload: .Fact { value: "9443", value_type: .Text, cardinality: .Single },
+            causes: [c1.claim.id.clone(), c2.claim.id.clone()],
+            now_ms: .Some(4_000i64),
+        })?
+        assert c3.status == .Active && c3.conflict_id.is_none()
+        let pr2 = s.project(ProjectRequest { query: "svc:api.port", include_evidence: true, now_ms: .Some(5_000i64) })?
+        assert pr2.conflicts.is_empty() && pr2.hits.len() == 1u64 && pr2.hits[0].claim.id == c3.claim.id
+    }
+}
+
+test "Anc_E0 anti-laundering blocks echoes and promotes independent corroboration" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/e0-db", StoreConfig {})?
+        defer Store.close(move s)
+        let h1 = s.claim(ClaimRequest {
+            slot: "cache.eviction",
+            payload: .Fact { value: "lru", value_type: .Sym, cardinality: .Single },
+            trust: .Hypothesis,
+            session: "s1",
+            now_ms: .Some(1_000i64),
+        })?
+        assert h1.status == .Tentative
+        let p_def = s.project(ProjectRequest { query: "cache.eviction", session: "s2", now_ms: .Some(2_000i64) })?
+        assert p_def.hits.is_empty()
+        let h_echo = s.claim(ClaimRequest {
+            slot: "cache.eviction",
+            payload: .Fact { value: "lru", value_type: .Sym, cardinality: .Single },
+            trust: .Hypothesis,
+            session: "s1",
+            causes: [h1.claim.id.clone()],
+            now_ms: .Some(2_000i64),
+        })?
+        assert h_echo.status == .Tentative
+        let h_launder = s.claim(ClaimRequest {
+            slot: "cache.eviction",
+            payload: .Fact { value: "lru", value_type: .Sym, cardinality: .Single },
+            trust: .Hypothesis,
+            session: "s2",
+            causes: [h_echo.claim.id.clone()],
+            now_ms: .Some(3_000i64),
+        })?
+        assert h_launder.status == .Tentative
+        let h_indep = s.claim(ClaimRequest {
+            slot: "cache.eviction",
+            payload: .Fact { value: "lru", value_type: .Sym, cardinality: .Single },
+            trust: .Hypothesis,
+            session: "s3",
+            now_ms: .Some(4_000i64),
+        })?
+        assert h_indep.status == .Active
+        let p_ok = s.project(ProjectRequest { query: "cache.eviction", now_ms: .Some(5_000i64) })?
+        assert p_ok.hits.len() == 1u64
+    }
+}
+
+test "live FileDigest and LeaseUntilMs drift self-heal without store mutation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.create_dir_mode("/ws", 0o700u32)?
+        std.sys.Fs.write("/ws/app.toml", b"port = 8080\n".to_vec())?
+        let digest = hash_file_anchor("app.toml", .Some("/ws"))?
+        {
+            let s = Store.open("/anc-db", StoreConfig {})?
+            defer Store.close(move s)
+            let _ = s.claim(ClaimRequest {
+                slot: "app.port",
+                payload: .Fact { value: "8080", value_type: .Int, cardinality: .Single },
+                anchors: [.FileDigest { path: "app.toml", blake3_hex: digest }, .LeaseUntilMs { unix_ms: 10_000i64 }],
+                now_ms: .Some(1_000i64),
+            })?
+        }
+
+        let p1 = provide { ReadOnlyFs } {
+            let ro = Store.open_ro("/anc-db")?
+            defer Store.close(move ro)
+            ro.project(ProjectRequest { query: "app.port", check_anchors: true, workspace_dir: .Some("/ws"), now_ms: .Some(5_000i64) })?
+        }
+        assert p1.hits.len() == 1u64
+
+        std.sys.Fs.write("/ws/app.toml", b"port = 9999\n".to_vec())?
+        let (drifted_hits, ev_drifted, insp_drifted) = provide { ReadOnlyFs } {
+            let ro = Store.open_ro("/anc-db")?
+            defer Store.close(move ro)
+            let p2 = ro.project(ProjectRequest { query: "app.port", check_anchors: true, workspace_dir: .Some("/ws"), include_evidence: true, now_ms: .Some(5_000i64) })?
+            let ins = ro.inspect(InspectRequest { list_drifted: true, check_anchors: true, workspace_dir: .Some("/ws"), now_ms: .Some(5_000i64) })?
+            let dcnt = match p2.evidence { .Some(e) => e.drifted_count, .None => 0u64 }
+            (p2.hits.len(), dcnt, ins.drifted.len())
+        }
+        assert drifted_hits == 0u64 && ev_drifted == 1u64 && insp_drifted == 1u64
+
+        std.sys.Fs.write("/ws/app.toml", b"port = 8080\n".to_vec())?
+        let (healed, expired) = provide { ReadOnlyFs } {
+            let ro = Store.open_ro("/anc-db")?
+            defer Store.close(move ro)
+            let p3 = ro.project(ProjectRequest { query: "app.port", check_anchors: true, workspace_dir: .Some("/ws"), now_ms: .Some(5_000i64) })?
+            let p4 = ro.project(ProjectRequest { query: "app.port", check_anchors: true, workspace_dir: .Some("/ws"), now_ms: .Some(15_000i64) })?
+            (p3.hits.len(), p4.hits.len())
+        }
+        assert healed == 1u64 && expired == 0u64
+    }
+}
+
+test "hybrid 4-signal recall, paraphrase, ZH->EN, multi-hop graph, distractor immunity, and KV short-circuit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/rec-db", StoreConfig { durability: .Bulk })?
+        defer Store.close(move s)
+        let batch: Vec<ClaimRequest> = [
+            fact_req("gateway.timeout", "45s"),
+            fact_req("database.backup", "hourly to s3"),
+            fact_req("svc_alpha.upstream", "db_beta"),
+            fact_req("db_beta.shard", "shard_7"),
+        ]
+        for i in 0u64..40u64 {
+            batch.push(fact_req("widget$i.option$i", "marker$i"))
+        }
+        let _ = s.claim_batch(batch)?
+        let p_para = s.project(ProjectRequest { query: "How long before the front door gives up?", limit: 5u64, now_ms: .Some(2_000i64) })?
+        assert !p_para.hits.is_empty() && p_para.hits[0].claim.slot == "gateway.timeout"
+        let p_zh = s.project(ProjectRequest { query: "网关超时时间", limit: 5u64, now_ms: .Some(2_000i64) })?
+        assert !p_zh.hits.is_empty() && p_zh.hits[0].claim.slot == "gateway.timeout"
+        let p_typo = s.project(ProjectRequest { query: "gatewy timout", limit: 5u64, now_ms: .Some(2_000i64) })?
+        assert !p_typo.hits.is_empty() && p_typo.hits[0].claim.slot == "gateway.timeout"
+        let p_hop = s.project(ProjectRequest { query: "svc_alpha", limit: 5u64, explain: true, now_ms: .Some(2_000i64) })?
+        let saw_hop = false
+        for h in p_hop.hits { if h.claim.slot == "db_beta.shard" { saw_hop = true } }
+        assert saw_hop && p_hop.explanation.is_some()
+        let p_none = s.project(ProjectRequest { query: "zzzz_unrelated_quantum_banana", limit: 5u64, now_ms: .Some(2_000i64) })?
+        assert p_none.hits.is_empty()
+        let p_cached = s.project(ProjectRequest { query: "gateway.timeout", known_prefix_hash: .Some(p_para.prefix_hash.clone()), now_ms: .Some(2_500i64) })?
+        assert p_cached.prefix_unchanged && p_cached.prefix_block.is_empty()
+    }
+}
+
+test "CRDT sync_from_jsonl converges identically across stores" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let sa = Store.open("/sync-a", StoreConfig {})?
+        defer Store.close(move sa)
+        let sb = Store.open("/sync-b", StoreConfig {})?
+        defer Store.close(move sb)
+        let _ = sa.claim(fact_req("alpha.port", "8001"))?
+        let _ = sa.claim(fact_req("shared.mode", "fast"))?
+        let _ = sb.claim(fact_req("beta.port", "8002"))?
+        let _ = sb.claim(ClaimRequest { slot: "shared.mode", payload: .Fact { value: "safe", value_type: .Text, cardinality: .Single }, now_ms: .Some(2_000i64) })?
+        let _ = sa.export_jsonl("/a.jsonl", .None)?
+        let _ = sb.export_jsonl("/b.jsonl", .None)?
+        let rep_a = sa.sync_from_jsonl("/b.jsonl")?
+        let rep_b = sb.sync_from_jsonl("/a.jsonl")?
+        assert rep_a.merged_added == 2u64 && rep_b.merged_added == 2u64
+        assert rep_a.contested_slots == 1u64 && rep_b.contested_slots == 1u64
+        let rep_a2 = sa.sync_from_jsonl("/b.jsonl")?
+        assert rep_a2.merged_added == 0u64
+        let pa = sa.project(ProjectRequest { now_ms: .Some(3_000i64) })?
+        let pb = sb.project(ProjectRequest { now_ms: .Some(3_000i64) })?
+        assert pa.prefix_hash == pb.prefix_hash && pa.conflicts.len() == pb.conflicts.len()
+    }
+}
+
+test "O(1) provenance deref, bounded blobs, redactor ingress, and compact blob sweep" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let s = Store.open("/prov-db", StoreConfig { redact_mode: .Redact })?
+            defer Store.close(move s)
+            let prev = ""
+            for i in 0u64..8u64 {
+                let causes: Vec<str> = if prev.is_empty() { [] } else { [prev.clone()] }
+                let r = s.claim(ClaimRequest {
+                    slot: "deploy.version",
+                    payload: .Fact { value: "v$i", value_type: .Text, cardinality: .Single },
+                    causes: move causes,
+                    now_ms: .Some(1_000i64 + i.to_i64() * 100i64),
+                })?
+                prev = r.claim.id.clone()
+            }
+            let d = s.deref(DerefRequest { ids: ["@claim:${prev[0..11]}"], include_provenance: true })?
+            assert d.claims.len() == 1u64 && d.provenance.len() == 7u64
+            let bad_lim = match try s.deref(DerefRequest { ids: [], byte_limit: 0u64 }) { .Err(StoreError.InvalidInput { field, .. }) => field == "byte_limit", _ => false }
+            assert bad_lim
+            let b1 = s.put_blob(PutBlobRequest { hint: "kept", data: b"hello-world-blob-payload".to_vec(), now_ms: .Some(5_000i64) })?
+            let b1_dup = s.put_blob(PutBlobRequest { hint: "kept", data: b"hello-world-blob-payload".to_vec(), now_ms: .Some(5_000i64) })?
+            assert b1.blob_id == b1_dup.blob_id
+            let _b2_orphan = s.put_blob(PutBlobRequest { hint: "orphan", data: b"unreferenced-bytes".to_vec(), now_ms: .Some(5_000i64) })?
+            let _ = s.claim(ClaimRequest { slot: "artifact.ref", payload: .Blob { blob_id: b1.blob_id.clone(), hint: "kept" }, blobs: [b1.blob_id.clone()], now_ms: .Some(5_100i64) })?
+            let bd = s.deref(DerefRequest { ids: ["@blob:${b1.blob_id}"], byte_offset: 6u64, byte_limit: 5u64 })?
+            assert bd.blobs.len() == 1u64 && bd.blobs[0].text_utf8 == .Some("world") && bd.blobs[0].truncated
+            let dry = s.compact(true)?
+            assert dry.dry_run && dry.swept_blobs == 1u64
+            let real = s.compact(false)?
+            assert !real.dry_run && real.swept_blobs == 1u64
+            let canary = "${"ghp_"}1234567890${"abcdefghijklmnopqrstuvwxyz"}"
+            let sec = s.claim(fact_req("ops.note", "token=$canary"))?
+            assert !sec.redact_hits.is_empty()
+            if sec.claim.payload is .Fact { value, .. } { assert !std.text.contains(value, canary) }
+        }
+        let ss = Store.open("/strict-db", StoreConfig { redact_mode: .StrictReject })?
+        defer Store.close(move ss)
+        let canary2 = "${"ghp_"}1234567890${"abcdefghijklmnopqrstuvwxyz"}"
+        let rej = match try ss.claim(fact_req("ops.secret", canary2)) {
+            .Err(StoreError.SecretRejected { .. }) => true
+            _ => false
+        }
+        assert rej
+    }
+}
+
+test "FaultFs handles partial writes, failed syncs, and failed renames safely" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let s = Store.open("/fault-db", StoreConfig { durability: .Full })?
+            defer Store.close(move s)
+            let _ = s.claim(fact_req("k1", "v1"))?
+            let _ = s.claim(fact_req("k2", "v2"))?
+        }
+        let write_failed = provide { FaultFs(FaultSpec { truncate_write_bytes: .Some(24u64) }) } {
+            let sf = Store.open("/fault-db", StoreConfig { durability: .Full })?
+            defer Store.close(move sf)
+            match try sf.claim(fact_req("k3", "v3")) { .Err(StoreError.Io { .. }) => true, _ => false }
+        }
+        assert write_failed
+        {
+            let s2 = Store.open("/fault-db", StoreConfig { durability: .Full })?
+            defer Store.close(move s2)
+            assert s2.head_seq() == 2u64 && s2.doctor().healthy
+            let _ = s2.claim(fact_req("k3", "v3"))?
+            assert s2.head_seq() == 3u64
+        }
+        let sync_failed = provide { FaultFs(FaultSpec { fail_sync_after: .Some(0u64) }) } {
+            let sf = Store.open("/fault-db", StoreConfig { durability: .Full })?
+            defer Store.close(move sf)
+            match try sf.claim(fact_req("k4", "v4")) { .Err(StoreError.Io { .. }) => true, _ => false }
+        }
+        assert sync_failed
+        let rename_failed = provide { FaultFs(FaultSpec { fail_rename: true }) } {
+            let sf = Store.open("/fault-db", StoreConfig { durability: .Full })?
+            defer Store.close(move sf)
+            match try sf.compact(false) { .Err(StoreError.Io { .. }) => true, _ => false }
+        }
+        assert rename_failed
+        let s3 = Store.open_ro("/fault-db")?
+        defer Store.close(move s3)
+        assert s3.head_seq() >= 3u64 && s3.doctor().healthy
+    }
+}
+
+test "TempDir disk security, symlink rejection, and fail-closed rebuild required on bit-flip and bad-magic" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("norma-store-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = std.path.join(tmp.path(), "db")
+        {
+            let s = Store.open(db, StoreConfig { durability: .Full })?
+            defer Store.close(move s)
+            let _ = s.claim(fact_req("a.one", "111"))?
+            let _ = s.claim(fact_req("a.two", "222"))?
+            let _ = s.compact(false)?
+            let _ = s.claim(fact_req("a.three", "333"))?
+            let _ = s.claim(fact_req("a.four", "444"))?
+            let _ = s.export_backup(std.path.join(tmp.path(), "bak"))?
+            let _ = s.export_markdown(std.path.join(tmp.path(), "md"), .None)?
+            assert s.doctor().healthy
+        }
+        let sym = std.path.join(tmp.path(), "sym-db")
+        std.sys.Fs.symlink(db, sym)?
+        let sym_blocked = match try Store.open_ro(sym) {
+            .Ok(sx) => { Store.close(move sx); false }
+            .Err(StoreError.PermissionDenied { .. }) => true
+            .Err(_) => false
+        }
+        assert sym_blocked
+
+        let snap_path = std.path.join(db, "norma.snap")
+        let orig_snap = std.sys.Fs.read(snap_path)?
+        let bad_snap = orig_snap.clone()
+        bad_snap[bad_snap.len() - 1u64] = bad_snap[bad_snap.len() - 1u64] ^ 0x01u8
+        write_atomic_durable(snap_path, bad_snap.view_of(), 0o600u32, .Stable)?
+        let flip_err = match try Store.open_ro(db) { .Ok(sx) => { Store.close(move sx); false }, .Err(e) => expect_rebuild_err(e) }
+        assert flip_err
+
+        write_atomic_durable(snap_path, b"NMG1corrupt-old-format", 0o600u32, .Stable)?
+        let magic_err = match try Store.open_ro(db) { .Ok(sx) => { Store.close(move sx); false }, .Err(e) => expect_rebuild_err(e) }
+        assert magic_err
+
+        write_atomic_durable(snap_path, orig_snap.view_of(), 0o600u32, .Stable)?
+        let log_path = std.path.join(db, "norma.log")
+        let orig_log = std.sys.Fs.read(log_path)?
+        let mid_log = orig_log.clone()
+        mid_log[92u64] = mid_log[92u64] ^ 0xFFu8
+        write_atomic_durable(log_path, mid_log.view_of(), 0o600u32, .Stable)?
+        let mid_err = match try Store.open_ro(db) { .Ok(sx) => { Store.close(move sx); false }, .Err(e) => expect_rebuild_err(e) }
+        assert mid_err
+
+        let bak_ro = Store.open_ro(std.path.join(tmp.path(), "bak"))?
+        defer Store.close(move bak_ro)
+        assert bak_ro.head_seq() == 4u64 && bak_ro.doctor().healthy
+    }
+}
+
+priv fn store_err_to_io(e: StoreError) -> std.sys.IoError {
+    match e {
+        .Io { kind, label } => std.sys.IoError { kind: kind, path: label.clone() }
+        _ => std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "store-err" }
+    }
+}
+
+priv layer ClaimCutSweep: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        try {
+            let s = Store.open("/sim-claim", StoreConfig { durability: .Full })?
+            defer Store.close(move s)
+            let _ = s.claim(fact_req("base.slot", "base-v1"))?
+        } catch { e => fail store_err_to_io(e) }
+    }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let s = Store.open("/sim-claim", StoreConfig { durability: .Full })?
+            defer Store.close(move s)
+            let _ = s.claim(fact_req("run.one", "val-1"))?
+            let _ = s.claim(fact_req("run.two", "val-2"))?
+        } catch { e => fail store_err_to_io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        match try Store.open_ro("/sim-claim") {
+            .Ok(s) => {
+                defer Store.close(move s)
+                let h = s.head_seq()
+                h >= 1u64 && h <= 3u64 && s.all_claims(.None).len() == h
+            }
+            .Err(_) => false
+        }
+    }
+}
+
+priv layer CompactCutSweep: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        try {
+            let s = Store.open("/sim-compact", StoreConfig { durability: .Full })?
+            defer Store.close(move s)
+            let b = s.put_blob(PutBlobRequest { hint: "kept", data: b"durable-blob-data".to_vec(), now_ms: .Some(1_000i64) })?
+            let _ = s.put_blob(PutBlobRequest { hint: "drop", data: b"orphan-blob".to_vec(), now_ms: .Some(1_000i64) })?
+            let _ = s.claim(fact_req("c.one", "1"))?
+            let _ = s.claim(fact_req("c.two", "2"))?
+            let _ = s.claim(ClaimRequest { slot: "c.blob", payload: .Blob { blob_id: b.blob_id.clone(), hint: "kept" }, blobs: [b.blob_id], now_ms: .Some(2_000i64) })?
+        } catch { e => fail store_err_to_io(e) }
+    }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let s = Store.open("/sim-compact", StoreConfig { durability: .Full })?
+            defer Store.close(move s)
+            let _ = s.compact(false)?
+        } catch { e => fail store_err_to_io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        match try Store.open_ro("/sim-compact") {
+            .Ok(s) => {
+                defer Store.close(move s)
+                let claims = s.all_claims(.None)
+                s.head_seq() == 3u64 && claims.len() == 3u64
+            }
+            .Err(_) => false
+        }
+    }
+}
+
+test "SimFs sim_fs_cut_sweep exhaustive power-loss sweep on claim" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, ClaimCutSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.passed()
+    }
+}
+
+test "SimFs sim_fs_cut_sweep exhaustive power-loss sweep on compact" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, CompactCutSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.passed()
+    }
+}
+
+test "ImportMode VerifyOnly, DryRun, and Apply work cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let src = Store.open("/imp-src", StoreConfig {})?
+            defer Store.close(move src)
+            let _ = src.claim(fact_req("net.host", "10.0.0.1"))?
+            let _ = src.claim(fact_req("net.port", "8443"))?
+            let _ = src.export_jsonl("/imp.jsonl", .None)?
+        }
+        let dst = Store.open("/imp-dst", StoreConfig {})?
+        defer Store.close(move dst)
+        let r_ver = dst.import_jsonl("/imp.jsonl", .VerifyOnly)?
+        assert r_ver.verify_only && !r_ver.dry_run && r_ver.claims_imported == 2u64 && dst.head_seq() == 0u64
+        let r_dry = dst.import_jsonl("/imp.jsonl", .DryRun)?
+        assert !r_dry.verify_only && r_dry.dry_run && r_dry.claims_imported == 2u64 && dst.head_seq() == 0u64
+        let r_app = dst.import_jsonl("/imp.jsonl", .Apply)?
+        assert !r_app.verify_only && !r_app.dry_run && r_app.claims_imported == 2u64 && dst.head_seq() == 2u64
+        let r_dup = dst.import_jsonl("/imp.jsonl", .Apply)?
+        assert r_dup.claims_imported == 0u64 && r_dup.skipped == 2u64
+    }
+}
+
+test "G08-scale 10k-claim project latency and RSS stay within budget" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/g08-local", StoreConfig { durability: .Bulk })?
+        defer Store.close(move s)
+        for chunk in 0u64..10u64 {
+            let batch: Vec<ClaimRequest> = Vec.with_capacity(1000u64)
+            for j in 0u64..1000u64 {
+                let idx = chunk * 1000u64 + j
+                batch.push(ClaimRequest {
+                    slot: "svc:node$idx.port",
+                    payload: .Fact { value: "p_${8000u64 + idx}", value_type: .Text, cardinality: .Single },
+                    evidence: "ev:$idx",
+                    now_ms: .Some(1_000i64 + idx.to_i64()),
+                })
+            }
+            let _ = s.claim_batch(batch)?
+        }
+        let p0 = s.project(ProjectRequest { query: "svc:node42 port", max_tokens: 512u32, limit: 8u64, now_ms: .Some(20_000i64) })?
+        assert !p0.hits.is_empty() && p0.hits[0].claim.slot == "svc:node42.port" && p0.tokens_used <= 512u32
+        let p_us: Vec<u64> = Vec.with_capacity(50u64)
+        for i in 0u64..50u64 {
+            let t0 = std.perf.now_ns()
+            let p = s.project(ProjectRequest { query: "svc:node${(i * 97u64) % 10_000u64} port", max_tokens: 512u32, limit: 8u64, now_ms: .Some(20_000i64) })?
+            p_us.push((std.perf.now_ns() - t0) / 1000u64)
+            assert !p.hits.is_empty() && p.tokens_used <= 512u32
+        }
+        std.Vec.sort_u64(mut p_us)
+        let p99 = p_us[p_us.len() - 1u64]
+        let rss = std.perf.rss_bytes().unwrap_or(0u64)
+        assert p99 <= 25_000u64
+        assert rss <= 32u64 * 1024u64 * 1024u64
+    }
+}
+
+test "P0-1 put_blob redacts under Redact and rejects under StrictReject without disk leak" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let aws = "${"AKIA"}IOSFODNN7${"EXAMPLE"}"
+        {
+            let s = Store.open("/blob-red", StoreConfig { redact_mode: .Redact })?
+            defer Store.close(move s)
+            let b = s.put_blob(PutBlobRequest { kind: .Text, hint: "cfg", data: std.bytes.of_str("aws=$aws"), now_ms: .Some(1_000i64) })?
+            let d = s.deref(DerefRequest { ids: [b.blob_id.clone()] })?
+            assert d.blobs.len() == 1u64
+            if d.blobs[0].text_utf8 is .Some(txt) {
+                assert !std.text.contains(txt, aws) && std.text.contains(txt, "[REDACTED:")
+            } else { assert false }
+            let raw_disk = std.text.from_utf8_lossy(std.sys.Fs.read("/blob-red/norma.blobs")?.view_of())
+            assert !std.text.contains(raw_disk, aws)
+            // Binary non-UTF-8 blob carrying an embedded ASCII secret is also redacted
+            let bin_bytes: Vec<u8> = [0xFFu8, 0xFEu8]
+            for ch in std.bytes.of_str(aws) { bin_bytes.push(ch) }
+            bin_bytes.push(0xFFu8)
+            let b_bin = s.put_blob(PutBlobRequest { kind: .Log, hint: "bin", data: move bin_bytes, now_ms: .Some(1_100i64) })?
+            let d_bin = s.deref(DerefRequest { ids: [b_bin.blob_id] })?
+            assert d_bin.blobs.len() == 1u64
+            if d_bin.blobs[0].text_utf8 is .Some(bt) { assert !std.text.contains(bt, aws) }
+        }
+        {
+            let ss = Store.open("/blob-strict", StoreConfig { redact_mode: .StrictReject })?
+            defer Store.close(move ss)
+            let rej = match try ss.put_blob(PutBlobRequest { kind: .Text, hint: "cfg", data: std.bytes.of_str("key=$aws"), now_ms: .Some(1_000i64) }) {
+                .Err(StoreError.SecretRejected { .. }) => true
+                _ => false
+            }
+            assert rej
+            assert !(std.sys.Fs.exists("/blob-strict/norma.blobs")?)
+        }
+    }
+}
+
+test "P1-3 compact dry_run works under ReadOnlyFs and compact(false) rejects read_only" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir_mode("/ro-comp-empty", 0o700u32)?
+        let empty_ok = provide { ReadOnlyFs } {
+            let ro = Store.open_ro("/ro-comp-empty")?
+            defer Store.close(move ro)
+            let rep = ro.compact(true)?
+            let write_rej = match try ro.compact(false) { .Err(StoreError.ReadOnlyStore) => true, _ => false }
+            rep.dry_run && rep.total_claims == 0u64 && write_rej
+        }
+        assert empty_ok && !(std.sys.Fs.exists("/ro-comp-empty/norma.lock")?) && !(std.sys.Fs.exists("/ro-comp-empty/norma.log")?)
+        {
+            let rw = Store.open("/ro-comp-pop", StoreConfig {})?
+            defer Store.close(move rw)
+            let _ = rw.claim(fact_req("k.one", "v1"))?
+            let _ = rw.put_blob(PutBlobRequest { hint: "orphan", data: b"drop-me".to_vec(), now_ms: .Some(1_000i64) })?
+        }
+        let pop_ok = provide { ReadOnlyFs } {
+            let ro = Store.open_ro("/ro-comp-pop")?
+            defer Store.close(move ro)
+            let rep = ro.compact(true)?
+            rep.dry_run && rep.total_claims == 1u64 && rep.swept_blobs == 1u64
+        }
+        assert pop_ok
+    }
+}
+
+test "P2-3 anchor workspace confinement rejects absolute escapes/symlinks and accepts b3: digest prefix" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir_mode("/ws-safe", 0o700u32)?
+        std.sys.Fs.create_dir_mode("/outside", 0o700u32)?
+        std.sys.Fs.write("/ws-safe/ok.toml", b"x = 1\n".to_vec())?
+        std.sys.Fs.write("/outside/secret.txt", b"nope\n".to_vec())?
+        std.sys.Fs.symlink("/outside", "/ws-safe/link")?
+        let esc_abs = match try hash_file_anchor("/outside/secret.txt", .Some("/ws-safe")) { .Err(StoreError.PermissionDenied { .. }) => true, _ => false }
+        let esc_rel = match try hash_file_anchor("../outside/secret.txt", .Some("/ws-safe")) { .Err(StoreError.PermissionDenied { .. }) => true, _ => false }
+        let sym_abs = match try hash_file_anchor("/ws-safe/link/secret.txt", .Some("/ws-safe")) { .Err(StoreError.PermissionDenied { .. }) => true, _ => false }
+        assert esc_abs && esc_rel && sym_abs
+        let h_rel = hash_file_anchor("ok.toml", .Some("/ws-safe"))?
+        let h_abs = hash_file_anchor("/ws-safe/ok.toml", .Some("/ws-safe"))?
+        assert h_rel == h_abs
+        let m = verify_file_anchor_batch([("ok.toml", "b3:$h_rel"), ("ok.toml", h_rel.clone())], .Some("/ws-safe"))
+        assert m.get_view_str("ok.toml\x00b3:$h_rel") == .Some(true) && m.get_view_str("ok.toml\x00$h_rel") == .Some(true)
+    }
+}
+
+test "P2-4 JSONL import rejects tampered claim id and G13 multi-hop reaches hop-1 and hop-2" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let s = Store.open("/tamper-src", StoreConfig {})?
+            defer Store.close(move s)
+            let r1 = s.claim(fact_req("edge:ingress.next", "svc:router"))?
+            let r2 = s.claim(ClaimRequest { slot: "svc:router.upstream", payload: .Fact { value: "svc:billing", value_type: .Text, cardinality: .Single }, causes: [r1.claim.id.clone()], now_ms: .Some(2_000i64) })?
+            let _ = s.claim(ClaimRequest { slot: "svc:billing.timeout", payload: .Fact { value: "45s_bridge", value_type: .Text, cardinality: .Single }, causes: [r2.claim.id.clone()], now_ms: .Some(3_000i64) })?
+            let p = s.project(ProjectRequest { query: "edge:ingress", active_entities: ["edge:ingress"], max_tokens: 1024u32, limit: 10u64, now_ms: .Some(4_000i64) })?
+            assert std.text.contains(p.full_text, "svc:billing") && std.text.contains(p.full_text, "45s_bridge")
+            let ins1 = s.inspect(InspectRequest { now_ms: .Some(4_000i64) })?
+            let ins2 = s.inspect(InspectRequest { now_ms: .Some(4_000i64) })?
+            assert ins1 == ins2 && ins1.counts.get_view_str("active") == .Some(3u64)
+            let _ = s.export_jsonl("/good.jsonl", .None)?
+        }
+        let raw = std.sys.Fs.read_text("/good.jsonl")?
+        let tampered = std.text.replace(raw, "\"c3:", "\"c3:deadbeef")
+        std.sys.Fs.write("/bad.jsonl", std.bytes.of_str(tampered))?
+        let dst = Store.open("/tamper-dst", StoreConfig {})?
+        defer Store.close(move dst)
+        let rej = match try dst.import_jsonl("/bad.jsonl", .VerifyOnly) {
+            .Err(StoreError.InvalidInput { field, .. }) => field == "jsonl"
+            _ => false
+        }
+        assert rej
     }
 }

@@ -1,20 +1,10 @@
 namespace norma_core
 
 @derive(Eq)
-pub struct ContestedNotice {
-    pub slot: str
-    pub conflict_id: str
-    pub count: u64
-    pub tips: Vec<Claim>
-}
+pub struct ContestedNotice { pub slot: str, pub conflict_id: str, pub count: u64, pub tips: Vec<Claim> }
 
 @derive(Eq)
-pub struct RankedClaim {
-    pub claim: Claim
-    pub score_milli: u64
-    pub channels: Vec<str>
-    pub blobs: Vec<BlobMeta>
-}
+pub struct RankedClaim { pub claim: Claim, pub score_milli: u64, pub channels: Vec<str>, pub blobs: Vec<BlobMeta> }
 
 @derive(Eq)
 pub struct ProjectInput {
@@ -45,32 +35,220 @@ pub struct ProjectedContext {
     pub incomplete: bool
 }
 
-pub fn format_claim_line(claim: Claim) -> str { "" }
+priv fn trust_tag(t: Trust) -> str { match t { .Hypothesis => "E0", .Corroborated => "E1", .Verified => "E2", .Axiom => "E3" } }
+priv fn short_blob_id(bid: str) -> str { if bid.len() >= 15u64 { bid[0..15].clone() } else { bid.clone() } }
 
-pub fn format_conflict_line(notice: ContestedNotice, reveal: bool) -> str {
-    if reveal {
-        "[!CONFLICT slot=${notice.slot}] => PROBE_REQUIRED"
-    } else {
-        "[!CONFLICT slot=${notice.slot} status=CONTESTED count=${notice.count} => ARBITRATION_REQUIRED]"
+priv fn sanitize_inline(raw: str, max_bytes: u64) -> str {
+    let b = std.text.Builder.with_capacity(if raw.len() < max_bytes { raw.len() } else { max_bytes + 4u64 })
+    let bs = std.bytes.of_str(raw); let i: u64 = 0u64; let trunc = false
+    while i < bs.len() {
+        let dec = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => { i += 1u64; continue } }
+        if b.len() + dec.len > max_bytes { trunc = true; break }
+        if dec.c == 10u32 || dec.c == 13u32 || dec.c == 9u32 { b.push_byte(' ') }
+        else if dec.c == 34u32 { b.push_byte('\'') }
+        else { b.push_char(dec.c) }
+        i += dec.len
+    }
+    if trunc { b.push_str("...") }
+    b.finish()
+}
+
+pub fn format_claim_line(claim: Claim) -> str {
+    let sid = claim.short_id(); let et = trust_tag(claim.trust)
+    match claim.payload {
+        .Fact { value, .. } => "[$sid $et] ${claim.slot} = \"${sanitize_inline(value, 320u64)}\""
+        .Rule { forbid, rule, redirect, pin } => {
+            let r = sanitize_inline(rule, 240u64)
+            if forbid {
+                let rd = match redirect { .Some(x) => sanitize_inline(x, 160u64), .None => "" }
+                "[$sid $et !FORBID] ${claim.slot} :: $r => USE \"$rd\""
+            } else {
+                let pt = if pin { " !PIN" } else { " RULE" }
+                match redirect { .Some(x) => "[$sid $et$pt] ${claim.slot} :: $r => \"${sanitize_inline(x, 160u64)}\"", .None => "[$sid $et$pt] ${claim.slot} :: $r" }
+            }
+        }
+        .Procedure { steps, expect, .. } => {
+            let sb = std.text.Builder.new()
+            for i in 0u64..steps.len() { if i > 0u64 { sb.push_str("; ") }; sb.push_str(sanitize_inline(steps[i], 96u64)) }
+            "[$sid $et PROC] ${claim.slot} | do: ${sb.finish()} | expect: ${sanitize_inline(expect, 120u64)}"
+        }
+        .Blob { blob_id, hint } => "[$sid $et BLOB] ${claim.slot} => @blob:${short_blob_id(blob_id)} \"${sanitize_inline(hint, 160u64)}\""
+        .Retract { reason } => "[$sid $et RETRACT] ${claim.slot} :: ${sanitize_inline(reason, 160u64)}"
     }
 }
 
-pub fn format_blob_handle(blob: BlobMeta) -> str { "" }
+pub fn format_conflict_line(notice: ContestedNotice, reveal: bool) -> str {
+    let tids: Vec<str> = Vec.with_capacity(notice.tips.len())
+    for t in notice.tips { tids.push(t.short_id()) }
+    tids.sort(); tids.dedup()
+    let tb = std.text.Builder.new()
+    for i in 0u64..tids.len() { if i > 0u64 { tb.push_byte(',') }; tb.push_str(tids[i]) }
+    let tips_csv = if tids.is_empty() { "none" } else { tb.finish() }
+    if !reveal { return "[!CONFLICT slot=${notice.slot} conflict=${notice.conflict_id} count=${notice.count} tips=$tips_csv => ARBITRATION_REQUIRED]" }
+    let out = std.text.Builder.new()
+    out.push_str("[!CONFLICT slot=${notice.slot} conflict=${notice.conflict_id} count=${notice.count} tips=$tips_csv")
+    for t in notice.tips {
+        let pv = match t.payload {
+            .Fact { value, .. } => sanitize_inline(value, 64u64)
+            .Rule { rule, .. } => sanitize_inline(rule, 64u64)
+            .Procedure { expect, .. } => sanitize_inline(expect, 64u64)
+            .Blob { hint, .. } => sanitize_inline(hint, 64u64)
+            .Retract { reason } => sanitize_inline(reason, 64u64)
+        }
+        out.push_str(" | ${t.short_id()}=\"$pv\"")
+    }
+    out.push_str(" => PROBE_REQUIRED]"); out.finish()
+}
+
+pub fn format_blob_handle(blob: BlobMeta) -> str {
+    "@blob:${short_blob_id(blob.blob_id)} kind=${blob.kind} bytes=${blob.byte_len} est_tok=${blob.est_tokens} hint=\"${sanitize_inline(blob.hint, 120u64)}\""
+}
+
+priv fn is_pinned_priority(c: Claim) -> bool { c.trust == .Axiom || match c.payload { .Rule { pin, .. } => pin, _ => false } }
+priv fn is_set_payload(p: Payload) -> bool { match p { .Fact { cardinality, .. } => cardinality == .Set, _ => false } }
+priv fn tc_str(s: str) -> TokenCounter { let c = TokenCounter.new(); c.extend_bytes(std.bytes.of_str(s)); c }
+priv fn tc_line(s: str) -> TokenCounter { TokenCounter.merge(tc_str(s), tc_str("\n")) }
+priv fn push_overflow(mut ov: Vec<str>, handle: str) { if ov.len() < 64u64 { ov.push(handle.clone()) } }
+
+priv fn filter_and_sort_truths(truths: [Claim], target: Scope) -> Vec<Claim> {
+    let max_spec: Map<str, u8> = Map.new()
+    let sorted_in: Vec<Claim> = Vec.with_capacity(truths.len())
+    for c in truths {
+        if !c.scope.subsumes(target) { continue }
+        sorted_in.push(c.clone())
+        if !is_set_payload(c.payload) {
+            let sp = c.scope.specificity()
+            let prev = match max_spec.get_view_str(c.slot) { .Some(v) => v, .None => 0u8 }
+            if sp >= prev { max_spec.insert(c.slot.clone(), sp) }
+        }
+    }
+    sorted_in.sort_by { a, b =>
+        let pa = is_pinned_priority(a); let pb = is_pinned_priority(b)
+        if pa != pb { return if pa { .Less } else { .Greater } }
+        let sa = a.scope.specificity(); let sb = b.scope.specificity()
+        if sa != sb { return if sa > sb { .Less } else { .Greater } }
+        let sc = std.text.cmp(a.slot, b.slot)
+        if sc != .Equal { return sc }
+        if a.trust != b.trust { return if a.trust > b.trust { .Less } else { .Greater } }
+        std.text.cmp(a.id, b.id)
+    }
+    let picked: Vec<Claim> = []
+    let seen_single: Set<str> = Set.new()
+    for c in move sorted_in {
+        if is_set_payload(c.payload) { picked.push(move c) }
+        else {
+            let best_sp = match max_spec.get_view_str(c.slot) { .Some(v) => v, .None => 0u8 }
+            if c.scope.specificity() == best_sp && seen_single.insert(c.slot.clone()) { picked.push(move c) }
+        }
+    }
+    picked
+}
 
 pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
-    let empty_hash = compute_blob_id(b"")
+    if input.budget_tokens < MIN_BUDGET_TOKENS || input.budget_tokens > MAX_BUDGET_TOKENS {
+        fail CoreError.BudgetOutOfRange { tokens: input.budget_tokens }
+    }
+    let budget = input.budget_tokens
+    let truths = filter_and_sort_truths(input.truth_table.view_of(), input.target_scope)
+    let conflicts: Vec<ContestedNotice> = Vec.with_capacity(input.contested.len())
+    for n in input.contested { conflicts.push(n.clone()) }
+    conflicts.sort_by { a, b =>
+        let sc = std.text.cmp(a.slot, b.slot)
+        if sc != .Equal { sc } else { std.text.cmp(a.conflict_id, b.conflict_id) }
+    }
+    let overflow_handles: Vec<str> = []; let incomplete = false
+    let header_dummy = "=== NORM/2 prefix_hash=b3:0000000000000000 ===\n"
+    let delta_open = "[SCOPED_DELTA]\n"; let delta_close = "[/SCOPED_DELTA]"
+    let tc_hd = tc_str(header_dummy); let tc_do = tc_str(delta_open); let tc_dc = tc_str(delta_close)
+    let tc_empty_delta = TokenCounter.merge(tc_do, tc_dc)
+    let base_bytes = header_dummy.len() + delta_open.len() + delta_close.len()
+    let has_extra = !input.ranked_delta.is_empty() || !conflicts.is_empty()
+    let pref_tok_cap = if has_extra { (budget * 65u32) / 100u32 } else { budget }
+    let pref_byte_cap = if has_extra { (MAX_COMPILE_BYTES * 65u64) / 100u64 } else { MAX_COMPILE_BYTES }
+
+    let pref_b = std.text.Builder.new(); let pref_ids: Vec<str> = []
+    let tc_po = tc_str("[ACTIVE_TRUTHS]\n"); let tc_pc = tc_str("[/ACTIVE_TRUTHS]\n")
+    let tc_pb = TokenCounter.new(); let pref_cnt: u64 = 0u64; let pref_bytes: u64 = 33u64
+    for c in truths {
+        let line = format_claim_line(c)
+        let next_pb = TokenCounter.merge(tc_pb, tc_line(line))
+        let total_tok = TokenCounter.merge(tc_hd, TokenCounter.merge(TokenCounter.merge(tc_po, TokenCounter.merge(next_pb, tc_pc)), tc_empty_delta)).tokens()
+        let next_bytes = pref_bytes + line.len() + 1u64
+        if total_tok <= pref_tok_cap && base_bytes + next_bytes <= pref_byte_cap {
+            if pref_cnt == 0u64 { pref_b.push_str("[ACTIVE_TRUTHS]\n") }
+            pref_b.push_str(line); pref_b.push_byte('\n')
+            tc_pb = next_pb; pref_bytes = next_bytes; pref_cnt += 1u64; pref_ids.push(c.id.clone())
+        } else { incomplete = true; push_overflow(mut overflow_handles, "@claim:${c.short_id()}") }
+    }
+    let cand_prefix = if pref_cnt > 0u64 { pref_b.push_str("[/ACTIVE_TRUTHS]"); pref_b.finish() } else { "" }
+    let prefix_hash = compute_blob_id(std.bytes.of_str(cand_prefix))
+    let short_hash = prefix_hash[0..19].clone()
+    let header_line = "=== NORM/2 prefix_hash=$short_hash ===\n"
+    let prefix_unchanged = match input.known_prefix_hash { .Some(kh) => kh == prefix_hash || kh == short_hash, .None => false }
+    let emitted_prefix = if prefix_unchanged { "" } else { cand_prefix }
+
+    let emitted_claim_ids: Vec<str> = []; let emitted_set: Set<str> = Set.new()
+    if !prefix_unchanged { for id in pref_ids { if emitted_set.insert(id.clone()) { emitted_claim_ids.push(id.clone()) } } }
+
+    let tc_before = if emitted_prefix.is_empty() { tc_str(header_line) } else { TokenCounter.merge(tc_str(header_line), tc_line(emitted_prefix)) }
+    let before_bytes = header_line.len() + if emitted_prefix.is_empty() { 0u64 } else { emitted_prefix.len() + 1u64 }
+
+    let delta_b = std.text.Builder.new(); delta_b.push_str(delta_open)
+    let tc_db = TokenCounter.new(); let db_bytes: u64 = 0u64
+    let seen_cslots: Set<str> = Set.new()
+    for n in conflicts {
+        if !seen_cslots.insert(n.slot.clone()) { continue }
+        let line = format_conflict_line(n, input.reveal_contested)
+        let next_db = TokenCounter.merge(tc_db, tc_line(line))
+        let tok = TokenCounter.merge(tc_before, TokenCounter.merge(tc_do, TokenCounter.merge(next_db, tc_dc))).tokens()
+        if tok <= budget && before_bytes + delta_open.len() + db_bytes + line.len() + 1u64 + delta_close.len() <= MAX_COMPILE_BYTES {
+            delta_b.push_str(line); delta_b.push_byte('\n'); tc_db = next_db; db_bytes += line.len() + 1u64
+        } else { incomplete = true }
+    }
+    let blob_map: Map<str, BlobMeta> = Map.new()
+    for rc in input.ranked_delta {
+        for bm in rc.blobs { if !blob_map.contains_str(bm.blob_id) { blob_map.insert(bm.blob_id.clone(), bm.clone()) } }
+        if emitted_set.contains_str(rc.claim.id) { continue }
+        let line = format_claim_line(rc.claim)
+        let next_db = TokenCounter.merge(tc_db, tc_line(line))
+        let tok = TokenCounter.merge(tc_before, TokenCounter.merge(tc_do, TokenCounter.merge(next_db, tc_dc))).tokens()
+        if tok <= budget && before_bytes + delta_open.len() + db_bytes + line.len() + 1u64 + delta_close.len() <= MAX_COMPILE_BYTES {
+            delta_b.push_str(line); delta_b.push_byte('\n'); tc_db = next_db; db_bytes += line.len() + 1u64
+            if emitted_set.insert(rc.claim.id.clone()) { emitted_claim_ids.push(rc.claim.id.clone()) }
+        } else { incomplete = true; push_overflow(mut overflow_handles, "@claim:${rc.claim.short_id()}") }
+    }
+    delta_b.push_str(delta_close)
+    let delta_block = delta_b.finish()
+    let tc_delta = TokenCounter.merge(tc_do, TokenCounter.merge(tc_db, tc_dc))
+
+    let bkeys = blob_map.keys(); bkeys.sort()
+    let hb = std.text.Builder.new(); let emitted_blobs: Vec<str> = []
+    let tc_ho = tc_str("[LAZY_HANDLES]\n"); let tc_hc = tc_str("[/LAZY_HANDLES]\n")
+    let tc_hb = TokenCounter.new(); let hb_bytes: u64 = 0u64; let h_cnt: u64 = 0u64
+    for bk in bkeys {
+        let .Some(bm) = blob_map.get_view_str(bk) else { continue }
+        let line = format_blob_handle(bm)
+        let next_hb = TokenCounter.merge(tc_hb, tc_line(line))
+        let tok = TokenCounter.merge(tc_before, TokenCounter.merge(TokenCounter.merge(tc_ho, TokenCounter.merge(next_hb, tc_hc)), tc_delta)).tokens()
+        if tok <= budget && before_bytes + 31u64 + hb_bytes + line.len() + 1u64 + delta_block.len() <= MAX_COMPILE_BYTES {
+            if h_cnt == 0u64 { hb.push_str("[LAZY_HANDLES]\n") }
+            hb.push_str(line); hb.push_byte('\n'); tc_hb = next_hb; hb_bytes += line.len() + 1u64; h_cnt += 1u64
+            emitted_blobs.push(bm.blob_id.clone())
+        } else { incomplete = true; push_overflow(mut overflow_handles, "@blob:${short_blob_id(bm.blob_id)}") }
+    }
+    let handles_block = if h_cnt > 0u64 { hb.push_str("[/LAZY_HANDLES]"); hb.finish() } else { "" }
+
+    let full_b = std.text.Builder.with_capacity(before_bytes + handles_block.len() + delta_block.len() + 4u64)
+    full_b.push_str(header_line)
+    if !emitted_prefix.is_empty() { full_b.push_str(emitted_prefix); full_b.push_byte('\n') }
+    if !handles_block.is_empty() { full_b.push_str(handles_block); full_b.push_byte('\n') }
+    full_b.push_str(delta_block)
+    let full_text = full_b.finish()
     ProjectedContext {
-        prefix_hash: empty_hash,
-        prefix_unchanged: false,
-        prefix_block: "",
-        handles_block: "",
-        delta_block: "[SCOPED_DELTA]\n[/SCOPED_DELTA]",
-        full_text: "[SCOPED_DELTA]\n[/SCOPED_DELTA]",
-        tokens_used: 8u32,
-        tokens_budget: input.budget_tokens,
-        emitted_claim_ids: [],
-        emitted_blobs: [],
-        overflow_handles: [],
-        incomplete: false,
+        prefix_hash: move prefix_hash, prefix_unchanged: prefix_unchanged, prefix_block: move emitted_prefix,
+        handles_block: move handles_block, delta_block: move delta_block,
+        tokens_used: estimate_tokens(full_text), tokens_budget: budget, full_text: move full_text,
+        emitted_claim_ids: move emitted_claim_ids, emitted_blobs: move emitted_blobs,
+        overflow_handles: move overflow_handles, incomplete: incomplete,
     }
 }

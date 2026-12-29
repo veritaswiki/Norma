@@ -5,28 +5,28 @@ description: Verify changes in the Norma repository using layered deterministic 
 
 # Verify Norma
 
-Use `scripts/verify-norma.py` as the single verification entrypoint. Pick the lowest tier that covers the blast radius of your change.
+Use `scripts/verify-norma.py` as the single deterministic verification entrypoint for Norma v2 (Blood `0.0.26`). Pick the highest tier that covers the blast radius of your change.
 
 ## Tier Selection
 
 | Tier | Command | What it runs | When to use |
 | --- | --- | --- | --- |
-| `l0` | `python3 scripts/verify-norma.py --tier l0 --json` | `cargo fmt --check`, `arch-check.sh`, `check-rust-l1.sh crates`, `check-rust-l1.sh --self-test`, `check-release-parity.py`, `test_release_parity.py`, registry manifest and tests, MCP docs | Docs, site, scripts, CI, or quick static check |
-| `l1` | `python3 scripts/verify-norma.py --tier l1 --json` | `l0` + `cargo clippy --locked --workspace --all-targets -- -D warnings` + `cargo test --locked --workspace --exclude norma-eval` | Any Rust code change in production crates |
-| `l2` | `python3 scripts/verify-norma.py --tier l2 --json` | `l1` + release build (`norma-cli`, `norma-eval`) + `--truth-decay-bench --json` + `--all-gates --json` + `test_memory_value.py` + `verify-memory-value.py` + `test_eval_mcp_tool_calling.py` | Changes to retrieval, compiler, storage, CLI, or MCP |
-| `l3` | `python3 scripts/verify-norma.py --tier l3 --json` | `l2` + `norma-eval` release tests (skipping hardware-sensitive full suite) + `G11–G17` | Pre-release, scoring/lexicon/hygiene changes, or full gate audit |
+| `l0` | `python3 -B scripts/verify-norma.py --tier l0 --json` | `arch-check.sh`, `blood check --frozen`, `blood lint` (`0 lint findings`), `check-release-parity.py`, `test_release_parity.py`, `test_macos_uuid.py`, `check-mcp-registry.py`, `test_mcp_registry.py`, MCP docs 4-tool subset | Docs, site, scripts, CI, or quick static check |
+| `l1` | `python3 -B scripts/verify-norma.py --tier l1 --json` | `l0` + `blood test` across `norma_core`, `norma_store`, `norma_mcp`, `norma_cli` + seeded `std.Tape` property tests (`--seeds 0:8`) | Local logic, scripts, or unit tests |
+| `l2` | `python3 -B scripts/verify-norma.py --tier l2 --json` | `l1` + `--release` builds (`norma`, `norma-eval`), `--truth-decay-bench`, `G01–G10`, `test_memory_value.py`, `verify-memory-value.py`, `test_eval_mcp_tool_calling.py` | Storage, DAG fold, recall, redaction, CLI, or MCP changes |
+| `l3` | `python3 -B scripts/verify-norma.py --tier l3 --json` | `l2` + `blood test --release --seeds 0:32`, `G11–G17`, and `SimFs` `sim_fs_cut_sweep()` + `FaultFs` crash sweep | Cross-package contracts, crash safety, retrieval/security gates, or releases |
 
-Pass `--include-perf` with `--tier l3` only on an idle host when you specifically need the hardware-sensitive full `--ultra-strict` suite.
+Pass `--include-perf` with `--tier l3` on an idle host to also run the combined `--ultra-strict` (`G01`–`G17`) pass.
 
 ## User-Facing Flow Checks
 
-When changing a user-visible workflow (CLI state/conflict, MCP stdio tools, `.pyz` Linux preview, or static site), also run the matching scenario from [references/feature-map.md](references/feature-map.md).
+When changing a user-visible workflow (CLI verbs `claim`/`project`/`deref`/`inspect`/`admin`, 4-tool stdio MCP, preview packaging, or static site), also run the matching scenario from [references/feature-map.md](references/feature-map.md).
 
 ## Rules
 
-- If the Linux host denies `io_uring_setup`, use `NORMA_DISABLE_URING=1` for explicit portable read coverage and report this limitation. Verify the default native backend separately.
-- Always run `norma-eval` in release mode (`--release`); never debug mode.
+- Always pass `--db /tmp/blood-db-<worker>` (or `--blood-db`) when running parallel `blood` invocations so compiler DBs never contend.
+- Always run `norma-eval` built with `--release`.
 - Always use disposable temporary stores (`mktemp -d`) and synthetic data. Never run against real user stores or secrets.
-- Never relax `arch-check.sh`, `check-rust-l1.sh`, or `check-release-parity.py` to make a failing check pass; fix the root cause.
-- For core state, compiler, or storage regression bug fixes, prefer adding zero-dependency `SplitMix64` multi-seed property tests following `crates/norma-core/tests/bug_regression_proptest.rs`; never break the 5-crate external dependency allowlist.
+- Never relax `arch-check.sh`, `verify-norma.py`, `check-release-parity.py`, `check-mcp-registry.py`, or `norma_eval`; fix the underlying root cause.
+- Keep `blood lint` strictly at `0 lint findings` and preserve the 6-package allowlist (`bitmap`, `graph`, `jsonrpc`, `regex`, `trie`, `verify`), zero `unsafe`, zero FFI, and compiler-enforced `caps`.
 - Report exact command exit codes, JSON summaries, and any skipped or unverified checks.

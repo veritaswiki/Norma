@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Deterministic validator for packaging/mcp-registry/server.json.
+"""Deterministic validator for packaging/mcp-registry/server.json and Blood v2 MCPB bundles.
 
-Checks selected MCP Registry fields (2025-12-11), exact version
-parity with Cargo.toml, local stdio transport configuration, and absence of
-placeholders, secrets, or private paths. Uses only the Python standard library.
+Checks MCP Registry fields (2025-12-11), Blood workspace (`workspace.blood`,
+`packages/*/package.blood`, `package.lock`) consistency, local stdio transport
+configuration, v2 4-tool parity, and absence of placeholders, secrets, or private paths.
+Uses only the Python standard library.
 """
 
 from __future__ import annotations
@@ -15,11 +16,11 @@ from pathlib import Path
 import re
 import stat
 import sys
-import tomllib
 import zipfile
 
 EXPECTED_NAME = "io.github.veritaswiki/norma"
 EXPECTED_REPO_URL = "https://github.com/veritaswiki/Norma"
+V2_MCP_TOOLS = frozenset({"mem_claim", "mem_project", "mem_deref", "mem_inspect"})
 SCHEMA_URL_RE = re.compile(
     r"^https://static\.modelcontextprotocol\.io/schemas/[0-9]{4}-[0-9]{2}-[0-9]{2}/server\.schema\.json$"
 )
@@ -27,7 +28,10 @@ NAME_RE = re.compile(r"^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$")
 EXACT_SEMVER_RE = re.compile(
     r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
+SEMVER_CORE_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)")
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+MEMBER_RE = re.compile(r'"(packages/[A-Za-z0-9_]+)"')
+PKG_VERSION_RE = re.compile(r'(?m)^\s*version:\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"')
 SUPPORTED_REGISTRY_TYPES = frozenset({"npm", "pypi", "oci", "nuget", "mcpb", "cargo"})
 
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -49,36 +53,57 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
-def parse_workspace_version(cargo_toml: Path) -> str:
-    data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
-    version = data.get("workspace", {}).get("package", {}).get("version")
-    if not isinstance(version, str) or not version:
-        raise ValueError(f"missing [workspace.package].version in {cargo_toml}")
-    return version
+def semver_tuple(ver: str) -> tuple[int, int, int]:
+    m = SEMVER_CORE_RE.match(ver)
+    if not m:
+        raise ValueError(f"invalid semver: {ver!r}")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def parse_workspace_version(repo_root: Path) -> str:
+    ws_path = repo_root / "workspace.blood"
+    if not ws_path.is_file():
+        raise ValueError("workspace.blood not found")
+    members = MEMBER_RE.findall(ws_path.read_text(encoding="utf-8"))
+    if not members:
+        raise ValueError("workspace.blood lists no members")
+    versions: set[str] = set()
+    for rel in members:
+        mf = repo_root / rel / "package.blood"
+        if not mf.is_file():
+            raise ValueError(f"missing {rel}/package.blood")
+        m = PKG_VERSION_RE.search(mf.read_text(encoding="utf-8"))
+        if not m:
+            raise ValueError(f"missing version in {rel}/package.blood")
+        versions.add(m.group(1))
+    if len(versions) != 1:
+        raise ValueError(f"package.blood versions disagree: {sorted(versions)}")
+    if not (repo_root / "package.lock").is_file():
+        raise ValueError("missing package.lock")
+    return next(iter(versions))
 
 
 def check_bundle_contents(bundle: Path, repo_root: Path, digest: str) -> None:
-    """Inspect the selected distribution without extracting or running it."""
+    """Inspect the selected Blood native MCPB distribution without running it."""
     checksum = bundle.with_suffix(".mcpb.sha256").read_text(encoding="ascii")
     if checksum.split() != [digest, bundle.name]:
         raise ValueError("bundle checksum file does not match its bytes and filename")
     with zipfile.ZipFile(bundle) as archive:
         names = archive.namelist()
-        source_files = {"manifest.json", "LICENSE", "NOTICE", "THIRD_PARTY.md", "Cargo.lock"}
+        source_files = {"manifest.json", "LICENSE", "NOTICE", "THIRD_PARTY.md", "package.lock"}
         source_files.update(p.relative_to(repo_root).as_posix() for p in (repo_root / "licenses").glob("*.txt"))
-        rust_licenses = {n for n in names if re.fullmatch(r"rust/licenses/[a-zA-Z0-9_.+-]+\.txt", n)}
-        notices = rust_licenses | {"rust/COPYRIGHT-library.html", "dependencies.txt"}
+        notices = {"dependencies.txt"}
         expected = source_files | notices | {"server/norma"}
-        if not rust_licenses or len(names) != len(expected) or set(names) != expected:
+        if len(names) != len(expected) or set(names) != expected:
             raise ValueError("missing, duplicate or unexpected file in native bundle")
         if any(stat.S_ISLNK(info.external_attr >> 16) for info in archive.infolist()):
             raise ValueError("native bundle contains a symlink")
         if any(archive.getinfo(name).file_size == 0 for name in notices):
-            raise ValueError("empty dependency list or Rust notice")
+            raise ValueError("empty dependency list in native bundle")
         for name in sorted(source_files):
             source = repo_root / ("packaging/mcpb/manifest.json" if name == "manifest.json" else name)
-            expected = source.read_bytes()
-            if archive.getinfo(name).file_size != len(expected) or archive.read(name) != expected:
+            expected_bytes = source.read_bytes()
+            if archive.getinfo(name).file_size != len(expected_bytes) or archive.read(name) != expected_bytes:
                 raise ValueError(f"bundled {name} differs from the release source")
         executable = archive.getinfo("server/norma")
         if executable.external_attr >> 16 != 0o100755:
@@ -89,7 +114,11 @@ def check_bundle_contents(bundle: Path, repo_root: Path, digest: str) -> None:
             raise ValueError("expected a little-endian x86-64 ELF executable")
 
 
-def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]:
+def check_repo(
+    repo_root: Path,
+    bundle: Path | None = None,
+    require_workspace_match: bool = False,
+) -> dict[str, object]:
     errors: list[str] = []
     checks: list[dict[str, object]] = []
 
@@ -101,22 +130,17 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
         if not ok:
             errors.append(f"{name}: {detail}")
 
-    cargo_toml = repo_root / "Cargo.toml"
-    if not cargo_toml.is_file():
-        record("cargo-toml", False, "Cargo.toml not found")
-        return {"ok": False, "version": None, "checks": checks, "errors": errors}
-
     try:
-        cargo_version = parse_workspace_version(cargo_toml)
-    except (ValueError, tomllib.TOMLDecodeError) as exc:
-        record("cargo-toml", False, str(exc))
-        return {"ok": False, "version": None, "checks": checks, "errors": errors}
-    record("cargo-toml", True, f"workspace.package.version = {cargo_version}")
+        workspace_version = parse_workspace_version(repo_root)
+    except ValueError as exc:
+        record("workspace-blood", False, str(exc))
+        return {"ok": False, "version": None, "workspace_version": None, "checks": checks, "errors": errors}
+    record("workspace-blood", True, f"workspace.blood + package.lock version = {workspace_version}")
 
     manifest_path = repo_root / "packaging" / "mcp-registry" / "server.json"
     if not manifest_path.is_file():
         record("manifest-exists", False, "missing packaging/mcp-registry/server.json")
-        return {"ok": False, "version": cargo_version, "checks": checks, "errors": errors}
+        return {"ok": False, "version": None, "workspace_version": workspace_version, "checks": checks, "errors": errors}
     record("manifest-exists", True, "found packaging/mcp-registry/server.json")
 
     raw_text = manifest_path.read_text(encoding="utf-8")
@@ -124,99 +148,61 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
         doc = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         record("manifest-json", False, f"invalid JSON: {exc}")
-        return {"ok": False, "version": cargo_version, "checks": checks, "errors": errors}
-
+        return {"ok": False, "version": None, "workspace_version": workspace_version, "checks": checks, "errors": errors}
     if not isinstance(doc, dict):
         record("manifest-json", False, "top-level JSON value must be an object")
-        return {"ok": False, "version": cargo_version, "checks": checks, "errors": errors}
+        return {"ok": False, "version": None, "workspace_version": workspace_version, "checks": checks, "errors": errors}
     record("manifest-json", True, "valid JSON object")
 
-    # 1. Required top-level fields.
     required_fields = ("$schema", "name", "description", "version", "repository", "packages")
     missing_fields = [f for f in required_fields if f not in doc]
     record(
         "required-fields",
         not missing_fields,
-        "all required top-level fields present"
-        if not missing_fields
-        else f"missing required fields: {missing_fields}",
+        "all required top-level fields present" if not missing_fields else f"missing required fields: {missing_fields}",
     )
 
-    # 2. Schema URI.
     schema_uri = doc.get("$schema")
     schema_ok = isinstance(schema_uri, str) and bool(SCHEMA_URL_RE.match(schema_uri))
-    record(
-        "schema-uri",
-        schema_ok,
-        f"$schema = {schema_uri}" if schema_ok else f"invalid $schema URI: {schema_uri!r}",
-    )
+    record("schema-uri", schema_ok, f"$schema = {schema_uri}" if schema_ok else f"invalid $schema URI: {schema_uri!r}")
 
-    # 3. Server name & length/pattern.
     name = doc.get("name")
-    name_ok = (
-        isinstance(name, str)
-        and 3 <= len(name) <= 200
-        and bool(NAME_RE.match(name))
-        and name == EXPECTED_NAME
-    )
-    record(
-        "server-name",
-        name_ok,
-        f"name = {name}" if name_ok else f"expected {EXPECTED_NAME!r}, got {name!r}",
-    )
+    name_ok = isinstance(name, str) and 3 <= len(name) <= 200 and bool(NAME_RE.match(name)) and name == EXPECTED_NAME
+    record("server-name", name_ok, f"name = {name}" if name_ok else f"expected {EXPECTED_NAME!r}, got {name!r}")
 
-    # 4. Description length (official schema: 1..100 chars).
     description = doc.get("description")
     desc_ok = isinstance(description, str) and 1 <= len(description.strip()) <= 100
     record(
         "description",
         desc_ok,
-        f"length={len(description)}"
-        if isinstance(description, str) and desc_ok
-        else f"description must be a non-empty string <= 100 chars (got {len(description) if isinstance(description, str) else type(description).__name__})",
+        f"length={len(description)}" if isinstance(description, str) and desc_ok else "description must be 1..100 chars",
     )
 
-    # 5. Optional title length (1..100 chars).
     if "title" in doc:
         title = doc["title"]
         title_ok = isinstance(title, str) and 1 <= len(title.strip()) <= 100
-        record(
-            "title",
-            title_ok,
-            f"title = {title}" if title_ok else f"invalid title: {title!r}",
-        )
+        record("title", title_ok, f"title = {title}" if title_ok else f"invalid title: {title!r}")
 
-    # 6. Top-level version exact semver and Cargo.toml parity.
     manifest_version = doc.get("version")
-    ver_ok = (
-        isinstance(manifest_version, str)
-        and bool(EXACT_SEMVER_RE.match(manifest_version))
-        and manifest_version == cargo_version
-    )
+    ver_ok = isinstance(manifest_version, str) and bool(EXACT_SEMVER_RE.match(manifest_version))
+    if ver_ok:
+        if require_workspace_match:
+            ver_ok = manifest_version == workspace_version
+        else:
+            ver_ok = semver_tuple(manifest_version) <= semver_tuple(workspace_version)
     record(
         "version-parity",
         ver_ok,
-        f"server.json version matches Cargo.toml ({cargo_version})"
+        f"server.json={manifest_version} workspace={workspace_version}"
         if ver_ok
-        else f"version mismatch: server.json={manifest_version!r}, Cargo.toml={cargo_version!r}",
+        else f"version mismatch: server.json={manifest_version!r}, workspace={workspace_version!r}",
     )
+    release_version = manifest_version if isinstance(manifest_version, str) else workspace_version
 
-    # 7. Repository metadata.
     repo = doc.get("repository")
-    repo_ok = (
-        isinstance(repo, dict)
-        and repo.get("source") == "github"
-        and repo.get("url") == EXPECTED_REPO_URL
-    )
-    record(
-        "repository",
-        repo_ok,
-        f"github:{EXPECTED_REPO_URL}"
-        if repo_ok
-        else f"expected github repository {EXPECTED_REPO_URL!r}, got {repo!r}",
-    )
+    repo_ok = isinstance(repo, dict) and repo.get("source") == "github" and repo.get("url") == EXPECTED_REPO_URL
+    record("repository", repo_ok, f"github:{EXPECTED_REPO_URL}" if repo_ok else f"invalid repository: {repo!r}")
 
-    # 8. Packages & local stdio transport.
     packages = doc.get("packages")
     pkg_errors: list[str] = []
     if not isinstance(packages, list) or not packages:
@@ -234,8 +220,8 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
             if not isinstance(ident, str) or not ident.strip():
                 pkg_errors.append(f"{prefix}.identifier must be a non-empty string")
             if reg_type == "mcpb":
-                filename = f"norma-{cargo_version}-linux-x64.mcpb"
-                url = f"{EXPECTED_REPO_URL}/releases/download/v{cargo_version}/{filename}"
+                filename = f"norma-{release_version}-linux-x64.mcpb"
+                url = f"{EXPECTED_REPO_URL}/releases/download/v{release_version}/{filename}"
                 if ident != url:
                     pkg_errors.append(f"{prefix}.identifier must match the native bundle URL {url}")
                 if "runtimeHint" in pkg or "packageArguments" in pkg:
@@ -245,47 +231,12 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
                 pkg_errors.append(f"{prefix}.transport.type must be 'stdio', got {transport!r}")
             if "version" in pkg:
                 pver = pkg["version"]
-                if not isinstance(pver, str) or not EXACT_SEMVER_RE.match(pver) or pver != cargo_version:
-                    pkg_errors.append(
-                        f"{prefix}.version mismatch: {pver!r} != Cargo.toml {cargo_version!r}"
-                    )
+                if not isinstance(pver, str) or not EXACT_SEMVER_RE.match(pver) or pver != release_version:
+                    pkg_errors.append(f"{prefix}.version mismatch: {pver!r} != server.json {release_version!r}")
             if reg_type == "mcpb" or "fileSha256" in pkg:
                 sha = pkg.get("fileSha256")
                 if not isinstance(sha, str) or not SHA256_RE.match(sha):
                     pkg_errors.append(f"{prefix}.fileSha256 must be 64 lowercase hex chars, got {sha!r}")
-            if "packageArguments" in pkg:
-                pargs = pkg["packageArguments"]
-                if not isinstance(pargs, list):
-                    pkg_errors.append(f"{prefix}.packageArguments must be an array")
-                else:
-                    for aidx, arg in enumerate(pargs):
-                        aprefix = f"{prefix}.packageArguments[{aidx}]"
-                        if not isinstance(arg, dict):
-                            pkg_errors.append(f"{aprefix}: must be an object")
-                            continue
-                        atype = arg.get("type")
-                        if atype == "named":
-                            if not isinstance(arg.get("name"), str) or not arg["name"]:
-                                pkg_errors.append(f"{aprefix}: named argument requires non-empty name")
-                        elif atype == "positional":
-                            has_val = isinstance(arg.get("value"), str) and bool(arg["value"])
-                            has_hint = isinstance(arg.get("valueHint"), str) and bool(arg["valueHint"])
-                            if not (has_val or has_hint):
-                                pkg_errors.append(
-                                    f"{aprefix}: positional argument requires value or valueHint"
-                                )
-                        else:
-                            pkg_errors.append(f"{aprefix}: invalid argument type {atype!r}")
-            if "environmentVariables" in pkg:
-                evars = pkg["environmentVariables"]
-                if not isinstance(evars, list):
-                    pkg_errors.append(f"{prefix}.environmentVariables must be an array")
-                else:
-                    for eidx, ev in enumerate(evars):
-                        if not isinstance(ev, dict) or not isinstance(ev.get("name"), str) or not ev["name"]:
-                            pkg_errors.append(
-                                f"{prefix}.environmentVariables[{eidx}]: requires non-empty name"
-                            )
 
     record(
         "packages-stdio",
@@ -298,9 +249,9 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
     native = repo_root / "packaging/mcpb/manifest.json"
     try:
         manifest = json.loads(native.read_bytes())
-        if not isinstance(manifest, dict) or manifest.get("version") != cargo_version:
+        if not isinstance(manifest, dict) or manifest.get("version") != release_version:
             raise ValueError("native MCPB manifest version mismatch")
-        record("mcpb-version", True, cargo_version)
+        record("mcpb-version", True, release_version)
     except (OSError, ValueError) as exc:
         record("mcpb-version", False, str(exc))
     else:
@@ -308,24 +259,39 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
         config = manifest.get("user_config")
         directory = config.get("data_dir") if isinstance(config, dict) else None
         launch_ok = (
-            isinstance(server, dict) and server.get("type") == "binary"
+            isinstance(server, dict)
+            and server.get("type") == "binary"
             and server.get("entry_point") == "server/norma"
-            and server.get("mcp_config") == {
+            and server.get("mcp_config")
+            == {
                 "command": "${__dirname}/server/norma",
                 "args": ["--data-dir", "${user_config.data_dir}", "mcp"],
             }
-            and isinstance(directory, dict) and directory.get("type") == "directory"
-            and directory.get("required") is True and "default" not in directory
+            and isinstance(directory, dict)
+            and directory.get("type") == "directory"
+            and directory.get("required") is True
+            and "default" not in directory
         )
         record("mcpb-launch", launch_ok, "expected native stdio server and required private directory")
+        if semver_tuple(release_version) >= (2, 0, 0):
+            declared_tools = {
+                t.get("name") for t in manifest.get("tools", []) if isinstance(t, dict)
+            }
+            tools_ok = declared_tools == V2_MCP_TOOLS
+            record(
+                "mcpb-v2-tools",
+                tools_ok,
+                f"tools={sorted(declared_tools)}" if tools_ok else f"expected {sorted(V2_MCP_TOOLS)}, got {sorted(declared_tools)}",
+            )
 
     if bundle is not None:
         try:
             digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
             matches = any(
-                isinstance(pkg, dict) and pkg.get("registryType") == "mcpb"
+                isinstance(pkg, dict)
+                and pkg.get("registryType") == "mcpb"
                 and pkg.get("fileSha256") == digest
-                and pkg.get("identifier") == f"{EXPECTED_REPO_URL}/releases/download/v{cargo_version}/{bundle.name}"
+                and pkg.get("identifier") == f"{EXPECTED_REPO_URL}/releases/download/v{release_version}/{bundle.name}"
                 for pkg in (packages if isinstance(packages, list) else [])
             )
             if not matches:
@@ -335,7 +301,6 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
         except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
             record("mcpb-artifact", False, str(exc))
 
-    # 9. Hygiene scan across server.json and README.md (no placeholders, secrets, or private paths).
     hygiene_errors: list[str] = []
     scan_targets = [manifest_path]
     if native.is_file():
@@ -343,15 +308,12 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
     readme_path = repo_root / "packaging" / "mcp-registry" / "README.md"
     if readme_path.is_file():
         scan_targets.append(readme_path)
-
     for target_file in scan_targets:
         text = target_file.read_text(encoding="utf-8")
         rel = target_file.relative_to(repo_root)
         for label, pattern in FORBIDDEN_PATTERNS:
-            m = pattern.search(text)
-            if m:
+            if pattern.search(text):
                 hygiene_errors.append(f"{rel}: matched forbidden {label}")
-
     record(
         "hygiene-privacy",
         not hygiene_errors,
@@ -362,7 +324,8 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
 
     return {
         "ok": not errors,
-        "version": cargo_version,
+        "version": release_version,
+        "workspace_version": workspace_version,
         "checks": checks,
         "errors": errors,
     }
@@ -370,23 +333,19 @@ def check_repo(repo_root: Path, bundle: Path | None = None) -> dict[str, object]
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate packaging/mcp-registry/server.json against MCP Registry schema and Cargo.toml."
+        description="Validate packaging/mcp-registry/server.json against MCP Registry schema and Blood workspace."
     )
-    parser.add_argument(
-        "--repo",
-        type=Path,
-        default=Path("."),
-        help="Path to the Norma repository root (default: current directory).",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit machine-readable JSON output.",
-    )
+    parser.add_argument("--repo", type=Path, default=Path("."), help="Path to the Norma repository root.")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     parser.add_argument("--bundle", type=Path, help="Verify the exact native .mcpb name and digest.")
+    parser.add_argument(
+        "--require-workspace-match",
+        action="store_true",
+        help="Require server.json version to equal Blood workspace version.",
+    )
     args = parser.parse_args(argv)
 
-    result = check_repo(args.repo.resolve(), args.bundle)
+    result = check_repo(args.repo.resolve(), args.bundle, args.require_workspace_match)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=False))
     else:

@@ -46,3 +46,12 @@ impl std.Show for StoreError {
         }
     }
 }
+
+priv fn io_err(e: std.sys.IoError, label: str) -> StoreError { StoreError.Io { kind: e.kind, label: label.clone() } }
+priv fn core_err(e: norma_core.CoreError) -> StoreError {
+    match e {
+        .StaleResurrectionBlocked { slot } => StoreError.StaleResurrectionBlocked { slot: slot.clone() }
+        .SecretRejected { rule_id } => StoreError.SecretRejected { rule_id: rule_id.clone() }
+        other => StoreError.Core(other.clone())
+    }
+}

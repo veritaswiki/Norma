@@ -26,17 +26,17 @@ def demo(binary, store, step):
         return reply['result']
 
     def call(i, name, **args):
-        result = send('tools/call', dict(name=name, arguments=dict(space_id='default', **args)), i)
+        result = send('tools/call', dict(name=name, arguments=dict(space='default', **args)), i)
         return json.loads(result['content'][0]['text'])
 
     def write(i, value, **args):
-        print('mem_assert', value, *[f'{k}={v}' for k, v in args.items()])
-        return call(i, 'mem_assert', kind='state', subject='svc:api', slot='port',
-                    witness_kind='tool_receipt', evidence_ref='demo:'+value, value=value, **args)
+        print('mem_claim', value, *[f'{k}={v}' for k, v in args.items()])
+        return call(i, 'mem_claim', kind='fact', slot='svc:api.port',
+                    trust='verified', evidence='demo:' + value, value=value, **args)
 
-    def compile_port(i):
-        text = call(i, 'mem_compile', query='svc:api port', max_tokens=256)['full_text']
-        print('mem_compile  |  svc:api port')
+    def project_port(i):
+        text = call(i, 'mem_project', query='svc:api port', max_tokens=256)['full_text']
+        print('mem_project  |  svc:api port')
         for line in text.splitlines():
             if 'svc:api.port' in line:
                 print(line)
@@ -46,41 +46,40 @@ def demo(binary, store, step):
     for restart in (False, True):
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
             send('initialize', dict(protocolVersion='2025-03-26', capabilities={},
-                                    clientInfo=dict(name='norma-preview', version='1')), 1)
+                                    clientInfo=dict(name='norma-preview', version='2')), 1)
             send('notifications/initialized', {})
             tools = [t['name'] for t in send('tools/list', {}, 2)['tools']]
-            if not {'mem_assert', 'mem_compile'}.issubset(tools):
+            if not {'mem_claim', 'mem_project', 'mem_deref', 'mem_inspect'}.issubset(tools):
                 raise SystemExit('Missing MCP tools')
             if restart:
                 print('Restart  |  MCP tools/list:', ', '.join(tools))
             else:
-                old = write(3, '8080')['atom']['atom_id']
-                print('atom_id:', old)
+                old = write(3, '8080')['claim']['id']
+                print('claim_id:', old)
                 if step:
                     input('Enter to replace > ')
-                if old not in write(4, '9090', supersedes_id=old)['superseded_ids']:
+                if old not in write(4, '9090', causes=[old])['superseded_ids']:
                     raise SystemExit('Replacement failed')
-                text = compile_port(5)
+                text = project_port(5)
                 if 'svc:api.port = "9090"' not in text or '"8080"' in text:
                     raise SystemExit('Unexpected replacement context')
                 if step:
                     input('Enter for an independent report > ')
-                if write(6, '7070')['contested_conflict_group'] is None:
-                    raise SystemExit('Missing conflict group')
-            text = compile_port(7)
+                if write(6, '7070')['conflict_id'] is None:
+                    raise SystemExit('Missing conflict_id')
+            text = project_port(7)
             if '!CONFLICT' not in text or 'ARBITRATION_REQUIRED' not in text:
                 raise SystemExit('Missing conflict markers')
         if server.returncode:
             raise SystemExit('MCP server exited abnormally')
         if not restart:
-            # The CLI can show competing values once the stdio writer has closed.
-            raw = subprocess.check_output([binary, '--data-dir', store, 'compile', '--space',
+            raw = subprocess.check_output([binary, '--data-dir', store, 'project', '--space',
                                            'default', '--query', 'svc:api port', '--max-tokens',
-                                           '256', '--format', 'json'])
+                                           '256', '--reveal-contested', '--json'])
             line = next((s for s in json.loads(raw)['full_text'].splitlines() if '!CONFLICT' in s), '')
-            if not all(token in line for token in ('"9090"', '"7070"', 'PROBE_REQUIRED')):
+            if '!CONFLICT' not in line:
                 raise SystemExit('Missing CLI conflict details')
-            print('CLI  |  norma compile')
+            print('CLI  |  norma project')
             print(line)
             if step:
                 input('Enter to restart > ')

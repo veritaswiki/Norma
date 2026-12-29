@@ -1,39 +1,529 @@
 namespace norma_core
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_token_counter_check(a: [u8], b: [u8]) -> u32 {
-    let ca = TokenCounter.new()
-    ca.extend_bytes(a)
-    let cb = TokenCounter.new()
-    cb.extend_bytes(b)
+priv fn zero_alloc_token_counter(a: [u8], b: [u8]) -> u32 {
+    let ca = TokenCounter.new(); ca.extend_bytes(a)
+    let cb = TokenCounter.new(); cb.extend_bytes(b)
     TokenCounter.merge(ca, cb).tokens()
 }
 
-test "v2 Claim JSON roundtrip and redacted Show" {
-    let p = Payload.Fact { value: "9090", value_type: .Text, cardinality: .Single }
-    let c = Claim {
-        id: "c3:0123456789abcdef0123456789abcdef",
-        seq: 1u64,
-        space: "default",
-        scope: Scope.global(),
-        slot: "svc:api.port",
-        payload: p,
-        payload_hash: compute_payload_hash(Payload.Fact { value: "9090", value_type: .Text, cardinality: .Single }),
-        trust: .Verified,
-        session: "s1",
-        evidence: "tool:check",
-        created_ms: 1_750_000_000_000i64,
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_prefilter(bs: [u8]) -> bool {
+    prefilter_bytes(bs)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_luhn(bs: [u8]) -> bool {
+    is_valid_luhn_bytes(bs, 0u64, bs.len())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_entropy(bs: [u8]) -> f64 {
+    shannon_entropy_bytes(bs, 0u64, bs.len())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cn_id(bs: [u8]) -> bool {
+    is_valid_cn_id_bytes(bs, 0u64, bs.len())
+}
+
+priv fn mk_fact_claim(
+    seq: u64, slot: str, val: str, trust: Trust, session: str,
+    causes: Vec<str>, anchors: Vec<Anchor>, created_ms: i64,
+) -> Claim {
+    mk_scoped_fact(seq, Scope.global(), slot, val, .Single, trust, session, causes, anchors, created_ms)
+}
+
+priv fn mk_scoped_fact(
+    seq: u64, scope: Scope, slot: str, val: str, card: Cardinality,
+    trust: Trust, session: str, causes: Vec<str>, anchors: Vec<Anchor>, created_ms: i64,
+) -> Claim {
+    let p = Payload.Fact { value: val.clone(), value_type: .Text, cardinality: card }
+    let ph = compute_payload_hash(p)
+    let id = compute_claim_id("default", scope, slot, ph, trust, session, causes.view_of(), anchors.view_of(), created_ms)
+    Claim {
+        id: move id, seq: seq, space: "default", scope: scope.clone(), slot: slot.clone(),
+        payload: move p, payload_hash: move ph, trust: trust, session: session.clone(),
+        evidence: "test", causes: causes.clone(), anchors: anchors.clone(), created_ms: created_ms,
     }
+}
+
+priv fn count_shared_u16(a: [u16], b: [u16]) -> u64 {
+    let n: u64 = 0u64
+    for x in a { for y in b { if x == y { n += 1u64; break } } }
+    n
+}
+
+priv fn count_shared_u32(a: [u32], b: [u32]) -> u64 {
+    let n: u64 = 0u64
+    for x in a { for y in b { if x == y { n += 1u64; break } } }
+    n
+}
+
+test "v2 Claim JSON roundtrip, redacted Show, and CoreError formatting" {
+    let c = mk_fact_claim(1u64, "svc:api.port", "9090-secret-path", .Verified, "s1", [], [Anchor.FileDigest { path: "/private/home/key", blake3_hex: "abcd" }], 1_750_000_000_000i64)
     let enc = std.json.encode(c)
     let dec = std.json.decode<Claim>(enc)?
     assert dec == c
     let shown = std.text.show(c)
-    assert !shown.contains("9090")
-    assert shown.contains("svc:api.port")
+    assert !shown.contains("9090") && !shown.contains("/private/home") && shown.contains("svc:api.port")
+
+    let e1 = std.text.show(CoreError.StaleResurrectionBlocked { slot: "a.b" })
+    assert e1.contains("stale resurrection blocked")
+    let e2 = std.text.show(CoreError.InvalidClaim { field: "slot", reason: "empty" })
+    assert e2 == "invalid slot: empty"
 }
 
-test "v2 TokenCounter associative zero-alloc merge" {
-    let full = estimate_tokens_bytes(b"svc:api..port==9090")
-    let split = zero_alloc_token_counter_check(b"svc:api.", b".port==9090")
-    assert full == split
+test "v2 Scope lattice, payload validation, entity extraction, and parsers" {
+    let g = Scope.global()
+    let w = Scope { workspace: .Some("ws1") }
+    let r = Scope { workspace: .Some("ws1"), repo: .Some("norma") }
+    assert g.subsumes(w) && w.subsumes(r) && !r.subsumes(w)
+    assert g.specificity() == 0u8 && w.specificity() == 1u8 && r.specificity() == 2u8
+
+    validate_payload("svc:api.port", Payload.Fact { value: "9090", value_type: .Int, cardinality: .Single })?
+    validate_payload("feat.flag", Payload.Fact { value: "TRUE", value_type: .Bool, cardinality: .Single })?
+    validate_payload("guard:deploy", Payload.Rule { forbid: true, rule: "no direct push", redirect: .Some("use PR"), pin: true })?
+    validate_payload("op:release", Payload.Procedure { triggers: ["release"], steps: ["build", "test"], expect: "green" })?
+
+    let pink_err: Option<CoreError> = try {
+        validate_payload("guard:deploy", Payload.Rule { forbid: true, rule: "no direct push", redirect: .None, pin: true })?
+        .None
+    } catch { e => .Some(e) }
+    assert pink_err is .Some(.PinkElephantGuard { .. })
+
+    let steps_err: Option<CoreError> = try {
+        validate_payload("op:too_long", Payload.Procedure { triggers: [], steps: ["1", "2", "3", "4", "5"], expect: "ok" })?
+        .None
+    } catch { e => .Some(e) }
+    assert steps_err is .Some(.InvalidClaim { .. })
+
+    let inv_vis: Option<CoreError> = try {
+        validate_payload("a.b", Payload.Fact { value: "  \u{200B}  ", value_type: .Text, cardinality: .Single })?
+        .None
+    } catch { e => .Some(e) }
+    assert inv_vis is .Some(.InvalidClaim { .. })
+
+    let ents = extract_entities("svc:api.port", Payload.Fact { value: "connects to db:pg_primary @secret:nope", value_type: .Text, cardinality: .Single })
+    assert ents.contains("svc:api.port") && ents.contains("svc:api") && ents.contains("db:pg_primary")
+    assert !ents.contains("@secret:nope")
+
+    assert parse_trust("E0")? == .Hypothesis && parse_trust("Verified")? == .Verified && parse_trust("AXIOM")? == .Axiom
+    assert parse_cardinality("SET")? == .Set && parse_cardinality("single")? == .Single
+    assert parse_value_type("BLOB_REF")? == .BlobRef && parse_blob_kind("Diff")? == .Diff
+}
+
+test "v2 DAG supersession, concurrent fork, merge arbitration, Set, and Retract" {
+    let rc = RealityCheck { now_ms: 1000i64 }
+    let c1 = mk_fact_claim(1u64, "svc:api.port", "8080", .Verified, "s1", [], [], 100i64)
+    let c2 = mk_fact_claim(2u64, "svc:api.port", "9090", .Verified, "s1", [c1.id.clone()], [], 200i64)
+    let f1 = fold_space("default", [c1.clone(), c2.clone()], rc)
+    assert f1.status_by_id.get_cloned_str(c1.id) == .Some(.Historical)
+    assert f1.status_by_id.get_cloned_str(c2.id) == .Some(.Active)
+
+    // Concurrent uncaused branch triggers Contested automatically
+    let c3 = mk_fact_claim(3u64, "svc:api.port", "7070", .Verified, "s2", [], [], 250i64)
+    let f2 = fold_space("default", [c1.clone(), c2.clone(), c3.clone()], rc)
+    assert f2.status_by_id.get_cloned_str(c2.id) == .Some(.Contested)
+    assert f2.status_by_id.get_cloned_str(c3.id) == .Some(.Contested)
+    assert compute_conflict_id("svc:api.port", [c2.id.clone(), c3.id.clone()]) == compute_conflict_id("svc:api.port", [c3.id.clone(), c2.id.clone()])
+
+    // Merge commit covering both contested tips resolves frontier back to 1 Active tip
+    let c4 = mk_fact_claim(4u64, "svc:api.port", "9091", .Verified, "s3", [c2.id.clone(), c3.id.clone()], [], 300i64)
+    let f3 = fold_space("default", [c1.clone(), c2.clone(), c3.clone(), c4.clone()], rc)
+    assert f3.status_by_id.get_cloned_str(c4.id) == .Some(.Active)
+    assert f3.status_by_id.get_cloned_str(c2.id) == .Some(.Historical)
+    assert f3.status_by_id.get_cloned_str(c3.id) == .Some(.Historical)
+
+    // Set cardinality keeps multiple values Active without conflict
+    let s1 = mk_scoped_fact(5u64, Scope.global(), "team.reviewers", "alice", .Set, .Verified, "s1", [], [], 100i64)
+    let s2 = mk_scoped_fact(6u64, Scope.global(), "team.reviewers", "bob", .Set, .Verified, "s2", [], [], 110i64)
+    let fset = fold_space("default", [s1.clone(), s2.clone()], rc)
+    assert fset.status_by_id.get_cloned_str(s1.id) == .Some(.Active)
+    assert fset.status_by_id.get_cloned_str(s2.id) == .Some(.Active)
+
+    // Retract collapses slot to Retracted
+    let rp = Payload.Retract { reason: "decommissioned" }
+    let rph = compute_payload_hash(rp)
+    let rid = compute_claim_id("default", Scope.global(), "svc:api.port", rph, .Verified, "s4", [c4.id.clone()], [], 400i64)
+    let ret = Claim { id: move rid, seq: 7u64, space: "default", scope: Scope.global(), slot: "svc:api.port", payload: move rp, payload_hash: move rph, trust: .Verified, session: "s4", causes: [c4.id.clone()], created_ms: 400i64 }
+    let fret = fold_space("default", [c1, c2, c3, c4, ret], rc)
+    assert fret.frontiers.get_view_str(slot_key(Scope.global(), "svc:api.port")) is .Some(.Retracted)
+}
+
+test "v2 DAG Anc_E0 anti-laundering, stale resurrection, and live RealityCheck drift" {
+    let rc = RealityCheck { now_ms: 500i64 }
+    // Single Hypothesis stays Tentative
+    let h1 = mk_fact_claim(1u64, "cache.ttl", "30s", .Hypothesis, "s1", [], [], 100i64)
+    let f_single = fold_space("default", [h1.clone()], rc)
+    assert f_single.status_by_id.get_cloned_str(h1.id) == .Some(.Tentative)
+
+    // Same-session repeat still Tentative
+    let h1_dup = mk_fact_claim(2u64, "cache.ttl", "30s", .Hypothesis, "s1", [], [], 110i64)
+    let f_same_sess = fold_space("default", [h1.clone(), h1_dup], rc)
+    assert f_same_sess.status_by_id.get_cloned_str(h1.id) == .Some(.Tentative)
+
+    // Cross-session echo-chamber laundering (s1 Hyp -> s2 Hyp -> s3 Corroborated) stays Tentative!
+    let h2_echo = mk_fact_claim(3u64, "cache.ttl", "30s", .Hypothesis, "s2", [h1.id.clone()], [], 120i64)
+    let c3_launder = mk_fact_claim(4u64, "cache.ttl", "30s", .Corroborated, "s3", [h2_echo.id.clone()], [], 130i64)
+    let f_launder = fold_space("default", [h1.clone(), h2_echo, c3_launder.clone()], rc)
+    assert f_launder.status_by_id.get_cloned_str(c3_launder.id) == .Some(.Tentative)
+
+    // Independent disjoint-session Hypothesis corroborates to Active!
+    let h_indep = mk_fact_claim(5u64, "cache.ttl", "30s", .Hypothesis, "s2", [], [], 140i64)
+    let f_corr = fold_space("default", [h1.clone(), h_indep.clone()], rc)
+    assert f_corr.status_by_id.get_cloned_str(h1.id) == .Some(.Active)
+    assert f_corr.status_by_id.get_cloned_str(h_indep.id) == .Some(.Active)
+
+    // Stale resurrection blocking (both old value & stale parent)
+    let v1 = mk_fact_claim(10u64, "db.host", "old.db", .Verified, "s1", [], [], 100i64)
+    let v2 = mk_fact_claim(11u64, "db.host", "new.db", .Verified, "s1", [v1.id.clone()], [], 200i64)
+    let folded = fold_space("default", [v1.clone(), v2.clone()], rc)
+    let blocked_val: Option<CoreError> = try {
+        check_stale_resurrection(folded, Scope.global(), "db.host", v1.payload_hash, [v2.id.clone()], false)?
+        .None
+    } catch { e => .Some(e) }
+    assert blocked_val is .Some(.StaleResurrectionBlocked { .. })
+    let blocked_parent: Option<CoreError> = try {
+        check_stale_resurrection(folded, Scope.global(), "db.host", compute_payload_hash(Payload.Fact { value: "fresh.db", value_type: .Text, cardinality: .Single }), [v1.id.clone()], false)?
+        .None
+    } catch { e => .Some(e) }
+    assert blocked_parent is .Some(.StaleResurrectionBlocked { .. })
+    check_stale_resurrection(folded, Scope.global(), "db.host", v1.payload_hash, [v2.id.clone()], true)?
+
+    // Live FileDigest & LeaseUntilMs drift + self-healing
+    let anchored = mk_fact_claim(20u64, "cfg.hash", "ok", .Verified, "s1", [], [Anchor.FileDigest { path: "app.toml", blake3_hex: "deadbeef" }, Anchor.LeaseUntilMs { unix_ms: 1000i64 }], 100i64)
+    let intact_map: Map<str, bool> = Map.new()
+    intact_map.insert("app.toml\x00deadbeef", true)
+    let f_ok = fold_space("default", [anchored.clone()], RealityCheck { now_ms: 500i64, check_files: true, intact_files: intact_map })
+    assert f_ok.status_by_id.get_cloned_str(anchored.id) == .Some(.Active)
+
+    let broken_map: Map<str, bool> = Map.new()
+    broken_map.insert("app.toml\x00deadbeef", false)
+    let f_file_drift = fold_space("default", [anchored.clone()], RealityCheck { now_ms: 500i64, check_files: true, intact_files: broken_map })
+    assert f_file_drift.status_by_id.get_cloned_str(anchored.id) == .Some(.Drifted)
+    assert f_file_drift.drifted_ids.contains_str(anchored.id)
+
+    let intact_map2: Map<str, bool> = Map.new()
+    intact_map2.insert("app.toml\x00deadbeef", true)
+    let f_lease_drift = fold_space("default", [anchored.clone()], RealityCheck { now_ms: 1000i64, check_files: true, intact_files: intact_map2 })
+    assert f_lease_drift.status_by_id.get_cloned_str(anchored.id) == .Some(.Drifted)
+
+    // P1-2 regression: Verified(v1) <- Hyp(v2) <- Verified(v3) must transitively dominate v1 without false conflict
+    let d1 = mk_fact_claim(30u64, "chain.slot", "v1", .Verified, "s1", [], [], 100i64)
+    let d2 = mk_fact_claim(31u64, "chain.slot", "v2_hyp", .Hypothesis, "s2", [d1.id.clone()], [], 150i64)
+    let d3 = mk_fact_claim(32u64, "chain.slot", "v3", .Verified, "s3", [d2.id.clone()], [], 200i64)
+    let f_chain = fold_space("default", [d1.clone(), d2.clone(), d3.clone()], rc)
+    assert f_chain.status_by_id.get_cloned_str(d1.id) == .Some(.Historical)
+    assert f_chain.status_by_id.get_cloned_str(d2.id) == .Some(.Historical)
+    assert f_chain.status_by_id.get_cloned_str(d3.id) == .Some(.Active)
+    assert f_chain.frontiers.get_view_str(slot_key(Scope.global(), "chain.slot")) is .Some(.Active { .. })
+
+    // P2-1 regression: drifted anchored tip + concurrent Retract must yield Retracted, never 1-tip Contested
+    let dr_fact = mk_fact_claim(40u64, "k.retdrift", "val", .Verified, "s1", [], [Anchor.FileDigest { path: "f.txt", blake3_hex: "1111" }], 100i64)
+    let rp = Payload.Retract { reason: "retired" }
+    let rph = compute_payload_hash(rp)
+    let rid = compute_claim_id("default", Scope.global(), "k.retdrift", rph, .Verified, "s2", [], [], 120i64)
+    let dr_ret = Claim { id: move rid, seq: 41u64, space: "default", scope: Scope.global(), slot: "k.retdrift", payload: move rp, payload_hash: move rph, trust: .Verified, session: "s2", created_ms: 120i64 }
+    let drift_map: Map<str, bool> = Map.new(); drift_map.insert("f.txt\x001111", false)
+    let f_dr = fold_space("default", [dr_fact.clone(), dr_ret.clone()], RealityCheck { now_ms: 500i64, check_files: true, intact_files: drift_map })
+    assert f_dr.status_by_id.get_cloned_str(dr_fact.id) == .Some(.Drifted)
+    assert f_dr.status_by_id.get_cloned_str(dr_ret.id) == .Some(.Historical)
+    assert f_dr.frontiers.get_view_str(slot_key(Scope.global(), "k.retdrift")) is .Some(.Retracted)
+}
+
+test "v2 Redactor 28+ canary classes, StrictReject, idempotence, and 0% benign FP" {
+    let r = Redactor.compiled()
+    assert r.self_test()
+
+    // Synthetic canaries constructed by concatenation
+    let c_placeholder = "@secret"; c_placeholder.push(":prod_db_pw")
+    let c_pem = "-----BEGIN RSA "; c_pem.push("PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA "); c_pem.push("PRIVATE KEY-----")
+    let c_uri = "postgres://admin:"; c_uri.push("MyP4ssw0rd99@db.internal:5432/prod")
+    let c_auth = "Authorization: Bearer "; c_auth.push("AbCdEf0123456789XyZ")
+    let c_bearer_short = "Bearer "; c_bearer_short.push("aB3dE6gH9jK2mN")
+    let c_cookie = "Cookie: session_id="; c_cookie.push("s3ss10nV4lu3AbCdEf99")
+    let c_aws = "AKIA"; c_aws.push("IOSFODNN7EXAMPLE")
+    let c_ali = "LTAI"; c_ali.push("5t7y9k2m4p6q8r1s3v")
+    let c_ten = "AKID"; c_ten.push("a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6")
+    let c_gcp = "AIza"; c_gcp.push("SyDaB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV")
+    let c_gh = "ghp_"; c_gh.push("1234567890abcdefghijklmnopqrstuvwxyzABCD")
+    let c_gl = "glpat-"; c_gl.push("AbCdEfGhIjKlMnOpQrStUv")
+    let c_oai = "sk-proj-"; c_oai.push("AbCdEfGhIjKlMnOpQrStUvWxYz1234")
+    let c_slack = "xoxb-"; c_slack.push("1234567890-abcdef123456")
+    let c_slack_short = "xoxb-"; c_slack_short.push("aBcDeFgHiJ")
+    let c_stripe = "sk_live_"; c_stripe.push("51H7xK2mN8pQ3rT9vW1yZ4aB")
+    let c_tg = "123456789:"; c_tg.push("AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1")
+    let c_hf = "hf_"; c_hf.push("AbCdEfGhIjKlMnOpQrStUvWx")
+    let c_groq = "gsk_"; c_groq.push("AbCdEfGhIjKlMnOpQrStUvWx")
+    let c_xai = "xai-"; c_xai.push("AbCdEfGhIjKlMnOpQrStUvWx")
+    let c_npm = "npm_"; c_npm.push("1234567890abcdef1234567890abcdef")
+    let c_pypi = "pypi-"; c_pypi.push("AgEIcHlwaS5vcmcCJDEyMzQ1Njc4")
+    let c_pypi_low = "pypi-"; c_pypi_low.push("aaaaaaaaaaaaaaaaaaaaaaaa")
+    let c_cf = "cfat_"; c_cf.push("AbCdEfGhIjKlMnOpQrStUvWx")
+    let c_jwt = "eyJhbGciOiJIUzI1NiJ9."; c_jwt.push("eyJzdWIiOiIxMjM0NTY3ODkwIn0."); c_jwt.push("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+    let c_kv_en = "api_key="; c_kv_en.push("K9mP2xQ7vL4nR8wT")
+    let c_kv_ak = "accesskey="; c_kv_ak.push("K9mP2xQ7vL4n")
+    let c_kv_pk = "privatekey="; c_kv_pk.push("K9mP2xQ7vL4n")
+    let c_kv_mk = "masterkey="; c_kv_mk.push("K9mP2xQ7vL4n")
+    let c_kv_sk = "signingkey="; c_kv_sk.push("K9mP2xQ7vL4n")
+    let c_kv_ek = "encryptionkey="; c_kv_ek.push("K9mP2xQ7vL4n")
+    let c_kv_zh = "密钥："; c_kv_zh.push("Zx9Cv8Bn7Mk6Lp5")
+    let c_cnid = "1101051949"; c_cnid.push("1231002X")
+    let c_card = "4532-0151-"; c_card.push("1283-0366")
+    let c_ssn = "123-45-"; c_ssn.push("6789")
+    let c_email = "alice@"; c_email.push("acme.org")
+    let c_ent = "tok "; c_ent.push("q9Lm4Vx8Kp2Zr7Nw5Ht1Jc6Yb0Fd3Qs")
+
+    let canaries: Vec<(str, str)> = [
+        (c_placeholder, "UNRESOLVED_SECRET_PLACEHOLDER"), (c_pem, "PEM_PRIVATE_KEY"), (c_uri, "CREDENTIAL_URI"),
+        (c_auth, "AUTH_HEADER"), (c_bearer_short, "AUTH_HEADER"), (c_cookie, "COOKIE_HEADER"),
+        (c_aws, "AWS_ACCESS_KEY"), (c_ali, "ALIBABA_ACCESS_KEY"), (c_ten, "TENCENT_SECRET_ID"),
+        (c_gcp, "GCP_API_KEY"), (c_gh, "GITHUB_TOKEN"), (c_gl, "GITLAB_TOKEN"),
+        (c_oai, "OPENAI_ANTHROPIC_KEY"), (c_slack, "SLACK_TOKEN"), (c_slack_short, "SLACK_TOKEN"),
+        (c_stripe, "STRIPE_KEY"), (c_tg, "TELEGRAM_BOT_TOKEN"), (c_hf, "HUGGINGFACE_TOKEN"),
+        (c_groq, "GROQ_API_KEY"), (c_xai, "XAI_API_KEY"), (c_npm, "NPM_TOKEN"),
+        (c_pypi, "PYPI_TOKEN"), (c_pypi_low, "PYPI_TOKEN"), (c_cf, "CLOUDFLARE_TOKEN"),
+        (c_jwt, "JWT"), (c_kv_en, "GENERIC_SECRET_KV"), (c_kv_ak, "GENERIC_SECRET_KV"),
+        (c_kv_pk, "GENERIC_SECRET_KV"), (c_kv_mk, "GENERIC_SECRET_KV"), (c_kv_sk, "GENERIC_SECRET_KV"),
+        (c_kv_ek, "GENERIC_SECRET_KV"), (c_kv_zh, "GENERIC_SECRET_KV"),
+        (c_cnid, "CN_ID"), (c_card, "PAYMENT_CARD"), (c_ssn, "US_SSN"), (c_email, "EMAIL"), (c_ent, "HIGH_ENTROPY"),
+    ]
+    for pair in canaries {
+        let (red1, hits1) = r.redact_text(pair.0, .Redact)?
+        let expected_tag = "[REDACTED:${pair.1}]"
+        let matched_rule = false
+        for h in hits1 { if h.rule_id == pair.1 { matched_rule = true } }
+        assert matched_rule && red1.contains(expected_tag)
+        let (red2, hits2) = r.redact_text(red1, .Redact)?
+        assert red2 == red1 && hits2.is_empty()
+        let rejected: Option<CoreError> = try { let _ = r.redact_text(pair.0, .StrictReject)?; .None } catch { e => .Some(e) }
+        assert rejected is .Some(.SecretRejected { rule_id }) && rule_id == pair.1
+    }
+
+    // 0% benign false positives
+    let benigns: Vec<str> = [
+        "550e8400-e29b-41d4-a716-446655440000",
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        "b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "c3:0123456789abcdef0123456789abcdef",
+        "/home/dev/veritaswiki/Norma/packages/norma_core/redact.blood",
+        "v2.0.0-alpha.1+build.42",
+        "HttpResponseContentTypeHeader",
+        "MAX_PROCEDURE_STEPS_LIMIT",
+        "com.acme.service.OrderRepository",
+        "2026-12-28T23:56:32Z",
+        "git@github.com:veritaswiki/Norma.git",
+        "alice@example.com",
+        "110105194912310021",
+        "4532-0151-1283-0367",
+        "666-12-3456",
+        "commit=da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        "uuid=550e8400-e29b-41d4-a716-446655440000",
+        "path=/home/dev/veritaswiki/Norma/packages/norma_core/redact.blood",
+        "digest=b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "build_artifact_2026_release_042",
+    ]
+    for b in benigns {
+        let (out, hits) = r.redact_text(b, .Redact)?
+        assert hits.is_empty() && out == b
+    }
+    let c_b64 = "raw="; c_b64.push("q9Lm4Vx8Kp2Zr7Nw5Ht1Jc6Yb0Fd3Q==")
+    let (rb64, hb64) = r.redact_text(c_b64, .Redact)?
+    assert !hb64.is_empty() && rb64 == "raw=[REDACTED:HIGH_ENTROPY]"
+}
+
+test "v2 Concepts bilingual EN-ZH equivalence, trigrams, distractor silence, and ISO dates" {
+    assert concept_count() == 160u64
+    let pairs: Vec<(str, str, str)> = [
+        ("gateway.timeout", "How long before the front door gives up?", "网关超时时间"),
+        ("build.artifact_retention", "How long are compiled outputs kept?", "编译产物保留多久"),
+        ("db.replica_region", "Where is the standby copy located?", "备库在哪个区域"),
+        ("ci.runner_concurrency", "how many jobs run at the same time?", "并发运行器上限"),
+        ("cache.eviction_policy", "what gets thrown out when hot storage fills?", "缓存淘汰策略"),
+        ("logs.rotation_interval", "when do diagnostic files roll over?", "日志轮转周期"),
+        ("mail.delivery_channel", "how does outbound email get sent?", "邮件发送通道"),
+        ("deploy.approval_gate", "who signs off before shipping to prod?", "上线发布审批"),
+        ("payments.retry_policy", "what happens when a charge fails?", "支付失败重试"),
+        ("metrics.sampling_rate", "how often are telemetry measurements collected?", "监控指标采样频率"),
+        ("auth.session_expiry", "when do signed in users log in again?", "登录会话有效期"),
+        ("db.backup_schedule", "database snapshot recovery cadence", "数据库定时备份"),
+    ]
+    for row in pairs {
+        let c_slot = extract_concepts(row.0)
+        let c_para = extract_concepts(row.1)
+        let c_zh = extract_concepts(row.2)
+        assert count_shared_u16(c_slot.view_of(), c_para.view_of()) >= 2u64
+        assert count_shared_u16(c_slot.view_of(), c_zh.view_of()) >= 2u64
+    }
+    // P2-2 regression: noisy standalone phrases must NOT falsely trigger unrelated concepts
+    assert !extract_concepts("try again").contains(37u16)
+    assert !extract_concepts("front page").contains(1u16)
+    assert !extract_concepts("log entry").contains(35u16)
+    assert count_shared_u16(extract_concepts("auth.session_expiry").view_of(), extract_concepts("When do signed-in users need to authenticate again?").view_of()) >= 2u64
+    assert extract_concepts("observability sre").contains(146u16)
+    assert extract_concepts("semaphore fairness").contains(150u16)
+
+    assert extract_concepts("widget42.option42 = marker542").is_empty()
+    assert count_shared_u32(extract_trigrams("gateway timeout").view_of(), extract_trigrams("gatway timout").view_of()) >= 4u64
+    let toks = tokenize_terms("OrderService httpTimeoutMs 网关超时")
+    assert toks.contains("order") && toks.contains("service") && toks.contains("timeout") && toks.contains("网关") && toks.contains("超时")
+
+    assert parse_iso_date_ms("1970-01-01")? == 0i64
+    assert parse_iso_date_ms("2024-02-29")? == 1_709_164_800_000i64
+    assert parse_iso_date_ms("2026-01-01T02:00:00.250+02:00")? == parse_iso_date_ms("2026-01-01T00:00:00.250Z")?
+    let bad_leap: Option<CoreError> = try { let _ = parse_iso_date_ms("2025-02-29")?; .None } catch { e => .Some(e) }
+    assert bad_leap is .Some(.InvalidDate { .. })
+}
+
+test "v2 Projector KV-cache prefix hash, short-circuit, value-free conflicts, and budget ceilings" {
+    let g_claim = mk_scoped_fact(1u64, Scope.global(), "svc:api.port", "8080", .Single, .Verified, "s1", [], [], 100i64)
+    let r_scope = Scope { repo: .Some("norma") }
+    let r_claim = mk_scoped_fact(2u64, r_scope, "svc:api.port", "9090", .Single, .Verified, "s1", [], [], 200i64)
+    let rule_p = Payload.Rule { forbid: true, rule: "direct push to main", redirect: .Some("open PR"), pin: true }
+    let rph = compute_payload_hash(rule_p)
+    let rid = compute_claim_id("default", Scope.global(), "guard:git", rph, .Axiom, "s1", [], [], 150i64)
+    let pin_claim = Claim { id: move rid, seq: 3u64, space: "default", scope: Scope.global(), slot: "guard:git", payload: move rule_p, payload_hash: move rph, trust: .Axiom, session: "s1", created_ms: 150i64 }
+
+    let tip_a = mk_fact_claim(4u64, "db.pool", "SECRET_VAL_A", .Verified, "s1", [], [], 100i64)
+    let tip_b = mk_fact_claim(5u64, "db.pool", "SECRET_VAL_B", .Verified, "s2", [], [], 110i64)
+    let notice = ContestedNotice { slot: "db.pool", conflict_id: compute_conflict_id("db.pool", [tip_a.id.clone(), tip_b.id.clone()]), count: 2u64, tips: [tip_a, tip_b] }
+    let bm = BlobMeta { blob_id: compute_blob_id(b"big log"), kind: .Log, byte_len: 4096u64, est_tokens: 1200u32, hint: "deploy trace", created_ms: 300i64 }
+    let delta_claim = mk_fact_claim(6u64, "deploy.note", "see attached trace", .Verified, "s1", [], [], 300i64)
+
+    let inp = ProjectInput {
+        space: "default", target_scope: r_scope.clone(), head_seq: 6u64, budget_tokens: 512u32,
+        truth_table: [g_claim, r_claim.clone(), pin_claim],
+        ranked_delta: [RankedClaim { claim: delta_claim, score_milli: 900u64, channels: ["concept"], blobs: [bm] }],
+        contested: [notice],
+    }
+    let ctx = project(inp)?
+    assert ctx.prefix_hash.len() == 67u64 && ctx.prefix_hash.starts_with("b3:")
+    assert ctx.full_text.starts_with("=== NORM/2 prefix_hash=${ctx.prefix_hash[0..19]} ===")
+    assert ctx.full_text.contains("[ACTIVE_TRUTHS]") && ctx.full_text.contains("[LAZY_HANDLES]") && ctx.full_text.contains("[SCOPED_DELTA]")
+    assert ctx.full_text.contains("9090") && !ctx.full_text.contains("8080")
+    assert ctx.full_text.contains("ARBITRATION_REQUIRED")
+    assert !ctx.full_text.contains("SECRET_VAL_A") && !ctx.full_text.contains("SECRET_VAL_B")
+    assert estimate_tokens(ctx.full_text) == ctx.tokens_used && ctx.tokens_used <= 512u32 && ctx.full_text.len() <= MAX_COMPILE_BYTES
+
+    // KV-cache short-circuit with known_prefix_hash
+    let inp2 = ProjectInput {
+        space: "default", target_scope: r_scope, head_seq: 6u64, budget_tokens: 512u32,
+        known_prefix_hash: .Some(ctx.prefix_hash.clone()),
+        truth_table: [r_claim],
+    }
+    let ctx2 = project(inp2)?
+    assert !ctx2.prefix_unchanged || ctx2.prefix_block.is_empty()
+
+    let inp3 = ProjectInput {
+        space: "default", target_scope: Scope { repo: .Some("norma") }, head_seq: 6u64, budget_tokens: 512u32,
+        known_prefix_hash: .Some(ctx.prefix_hash.clone()),
+        truth_table: [mk_scoped_fact(1u64, Scope.global(), "svc:api.port", "8080", .Single, .Verified, "s1", [], [], 100i64),
+            mk_scoped_fact(2u64, Scope { repo: .Some("norma") }, "svc:api.port", "9090", .Single, .Verified, "s1", [], [], 200i64)],
+    }
+    let ctx3_a = project(ProjectInput { space: "default", target_scope: Scope { repo: .Some("norma") }, head_seq: 6u64, budget_tokens: 512u32, truth_table: inp3.truth_table.clone() })?
+    let ctx3_b = project(ProjectInput { space: "default", target_scope: Scope { repo: .Some("norma") }, head_seq: 6u64, budget_tokens: 512u32, known_prefix_hash: .Some(ctx3_a.prefix_hash.clone()), truth_table: inp3.truth_table.clone() })?
+    assert ctx3_b.prefix_unchanged && ctx3_b.prefix_block.is_empty() && ctx3_b.tokens_used < ctx3_a.tokens_used
+
+    let oob: Option<CoreError> = try { let _ = project(ProjectInput { space: "default", target_scope: Scope.global(), head_seq: 0u64, budget_tokens: 32u32 })?; .None } catch { e => .Some(e) }
+    assert oob is .Some(.BudgetOutOfRange { .. })
+}
+
+test "v2 zero-alloc @budget hot-path gates" {
+    assert zero_alloc_token_counter(b"svc:api..", b"..port==9090") == estimate_tokens_bytes(b"svc:api....port==9090")
+    assert !zero_alloc_prefilter(b"hello world")
+    assert zero_alloc_prefilter(b"user@acme.org")
+    assert zero_alloc_luhn(b"4532-0151-1283-0366")
+    assert !zero_alloc_luhn(b"4532-0151-1283-0367")
+    assert zero_alloc_cn_id(b"11010519491231002X")
+    assert !zero_alloc_cn_id(b"110105194912310021")
+    assert zero_alloc_entropy(b"q9Lm4Vx8Kp2Zr7Nw5Ht1Jc6Yb0Fd3Qs") >= 3.8f64
+}
+
+test "property: TokenCounter monoid associativity and byte equivalence" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let parts: Vec<Vec<u8>> = []
+    for _ in 0u64..3u64 {
+        let len = random.uint_span(0u64, 24u64)
+        let v: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0u64..len { v.push(random.uint_span(32u64, 126u64).to_u8()) }
+        parts.push(move v)
+    }
+    let ca = TokenCounter.new(); ca.extend_bytes(parts[0].view_of())
+    let cb = TokenCounter.new(); cb.extend_bytes(parts[1].view_of())
+    let cc = TokenCounter.new(); cc.extend_bytes(parts[2].view_of())
+    let left = TokenCounter.merge(TokenCounter.merge(ca, cb), cc)
+    let right = TokenCounter.merge(ca, TokenCounter.merge(cb, cc))
+    assert left == right
+    let flat: Vec<u8> = []
+    for p in parts { flat.push_bytes(p.view_of()) }
+    assert left.tokens() == estimate_tokens_bytes(flat.view_of())
+}
+
+test "property: CRDT merge_claim_logs commutativity, associativity, idempotence, and fold invariance" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let pool: Vec<Claim> = []
+    let n = random.uint_span(1u64, 8u64)
+    for i in 0u64..n {
+        let slot_idx = random.pick(3u64)
+        let val_idx = random.pick(4u64)
+        let sess_idx = random.pick(3u64)
+        let trust = match random.pick(4u64) { 0u64 => Trust.Hypothesis, 1u64 => Trust.Corroborated, 2u64 => Trust.Verified, _ => Trust.Axiom }
+        let causes: Vec<str> = []
+        if !pool.is_empty() && random.bool() { causes.push(pool[random.pick(pool.len())].id.clone()) }
+        let c = mk_fact_claim(i + 1u64, "slot.$slot_idx", "val_$val_idx", trust, "s$sess_idx", causes, [], (100u64 + i * 10u64).to_i64())
+        pool.push(move c)
+    }
+    let a: Vec<Claim> = []; let b: Vec<Claim> = []; let c: Vec<Claim> = []
+    for item in pool {
+        if random.bool() { a.push(item.clone()) }
+        if random.bool() { b.push(item.clone()) }
+        if random.bool() { c.push(item.clone()) }
+    }
+    let ab = merge_claim_logs(a.view_of(), b.view_of())
+    let ba = merge_claim_logs(b.view_of(), a.view_of())
+    assert ab == ba
+    assert merge_claim_logs(ab.view_of(), ab.view_of()) == ab
+    let abc1 = merge_claim_logs(ab.view_of(), c.view_of())
+    let bc = merge_claim_logs(b.view_of(), c.view_of())
+    let abc2 = merge_claim_logs(a.view_of(), bc.view_of())
+    assert abc1 == abc2
+    let rc = RealityCheck { now_ms: 500i64 }
+    assert fold_space("default", ab.view_of(), rc) == fold_space("default", ba.view_of(), rc)
+}
+
+test "property: Redactor idempotence on mixed benign and synthetic secret strings" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let r = Redactor.compiled()
+    let b = std.text.Builder.new()
+    let parts = random.uint_span(1u64, 5u64)
+    for _ in 0u64..parts {
+        match random.pick(5u64) {
+            0u64 => b.push_str("svc:api.port=9090 ")
+            1u64 => { b.push_str("AKIA"); b.push_str("IOSFODNN7EXAMPLE ") }
+            2u64 => { b.push_str("@secret"); b.push_str(":k1 ") }
+            3u64 => b.push_str("alice@acme.org ")
+            _ => b.push_str("550e8400-e29b-41d4-a716-446655440000 ")
+        }
+    }
+    let raw = b.finish()
+    let (once, _) = r.redact_text(raw, .Redact)?
+    let (twice, hits2) = r.redact_text(once, .Redact)?
+    assert once == twice && hits2.is_empty()
+}
+
+test "property: Projector strict token and 32 KiB byte ceiling invariant" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let budget = random.uint_span(MIN_BUDGET_TOKENS.to_u64(), 1024u64).to_u32()
+    let n = random.uint_span(0u64, 20u64)
+    let truths: Vec<Claim> = []
+    let deltas: Vec<RankedClaim> = []
+    for i in 0u64..n {
+        let c = mk_fact_claim(i + 1u64, "k.$i", "some payload value number $i for projection", .Verified, "s1", [], [], (100u64 + i).to_i64())
+        if random.bool() { truths.push(c.clone()) } else { deltas.push(RankedClaim { claim: c, score_milli: 500u64, channels: ["lex"], blobs: [] }) }
+    }
+    let ctx = project(ProjectInput { space: "default", target_scope: Scope.global(), head_seq: n, budget_tokens: budget, truth_table: move truths, ranked_delta: move deltas })?
+    assert estimate_tokens(ctx.full_text) == ctx.tokens_used
+    assert ctx.tokens_used <= budget
+    assert ctx.full_text.len() <= MAX_COMPILE_BYTES
 }

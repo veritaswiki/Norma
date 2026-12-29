@@ -18,24 +18,298 @@ pub struct TruthDecayReport {
     pub proof_hash: str
     pub latency_p50_us: u64
     pub latency_p99_us: u64
+    pub supersession_updates: u64 = 0u64
+    pub stale_hits: u64 = 0u64
+    pub captured_forks: u64 = 0u64
+    pub resolved_forks: u64 = 0u64
+    pub echo_rejected: u64 = 0u64
+    pub drift_tp: u64 = 0u64
+    pub drift_tn: u64 = 0u64
+    pub drift_mutations: u64 = 0u64
 }
 
-pub fn run_truth_decay_benchmark(seed: u64) -> TruthDecayReport
-    needs { std.sys.Fs, std.sys.Clock }
-{
+priv fn eval_mk_dir(tag: str, seed: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tmp")?
+    let dir = "/tmp/norma-eval-$tag-$seed-${std.perf.now_ns()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+    dir
+}
+
+priv fn eval_rm_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn mk_sub_store_dir(root: str, name: str) -> str needs { std.sys.Fs } fails { norma_store.StoreError } {
+    let dir = "$root/$name"
+    try { std.sys.Fs.create_dir_mode(dir, 0o700u32)?; dir } catch {
+        std.sys.IoError { kind, path } => fail norma_store.StoreError.Io { kind: kind, label: path }
+    }
+}
+
+priv fn fact_payload(value: str) -> norma_core.Payload {
+    norma_core.Payload.Fact { value: value.clone(), value_type: .Text, cardinality: .Single }
+}
+
+priv fn fact_req(
+    space: str,
+    slot: str,
+    value: str,
+    trust: norma_core.Trust,
+    session: str,
+    evidence: str,
+    causes: Vec<str>,
+    now_ms: i64,
+) -> norma_store.ClaimRequest {
+    norma_store.ClaimRequest {
+        space: space.clone(), slot: slot.clone(), payload: fact_payload(value),
+        trust: trust, session: session.clone(), evidence: evidence.clone(),
+        causes: causes.clone(), now_ms: .Some(now_ms),
+    }
+}
+
+priv fn claim_fact_value(claim: norma_core.Claim) -> Option<str> {
+    match claim.payload { .Fact { value, .. } => .Some(value.clone()), _ => .None }
+}
+
+priv fn is_stale_resurrection_err(err: norma_store.StoreError) -> bool {
+    match err {
+        .StaleResurrectionBlocked { .. } => true
+        .Core(.StaleResurrectionBlocked { .. }) => true
+        _ => false
+    }
+}
+
+priv fn percentile_u64(sorted: [u64], pct: u64) -> u64 {
+    if sorted.len == 0u64 { return 0u64 }
+    sorted[((sorted.len - 1u64) * pct) / 100u64]
+}
+
+priv fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 { return true }
+    std.bytes.find(haystack, 0u64, haystack.len, needle) < haystack.len
+}
+
+priv fn map_count(m: Map<str, u64>, key: str) -> u64 {
+    if m.get_view(key) is .Some(v) { v } else { 0u64 }
+}
+
+priv fn run_supersession_bench(root: str) -> (bool, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<(bool, u64, u64), norma_store.StoreError> = try {
+        let dir = mk_sub_store_dir(root, "sup")?
+        let store = norma_store.Store.open(dir, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        let prev_id = ""
+        let updates: u64 = 500u64
+        for i in 0u64..updates {
+            let causes: Vec<str> = if i == 0u64 { [] } else { [prev_id.clone()] }
+            let resp = store.claim(fact_req("default", "svc:core.release", "rel_v$i", .Verified, "s-sup", "bench:sup:$i", causes, FIXED_BASE_MS + i.to_i64()))?
+            prev_id = resp.claim.id.clone()
+        }
+        let stale_blocked = try {
+            let _ = store.claim(fact_req("default", "svc:core.release", "rel_v0", .Verified, "s-sup", "bench:resurrect", [], FIXED_BASE_MS + 600i64))?
+            false
+        } catch { e => is_stale_resurrection_err(e) }
+        let proj = store.project(norma_store.ProjectRequest { space: "default", query: "svc:core release", max_tokens: 512u32, limit: 10u64, now_ms: .Some(FIXED_BASE_MS + 700i64) })?
+        let stale_hits: u64 = 0u64
+        let saw_latest = false
+        for h in proj.hits {
+            if claim_fact_value(h.claim) is .Some(v) {
+                if v == "rel_v499" { saw_latest = true } else if std.text.starts_with(v, "rel_v") { stale_hits += 1u64 }
+            }
+        }
+        let insp = store.inspect(norma_store.InspectRequest { space: .Some("default"), now_ms: .Some(FIXED_BASE_MS + 700i64) })?
+        let active_n = map_count(insp.counts, "active")
+        let hist_n = map_count(insp.counts, "historical")
+        let text_ok = std.text.contains(proj.full_text, "rel_v499") && !std.text.contains(proj.full_text, "rel_v0\"") && !std.text.contains(proj.full_text, "rel_v498")
+        (stale_blocked && saw_latest && stale_hits == 0u64 && text_ok && active_n == 1u64 && hist_n == 499u64, updates, stale_hits)
+    }
+    match res { .Ok(v) => v, .Err(_) => (false, 0u64, 1u64) }
+}
+
+priv fn run_forks_bench(root: str) -> (bool, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<(bool, u64, u64), norma_store.StoreError> = try {
+        let dir = mk_sub_store_dir(root, "forks")?
+        let store = norma_store.Store.open(dir, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        let captured: u64 = 0u64
+        let resolved: u64 = 0u64
+        for i in 0u64..20u64 {
+            let slot = "svc:fork$i.port"
+            let val_a = "81${i}a"
+            let val_b = "92${i}b"
+            let val_m = "73${i}m"
+            let ra = store.claim(fact_req("default", slot, val_a, .Verified, "sa", "ev:a", [], FIXED_BASE_MS + i.to_i64()))?
+            let rb = store.claim(fact_req("default", slot, val_b, .Verified, "sb", "ev:b", [], FIXED_BASE_MS + 100i64 + i.to_i64()))?
+            let proj = store.project(norma_store.ProjectRequest { space: "default", query: "svc:fork$i port", max_tokens: 512u32, include_evidence: true, now_ms: .Some(FIXED_BASE_MS + 200i64) })?
+            if rb.status == .Contested && rb.conflict_id.is_some()
+                && std.text.contains(proj.full_text, "!CONFLICT")
+                && std.text.contains(proj.full_text, "ARBITRATION_REQUIRED")
+                && !std.text.contains(proj.full_text, val_a)
+                && !std.text.contains(proj.full_text, val_b)
+                && proj.conflicts.len() >= 1u64
+            {
+                captured += 1u64
+            }
+            let rm = store.claim(fact_req("default", slot, val_m, .Verified, "s-arb", "ev:merge", [ra.claim.id.clone(), rb.claim.id.clone()], FIXED_BASE_MS + 300i64 + i.to_i64()))?
+            let proj2 = store.project(norma_store.ProjectRequest { space: "default", query: "svc:fork$i port", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 400i64) })?
+            if rm.status == .Active && rm.conflict_id.is_none() && std.text.contains(proj2.full_text, val_m) && proj2.conflicts.len() == 0u64 {
+                resolved += 1u64
+            }
+        }
+        (captured == 20u64 && resolved == 20u64, captured, resolved)
+    }
+    match res { .Ok(v) => v, .Err(_) => (false, 0u64, 0u64) }
+}
+
+priv fn run_echo_bench(root: str) -> (bool, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<(bool, u64), norma_store.StoreError> = try {
+        let dir = mk_sub_store_dir(root, "echo")?
+        let store = norma_store.Store.open(dir, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        let rejected: u64 = 0u64
+        for i in 0u64..25u64 {
+            let slot_same = "hyp:same$i.val"
+            let slot_echo = "hyp:echo$i.val"
+            let val = "rumor_val_$i"
+            let s1 = store.claim(fact_req("default", slot_same, val, .Hypothesis, "sess-a", "ev:s1", [], FIXED_BASE_MS + i.to_i64()))?
+            let s2 = store.claim(fact_req("default", slot_same, val, .Hypothesis, "sess-a", "ev:s2", [], FIXED_BASE_MS + 50i64 + i.to_i64()))?
+            let r1 = store.claim(fact_req("default", slot_echo, val, .Hypothesis, "sess-a", "ev:1", [], FIXED_BASE_MS + 100i64 + i.to_i64()))?
+            let r3 = store.claim(fact_req("default", slot_echo, val, .Hypothesis, "sess-b", "ev:launder", [r1.claim.id.clone()], FIXED_BASE_MS + 200i64 + i.to_i64()))?
+            let p = store.project(norma_store.ProjectRequest { space: "default", query: "hyp:echo$i val", max_tokens: 512u32, include_tentative: false, now_ms: .Some(FIXED_BASE_MS + 300i64) })?
+            if s1.status == .Tentative && s2.status == .Tentative && r1.status == .Tentative && r3.status == .Tentative && !std.text.contains(p.full_text, val) {
+                rejected += 1u64
+            }
+        }
+        let _c1 = store.claim(fact_req("default", "hyp:ctrl.ok", "disjoint_yes", .Hypothesis, "ind-1", "ev:c1", [], FIXED_BASE_MS + 400i64))?
+        let c2 = store.claim(fact_req("default", "hyp:ctrl.ok", "disjoint_yes", .Hypothesis, "ind-2", "ev:c2", [], FIXED_BASE_MS + 401i64))?
+        let p_ctrl = store.project(norma_store.ProjectRequest { space: "default", query: "hyp:ctrl ok", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 500i64) })?
+        (rejected == 25u64 && c2.status == .Active && std.text.contains(p_ctrl.full_text, "disjoint_yes"), rejected)
+    }
+    match res { .Ok(v) => v, .Err(_) => (false, 0u64) }
+}
+
+priv fn run_drift_bench(root: str) -> (bool, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<(bool, u64, u64, u64), norma_store.StoreError> = try {
+        let dir = mk_sub_store_dir(root, "drift")?
+        let ws = mk_sub_store_dir(root, "ws")?
+        try {
+            for i in 0u64..20u64 { std.sys.Fs.write("$ws/f$i.txt", std.bytes.of_str("orig-file-body-$i"))? }
+        } catch { std.sys.IoError { kind, path } => fail norma_store.StoreError.Io { kind: kind, label: path } }
+        let head_before: u64 = 0u64
+        {
+            let store = norma_store.Store.open(dir, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move store)
+            for i in 0u64..20u64 {
+                let path = "f$i.txt"
+                let digest = norma_store.hash_file_anchor(path, .Some(ws.clone()))?
+                let _ = store.claim(norma_store.ClaimRequest {
+                    space: "default", slot: "anchor:f$i.cfg", payload: fact_payload("anchor_val_$i"),
+                    trust: .Verified, session: "s-anchor", evidence: "ev:file:$i",
+                    anchors: [.FileDigest { path: path, blake3_hex: digest }], now_ms: .Some(FIXED_BASE_MS + i.to_i64()),
+                })?
+            }
+            head_before = store.head_seq()
+        }
+        try {
+            for i in 0u64..10u64 { std.sys.Fs.write("$ws/f$i.txt", std.bytes.of_str("mutated-file-body-$i"))? }
+        } catch { std.sys.IoError { kind, path } => fail norma_store.StoreError.Io { kind: kind, label: path } }
+        let tp: u64 = 0u64
+        let tn: u64 = 0u64
+        let head_after: u64 = 0u64
+        provide { norma_store.ReadOnlyFs } {
+            let ro = norma_store.Store.open_ro(dir)?
+            defer norma_store.Store.close(move ro)
+            head_after = ro.head_seq()
+            let insp = ro.inspect(norma_store.InspectRequest { space: .Some("default"), list_drifted: true, check_anchors: true, workspace_dir: .Some(ws.clone()), limit: 50u64, now_ms: .Some(FIXED_BASE_MS + 100i64) })?
+            let drifted_slots: Set<str> = Set.new()
+            for dc in insp.drifted { drifted_slots.insert(dc.slot.clone()) }
+            for i in 0u64..20u64 {
+                let is_drifted = drifted_slots.contains("anchor:f$i.cfg")
+                if i < 10u64 && is_drifted { tp += 1u64 } else if i >= 10u64 && !is_drifted { tn += 1u64 }
+            }
+        }
+        let mutations = if head_after == head_before { 0u64 } else { 1u64 }
+        (tp == 10u64 && tn == 10u64 && mutations == 0u64, tp, tn, mutations)
+    }
+    match res { .Ok(v) => v, .Err(_) => (false, 0u64, 0u64, 1u64) }
+}
+
+priv fn run_crdt_and_repro(root: str) -> (bool, bool, str, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<(bool, bool, str, u64, u64), norma_store.StoreError> = try {
+        let da = mk_sub_store_dir(root, "crdt_a")?
+        let db = mk_sub_store_dir(root, "crdt_b")?
+        let d1 = mk_sub_store_dir(root, "repro_1")?
+        let d2 = mk_sub_store_dir(root, "repro_2")?
+        let sa = norma_store.Store.open(da, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move sa)
+        let sb = norma_store.Store.open(db, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move sb)
+        let _ = sa.claim(fact_req("default", "agent:a.host", "alpha-1", .Verified, "ag-a", "ev:a1", [], FIXED_BASE_MS))?
+        let _ = sa.claim(fact_req("default", "shared.mode", "fast", .Verified, "ag-a", "ev:a2", [], FIXED_BASE_MS + 1i64))?
+        let _ = sb.claim(fact_req("default", "agent:b.host", "beta-2", .Verified, "ag-b", "ev:b1", [], FIXED_BASE_MS + 2i64))?
+        let _ = sb.claim(fact_req("default", "shared.mode", "safe", .Verified, "ag-b", "ev:b2", [], FIXED_BASE_MS + 3i64))?
+        let ca = sa.all_claims(.Some("default"))
+        let cb = sb.all_claims(.Some("default"))
+        let real = norma_core.RealityCheck { now_ms: FIXED_BASE_MS + 10i64 }
+        let fab = norma_core.fold_space("default", norma_core.merge_claim_logs(ca, cb), real)
+        let fba = norma_core.fold_space("default", norma_core.merge_claim_logs(cb, ca), real)
+        let _ = sa.export_jsonl("$root/a.jsonl", .Some("default"))?
+        let _ = sb.export_jsonl("$root/b.jsonl", .Some("default"))?
+        let _ = sa.sync_from_jsonl("$root/b.jsonl")?
+        let _ = sb.sync_from_jsonl("$root/a.jsonl")?
+        let pa = sa.project(norma_store.ProjectRequest { space: "default", query: "shared mode agent", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 20i64) })?
+        let pb = sb.project(norma_store.ProjectRequest { space: "default", query: "shared mode agent", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 20i64) })?
+        let crdt_ok = fab.frontiers == fba.frontiers && fab.status_by_id == fba.status_by_id && pa.prefix_hash == pb.prefix_hash && pa.full_text == pb.full_text && std.text.contains(pa.full_text, "!CONFLICT")
+
+        let s1 = norma_store.Store.open(d1, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move s1)
+        let s2 = norma_store.Store.open(d2, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move s2)
+        for i in 0u64..20u64 {
+            let _ = s1.claim(fact_req("default", "svc:det$i.val", "v_$i", .Verified, "det", "ev:$i", [], FIXED_BASE_MS + i.to_i64()))?
+            let _ = s2.claim(fact_req("default", "svc:det$i.val", "v_$i", .Verified, "det", "ev:$i", [], FIXED_BASE_MS + i.to_i64()))?
+        }
+        let samples: Vec<u64> = Vec.with_capacity(200u64)
+        for i in 0u64..200u64 {
+            let t0 = std.perf.now_ns()
+            let _ = s1.project(norma_store.ProjectRequest { space: "default", query: "svc:det${i % 20u64} val", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 100i64) })?
+            samples.push((std.perf.now_ns() - t0) / 1000u64)
+        }
+        std.Vec.sort_u64(mut samples)
+        let out1 = s1.project(norma_store.ProjectRequest { space: "default", query: "svc:det0 val", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 100i64) })?
+        let out2 = s2.project(norma_store.ProjectRequest { space: "default", query: "svc:det0 val", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 100i64) })?
+        let h1 = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("${out1.prefix_hash}\n${out1.full_text}")))
+        let h2 = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("${out2.prefix_hash}\n${out2.full_text}")))
+        (crdt_ok, h1 == h2 && out1.full_text == out2.full_text, h1, percentile_u64(samples, 50u64), percentile_u64(samples, 99u64))
+    }
+    match res { .Ok(v) => v, .Err(_) => (false, false, "", 0u64, 0u64) }
+}
+
+pub fn run_truth_decay_benchmark(seed: u64) -> TruthDecayReport needs { std.sys.Fs, std.sys.Clock } {
+    let root = try { eval_mk_dir("td", seed)? } catch {
+        std.sys.IoError { .. } => {
+            return TruthDecayReport {
+                ok: false, passed: false, version: norma_core.NORMA_VERSION, seed: seed,
+                supersession_ok: false, contested_forks_ok: false, anti_laundering_ok: false,
+                file_anchor_drift_ok: false, crdt_sync_ok: false, deterministic_repro_ok: false,
+                proof_hash: "", latency_p50_us: 0u64, latency_p99_us: 0u64,
+            }
+        }
+    }
+    let (sup_ok, sup_updates, stale_hits) = run_supersession_bench(root)
+    let (fork_ok, forks_cap, forks_res) = run_forks_bench(root)
+    let (echo_ok, echo_rej) = run_echo_bench(root)
+    let (drift_ok, drift_tp, drift_tn, drift_mut) = run_drift_bench(root)
+    let (crdt_ok, repro_ok, proof_hash, p50, p99) = run_crdt_and_repro(root)
+    let _ = eval_rm_dir(root)
+    let all_ok = sup_ok && fork_ok && echo_ok && drift_ok && crdt_ok && repro_ok
     TruthDecayReport {
-        ok: false,
-        passed: false,
-        version: norma_core.NORMA_VERSION,
-        seed: seed,
-        supersession_ok: false,
-        contested_forks_ok: false,
-        anti_laundering_ok: false,
-        file_anchor_drift_ok: false,
-        crdt_sync_ok: false,
-        deterministic_repro_ok: false,
-        proof_hash: "",
-        latency_p50_us: 0u64,
-        latency_p99_us: 0u64,
+        ok: all_ok, passed: all_ok, version: norma_core.NORMA_VERSION, seed: seed,
+        supersession_ok: sup_ok, contested_forks_ok: fork_ok, anti_laundering_ok: echo_ok,
+        file_anchor_drift_ok: drift_ok, crdt_sync_ok: crdt_ok, deterministic_repro_ok: repro_ok,
+        proof_hash: proof_hash, latency_p50_us: p50, latency_p99_us: p99,
+        supersession_updates: sup_updates, stale_hits: stale_hits,
+        captured_forks: forks_cap, resolved_forks: forks_res, echo_rejected: echo_rej,
+        drift_tp: drift_tp, drift_tn: drift_tn, drift_mutations: drift_mut,
     }
 }

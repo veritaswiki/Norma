@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       run_perf_gates:
-        description: "Run the full release --ultra-strict suite, including hardware-sensitive gates"
+        description: "Run the full release --ultra-strict suite (G01-G17) in addition to l3"
         required: false
         type: boolean
         default: false
@@ -21,9 +21,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CARGO_BUILD_JOBS: 4
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: "1"
+  BLOOD_VERSION: "v0.0.26"
+  BLOOD_LINUX_X64_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+  NORMA_BLOOD_DB: "/tmp/blood-db-ci"
 
 jobs:
   release-parity:
@@ -35,14 +35,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run release parity unit tests
-        run: python3 -B -m unittest -v scripts/test_release_parity.py scripts/test_macos_uuid.py
+      - name: Run release parity and MCP registry unit tests
+        run: |
+          python3 -B -m unittest -v scripts/test_release_parity.py scripts/test_macos_uuid.py scripts/test_mcp_registry.py
+          python3 -B scripts/check-python-hygiene.py
 
-      - name: Verify release parity and static site integrity
-        run: python3 -B scripts/check-release-parity.py --repo . --json
+      - name: Verify release parity and MCP registry manifest
+        run: |
+          python3 -B scripts/check-release-parity.py --repo . --json
+          python3 -B scripts/check-mcp-registry.py --repo . --json
 
   lint:
-    name: Format & Clippy
+    name: Blood Check, Lint & Architecture Gate (l0)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -50,29 +54,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy (deny warnings)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Verify architecture and Rust L1 invariants
+      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
         run: |
-          bash scripts/arch-check.sh
-          bash scripts/check-rust-l1.sh crates
-          bash scripts/check-rust-l1.sh --self-test
+          set -euo pipefail
+          curl --proto '=https' --proto-redir '=https' -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="$BLOOD_VERSION" sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Run l0 verification (arch-check, blood check --frozen, blood lint = 0 findings, parity, MCP docs)
+        run: python3 -B scripts/verify-norma.py --tier l0 --json
 
   test-and-gates:
-    name: Workspace tests, release evaluation and value checks
+    name: Blood Tests, Release Eval, Memory Value & Crash Proof
     runs-on: ubuntu-latest
     needs: [lint]
     steps:
@@ -81,20 +74,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --proto-redir '=https' -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="$BLOOD_VERSION" sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run unified verification (l2 on pull requests)
+        if: ${{ github.event_name == 'pull_request' }}
+        run: python3 -B scripts/verify-norma.py --tier l2 --json
 
-      - name: Run unified verification (l3)
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true) }}
+      - name: Run unified verification (l3 on main / dispatch)
+        if: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true) }}
         run: python3 -B scripts/verify-norma.py --tier l3 --json
 
-      - name: Run unified verification (l3 + perf gates)
+      - name: Run unified verification (l3 + full G01-G17 ultra-strict)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true }}
         run: |
           echo "Host vCPUs: $(nproc)"

@@ -28,74 +28,331 @@ pub struct FoldedSpace {
     pub drifted_ids: Set<str>
 }
 
-pub fn slot_key(scope: Scope, slot: str) -> str {
-    let sc = scope.canonical_str()
-    "$sc|$slot"
-}
+pub fn slot_key(scope: Scope, slot: str) -> str { "${scope.canonical_str()}|$slot" }
+pub fn compute_blob_id(bytes: [u8]) -> str { "b3:${std.enc.hex_32(std.hash.blake3(bytes))}" }
 
-pub fn compute_blob_id(bytes: [u8]) -> str {
-    let hex = std.enc.hex_32(std.hash.blake3(bytes))
-    "b3:$hex"
+priv fn hash_len_str(mut h: std.hash.Blake3, s: str) {
+    let b = std.bytes.Bytes.with_capacity(8u64); b.push_u64_le(s.len())
+    h.update(b.view_of()); h.update(std.bytes.of_str(s))
+}
+priv fn trust_code(t: Trust) -> str { match t { .Hypothesis => "0", .Corroborated => "1", .Verified => "2", .Axiom => "3" } }
+priv fn canonical_anchor_str(a: Anchor) -> str {
+    match a { .FileDigest { path, blake3_hex } => "f:$path\x00$blake3_hex", .LeaseUntilMs { unix_ms } => "l:$unix_ms" }
 }
 
 pub fn compute_payload_hash(payload: Payload) -> str {
-    let enc = std.json.encode(payload)
-    let hex = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(enc)))
-    hex[0..32].clone()
+    let h = std.hash.Blake3.new(); h.update(b"norma.v2.payload\x00")
+    h.update(std.bytes.of_str(std.json.encode(payload)))
+    let hex = std.enc.hex_32(h.finish()); hex[0..32].clone()
 }
 
 pub fn compute_claim_id(
-    space: str,
-    scope: Scope,
-    slot: str,
-    payload_hash: str,
-    trust: Trust,
-    session: str,
-    causes: [str],
-    anchors: [Anchor],
-    created_ms: i64,
+    space: str, scope: Scope, slot: str, payload_hash: str, trust: Trust,
+    session: str, causes: [str], anchors: [Anchor], created_ms: i64,
 ) -> str {
-    let h = std.hash.Blake3.new()
-    h.update(b"norma.v2.claim\x00")
-    h.update(std.bytes.of_str(space))
-    h.update(b"\x00")
-    h.update(std.bytes.of_str(scope.canonical_str()))
-    h.update(b"\x00")
-    h.update(std.bytes.of_str(slot))
-    h.update(b"\x00")
-    h.update(std.bytes.of_str(payload_hash))
-    let hex = std.enc.hex_32(h.finish())
-    "c3:${hex[0..32]}"
+    let h = std.hash.Blake3.new(); h.update(b"norma.v2.claim\x00")
+    hash_len_str(mut h, space); hash_len_str(mut h, scope.canonical_str()); hash_len_str(mut h, slot)
+    hash_len_str(mut h, payload_hash); hash_len_str(mut h, trust_code(trust)); hash_len_str(mut h, session)
+    let sc: Vec<str> = Vec.with_capacity(causes.len()); for c in causes { sc.push(c.clone()) }; sc.sort(); sc.dedup()
+    let sa: Vec<str> = Vec.with_capacity(anchors.len()); for a in anchors { sa.push(canonical_anchor_str(a)) }; sa.sort(); sa.dedup()
+    let meta = std.bytes.Bytes.with_capacity(24u64)
+    meta.push_u64_le(sc.len()); meta.push_u64_le(sa.len()); meta.push_u64_le(created_ms.to_u64()); h.update(meta.view_of())
+    for c in sc { hash_len_str(mut h, c) }; for a in sa { hash_len_str(mut h, a) }
+    let hex = std.enc.hex_32(h.finish()); "c3:${hex[0..32]}"
 }
 
 pub fn compute_conflict_id(slot: str, tip_ids: [str]) -> str {
-    let h = std.hash.Blake3.new()
-    h.update(b"norma.v2.conflict\x00")
-    h.update(std.bytes.of_str(slot))
-    let hex = std.enc.hex_32(h.finish())
-    hex[0..16].clone()
+    let sorted: Vec<str> = Vec.with_capacity(tip_ids.len()); for id in tip_ids { sorted.push(id.clone()) }; sorted.sort(); sorted.dedup()
+    let h = std.hash.Blake3.new(); h.update(b"norma.v2.conflict\x00"); hash_len_str(mut h, slot)
+    for id in sorted { hash_len_str(mut h, id) }
+    let hex = std.enc.hex_32(h.finish()); hex[0..16].clone()
 }
 
+priv fn put_claim_prefer(mut by_id: Map<str, Claim>, c: Claim) {
+    if by_id.get_view_str(c.id) is .Some(prev) {
+        let prefer = if c.seq != prev.seq { c.seq < prev.seq }
+            else if c.evidence != prev.evidence { std.text.cmp(c.evidence, prev.evidence) == .Less }
+            else { c.blobs.len() < prev.blobs.len() }
+        if prefer { by_id.insert(c.id.clone(), c.clone()) }
+    } else { by_id.insert(c.id.clone(), c.clone()) }
+}
+priv fn cmp_claim_order(a: Claim, b: Claim) -> Ordering {
+    if a.created_ms != b.created_ms { return if a.created_ms < b.created_ms { .Less } else { .Greater } }
+    std.text.cmp(a.id, b.id)
+}
+
+pub fn merge_claim_logs(a: [Claim], b: [Claim]) -> Vec<Claim> {
+    let by_id: Map<str, Claim> = Map.with_capacity(a.len() + b.len())
+    for c in a { put_claim_prefer(mut by_id, c) }; for c in b { put_claim_prefer(mut by_id, c) }
+    let out: Vec<Claim> = by_id.values(); out.sort_by { x, y => cmp_claim_order(x, y) }; out
+}
+
+priv fn is_claim_drifted(c: Claim, reality: RealityCheck) -> bool {
+    for anchor in c.anchors {
+        match anchor {
+            .LeaseUntilMs { unix_ms } => { if reality.now_ms >= unix_ms { return true } }
+            .FileDigest { path, blake3_hex } => {
+                if reality.check_files {
+                    let ok = match reality.intact_files.get_view_str("$path\x00$blake3_hex") { .Some(v) => v, .None => false }
+                    if !ok { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_all_anc_e0(claims_by_id: Map<str, Claim>) -> Map<str, Vec<str>> {
+    let memo: Map<str, Vec<str>> = Map.new()
+    let ids = claims_by_id.keys()
+    ids.sort()
+    for root in ids {
+        if memo.contains_str(root) { continue }
+        let stack: Vec<(str, bool)> = [(root.clone(), false)]
+        let on_stack: Set<str> = Set.new()
+        while !stack.is_empty() {
+            let pair = try { stack.pop()? } catch { std.NotFound => break }
+            let cid = pair.0
+            if memo.contains_str(cid) { continue }
+            if pair.1 {
+                let acc: Vec<str> = []
+                if claims_by_id.get_view_str(cid) is .Some(c) {
+                    if c.trust == .Hypothesis { acc.push(c.id.clone()) }
+                    for p in c.causes {
+                        if memo.get_view_str(p) is .Some(pa) { for aid in pa { acc.push(aid.clone()) } }
+                    }
+                }
+                acc.sort(); acc.dedup()
+                memo.insert(cid.clone(), move acc)
+                let _ = on_stack.remove(cid)
+            } else if on_stack.insert(cid.clone()) {
+                stack.push((cid.clone(), true))
+                if claims_by_id.get_view_str(cid) is .Some(c) {
+                    for p in c.causes {
+                        if claims_by_id.contains_str(p) && !memo.contains_str(p) && !on_stack.contains_str(p) {
+                            stack.push((p.clone(), false))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    memo
+}
+
+priv fn sorted_disjoint(a: [str], b: [str]) -> bool {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        match std.text.cmp(a[i], b[j]) { .Equal => return false, .Less => i += 1u64, .Greater => j += 1u64 }
+    }
+    true
+}
+
+priv fn group_corroborated(gids: [str], claims_by_id: Map<str, Claim>, anc_e0: Map<str, Vec<str>>) -> bool {
+    if gids.len() < 2u64 { return false }
+    let empty: Vec<str> = []
+    for i in 0u64..gids.len() {
+        let .Some(ci) = claims_by_id.get_view_str(gids[i]) else { continue }
+        let si = std.text.trim(ci.session)
+        if si.is_empty() { continue }
+        let ai = match anc_e0.get_view_str(ci.id) { .Some(v) => v.view_of(), .None => empty.view_of() }
+        for j in (i + 1u64)..gids.len() {
+            let .Some(cj) = claims_by_id.get_view_str(gids[j]) else { continue }
+            let sj = std.text.trim(cj.session)
+            if sj.is_empty() || si == sj { continue }
+            let aj = match anc_e0.get_view_str(cj.id) { .Some(v) => v.view_of(), .None => empty.view_of() }
+            if sorted_disjoint(ai, aj) { return true }
+        }
+    }
+    false
+}
+
+priv fn dominated_in_slot(actors: Set<str>, slot_set: Set<str>, claims_by_id: Map<str, Claim>) -> Set<str> {
+    let dom: Set<str> = Set.new()
+    let seen_bridge: Set<str> = Set.new()
+    let work: Vec<str> = []
+    for aid in actors.items_view() { work.push(aid.clone()) }
+    while !work.is_empty() {
+        let cur = try { work.pop()? } catch { std.NotFound => break }
+        if claims_by_id.get_view_str(cur) is .Some(c) {
+            for p in c.causes {
+                if slot_set.contains_str(p) {
+                    if dom.insert(p.clone()) && !actors.contains_str(p) && seen_bridge.insert(p.clone()) {
+                        work.push(p.clone())
+                    }
+                } else if claims_by_id.contains_str(p) && seen_bridge.insert(p.clone()) {
+                    work.push(p.clone())
+                }
+            }
+        }
+    }
+    dom
+}
+
+priv fn is_set_fact(c: Claim) -> bool { match c.payload { .Fact { cardinality, .. } => cardinality == .Set, _ => false } }
+priv fn is_retract(c: Claim) -> bool { c.payload is .Retract { .. } }
+
 pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedSpace {
+    let claims_by_id: Map<str, Claim> = Map.with_capacity(claims.len())
+    let head_seq: u64 = 0u64
+    for c in claims {
+        if c.space != space { continue }
+        if c.seq > head_seq { head_seq = c.seq }
+        put_claim_prefer(mut claims_by_id, c)
+    }
+    let slot_groups: Map<str, Vec<Claim>> = Map.new()
+    for c in move claims_by_id.values() { slot_groups.push_entry(slot_key(c.scope, c.slot), move c) }
+    let anc_e0 = compute_all_anc_e0(claims_by_id)
+    let frontiers: Map<str, SlotFrontier> = Map.new()
+    let history_by_slot: Map<str, Vec<str>> = Map.new()
+    let status_by_id: Map<str, DerivedStatus> = Map.new()
+    let conflict_by_id: Map<str, str> = Map.new()
+    let drifted_ids: Set<str> = Set.new()
+    let slot_keys = slot_groups.keys()
+    slot_keys.sort()
+
+    for sk in slot_keys {
+        let .Some(raw_list) = slot_groups.get_cloned_str(sk) else { continue }
+        raw_list.sort_by { x, y => cmp_claim_order(x, y) }
+        let hist: Vec<str> = Vec.with_capacity(raw_list.len())
+        let slot_set: Set<str> = Set.with_capacity(raw_list.len())
+        let by_hash: Map<str, Vec<str>> = Map.new()
+        let raw_slot_name = raw_list[0].slot.clone()
+        for c in raw_list {
+            hist.push(c.id.clone()); let _ = slot_set.insert(c.id.clone())
+            by_hash.push_entry(c.payload_hash.clone(), c.id.clone())
+        }
+        history_by_slot.insert(sk.clone(), move hist)
+
+        let corr_hashes: Set<str> = Set.new()
+        for ph in by_hash.keys() {
+            if by_hash.get_view_str(ph) is .Some(gids) {
+                if group_corroborated(gids.view_of(), claims_by_id, anc_e0) { let _ = corr_hashes.insert(ph.clone()) }
+            }
+        }
+        let trusted_set: Set<str> = Set.new()
+        let tent_set: Set<str> = Set.new()
+        for c in raw_list {
+            let needs_corr = match c.trust {
+                .Hypothesis => true
+                .Corroborated => match anc_e0.get_view_str(c.id) { .Some(a) => !a.is_empty(), .None => false }
+                .Verified | .Axiom => false
+            }
+            if !needs_corr || corr_hashes.contains_str(c.payload_hash) { let _ = trusted_set.insert(c.id.clone()) }
+            else { let _ = tent_set.insert(c.id.clone()) }
+        }
+        let dom_t = dominated_in_slot(trusted_set, slot_set, claims_by_id)
+        let trusted_tips: Vec<Claim> = []
+        for c in raw_list {
+            if dom_t.contains_str(c.id) { status_by_id.insert(c.id.clone(), .Historical) }
+            else if trusted_set.contains_str(c.id) { trusted_tips.push(c.clone()) }
+        }
+        if trusted_tips.is_empty() {
+            let dom_e0 = dominated_in_slot(tent_set, slot_set, claims_by_id)
+            let tent_tips: Vec<Claim> = []
+            for c in raw_list {
+                if dom_e0.contains_str(c.id) { status_by_id.insert(c.id.clone(), .Historical) }
+                else { status_by_id.insert(c.id.clone(), .Tentative); tent_tips.push(c.clone()) }
+            }
+            frontiers.insert(sk.clone(), SlotFrontier.Tentative { tips: move tent_tips })
+            continue
+        }
+        for c in raw_list {
+            if tent_set.contains_str(c.id) && !dom_t.contains_str(c.id) { status_by_id.insert(c.id.clone(), .Tentative) }
+        }
+        let all_ret = true
+        for t in trusted_tips { if !is_retract(t) { all_ret = false } }
+        if all_ret {
+            for t in trusted_tips { status_by_id.insert(t.id.clone(), .Historical) }
+            frontiers.insert(sk.clone(), .Retracted)
+            continue
+        }
+        let live_tips: Vec<Claim> = []
+        let drifted_tips: Vec<Claim> = []
+        for t in trusted_tips {
+            if !is_retract(t) && is_claim_drifted(t, reality) {
+                status_by_id.insert(t.id.clone(), .Drifted); let _ = drifted_ids.insert(t.id.clone()); drifted_tips.push(t.clone())
+            } else { live_tips.push(t.clone()) }
+        }
+        if live_tips.is_empty() { frontiers.insert(sk.clone(), SlotFrontier.Drifted { tips: move drifted_tips }); continue }
+        let live_all_ret = true
+        for t in live_tips { if !is_retract(t) { live_all_ret = false } }
+        if live_all_ret {
+            for t in live_tips { status_by_id.insert(t.id.clone(), .Historical) }
+            frontiers.insert(sk.clone(), .Retracted)
+            continue
+        }
+        let all_set = true
+        let hashes: Set<str> = Set.new()
+        let has_ret = false
+        for t in live_tips {
+            if !is_set_fact(t) { all_set = false }
+            let _ = hashes.insert(t.payload_hash.clone())
+            if is_retract(t) { has_ret = true }
+        }
+        if all_set || (hashes.len() <= 1u64 && !has_ret) {
+            for t in live_tips { status_by_id.insert(t.id.clone(), .Active) }
+            frontiers.insert(sk.clone(), SlotFrontier.Active { tips: move live_tips })
+        } else {
+            let tids: Vec<str> = Vec.with_capacity(live_tips.len())
+            for t in live_tips { tids.push(t.id.clone()) }
+            let cid = compute_conflict_id(raw_slot_name, tids.view_of())
+            for t in live_tips { status_by_id.insert(t.id.clone(), .Contested); conflict_by_id.insert(t.id.clone(), cid.clone()) }
+            frontiers.insert(sk.clone(), SlotFrontier.Contested { conflict_id: move cid, tips: move live_tips })
+        }
+    }
     FoldedSpace {
-        space: space.clone(),
-        head_seq: 0u64,
-        claims_by_id: Map.new(),
-        frontiers: Map.new(),
-        history_by_slot: Map.new(),
-        status_by_id: Map.new(),
-        conflict_by_id: Map.new(),
-        drifted_ids: Set.new(),
+        space: space.clone(), head_seq: head_seq, claims_by_id: move claims_by_id, frontiers: move frontiers,
+        history_by_slot: move history_by_slot, status_by_id: move status_by_id,
+        conflict_by_id: move conflict_by_id, drifted_ids: move drifted_ids,
     }
 }
 
 pub fn check_stale_resurrection(
-    folded: FoldedSpace,
-    scope: Scope,
-    slot: str,
-    payload_hash: str,
-    causes: [str],
-    override_stale: bool,
-) fails { CoreError } {}
-
-pub fn merge_claim_logs(a: [Claim], b: [Claim]) -> Vec<Claim> { [] }
+    folded: FoldedSpace, scope: Scope, slot: str, payload_hash: str, causes: [str], override_stale: bool,
+) fails { CoreError } {
+    if override_stale { return }
+    let sk = slot_key(scope, slot)
+    let .Some(hist) = folded.history_by_slot.get_view_str(sk) else { return }
+    let f_ids: Set<str> = Set.new()
+    let f_hashes: Set<str> = Set.new()
+    let is_set_slot = false
+    if folded.frontiers.get_view_str(sk) is .Some(fr) {
+        match fr {
+            .Active { tips } => {
+                is_set_slot = !tips.is_empty()
+                for t in tips { if !is_set_fact(t) { is_set_slot = false }; let _ = f_ids.insert(t.id.clone()); let _ = f_hashes.insert(t.payload_hash.clone()) }
+            }
+            .Contested { tips, .. } | .Tentative { tips } | .Drifted { tips } => {
+                for t in tips { let _ = f_ids.insert(t.id.clone()); let _ = f_hashes.insert(t.payload_hash.clone()) }
+            }
+            .Retracted => {
+                let cited: Set<str> = Set.new()
+                for id in hist {
+                    if folded.claims_by_id.get_view_str(id) is .Some(c) { for p in c.causes { let _ = cited.insert(p.clone()) } }
+                }
+                for id in hist { if !cited.contains_str(id) { let _ = f_ids.insert(id.clone()) } }
+            }
+        }
+    }
+    for cid in causes {
+        if folded.claims_by_id.get_view_str(cid) is .Some(p) {
+            if slot_key(p.scope, p.slot) == sk && !f_ids.contains_str(cid) {
+                fail CoreError.StaleResurrectionBlocked { slot: slot.clone() }
+            }
+        }
+    }
+    if is_set_slot || f_hashes.contains_str(payload_hash) { return }
+    for old_id in hist {
+        if folded.status_by_id.get_view_str(old_id) is .Some(st) {
+            if st == .Historical {
+                if folded.claims_by_id.get_view_str(old_id) is .Some(old) {
+                    if old.payload_hash == payload_hash && !is_retract(old) {
+                        fail CoreError.StaleResurrectionBlocked { slot: slot.clone() }
+                    }
+                }
+            }
+        }
+    }
+}

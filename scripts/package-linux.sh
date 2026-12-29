@@ -2,16 +2,22 @@
 set -euo pipefail
 cd -P "$(dirname "$0")/.."
 [[ $(uname -sm) == 'Linux x86_64' ]]
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.95.0}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-export RUSTFLAGS="--remap-path-prefix=$PWD=/norma --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-export CFLAGS="-ffile-prefix-map=$PWD=/norma"
-NORMA_DISTRIBUTION=1 cargo build --release --locked -p norma-cli
-cargo tree --color never --locked -p norma-cli --prefix none --format '{p} {l}' | sed "s| ($PWD/[^)]*)||g" > "$CARGO_TARGET_DIR/dependencies.txt"
-RUST_DOC="$(rustc --print sysroot)/share/doc/rust"
+BLOOD_BIN="${NORMA_BLOOD_BIN:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
+TARGET_DIR="${NORMA_TARGET_DIR:-$PWD/target}"
+mkdir -p "$TARGET_DIR/release"
+"$BLOOD_BIN" check --frozen
+"$BLOOD_BIN" build --release norma_cli.main -o "$TARGET_DIR/release/norma"
+python3 -B - <<'PY' > "$TARGET_DIR/dependencies.txt"
+import re
+from pathlib import Path
+lock = Path("package.lock").read_text(encoding="utf-8")
+pkgs = sorted(set(re.findall(r'(?m)^\s*name:\s*"([^"]+)"', lock)))
+print("norma_cli 2.0.0 Apache-2.0")
+for p in pkgs:
+    print(f"{p} blood-v0.0.26")
+PY
 python3 -B scripts/package_preview.py \
   --repo "$PWD" \
   --target linux-x86_64 --mcpb \
-  --binary "$CARGO_TARGET_DIR/release/norma" \
-  --dependencies "$CARGO_TARGET_DIR/dependencies.txt" \
-  --rust-doc "$RUST_DOC"
+  --binary "$TARGET_DIR/release/norma" \
+  --dependencies "$TARGET_DIR/dependencies.txt"

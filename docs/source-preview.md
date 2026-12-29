@@ -1,25 +1,22 @@
 # Norma source preview
 
-This preview lets you build Norma from source, try the [CLI](../README.md#try-the-cli) or [MCP server](mcp.md), and run synthetic evaluations on a trusted Linux machine. Start with a new, disposable store. Do not use production data.
+This preview lets you build Norma v2 (`2.0.0`, pure Blood `0.0.26`) from source, try the [CLI](../README.md#try-the-cli) or [4-tool MCP server](mcp.md), and run deterministic evaluations (`norma-eval`) on a trusted single-user machine. Start with a fresh disposable store (`mktemp -d`). Do not use production data.
 
-The workspace is at [0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4). See the [Linux and macOS preview guide](linux-preview.md) and [local verification instructions](../CONTRIBUTING.md#run-the-checks).
+The source workspace is pinned at `2.0.0` (`workspace.blood`, `package.lock`). The latest published binary preview archive is [v0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) (see the [Linux and macOS preview guide](linux-preview.md) and [local verification instructions](../CONTRIBUTING.md#run-the-checks)).
 
-Historical initial source-preview snapshot: [commit `e8264d9c`](https://github.com/veritaswiki/Norma/tree/e8264d9c5681d9637ed8cd410b0c7cf56a633bb5) · [CI for that snapshot](https://github.com/veritaswiki/Norma/actions/runs/50700335586) · [Benchmark results](../README.md#reproduce-the-results)
+Historical initial Rust source-preview snapshot: [commit `e8264d9c`](https://github.com/veritaswiki/Norma/tree/e8264d9c5681d9637ed8cd410b0c7cf56a633bb5) · [Benchmark results](../README.md#reproduce-the-results)
 
 ## What you can try
 
-- Replace a known fact by ID, then submit a conflicting observation and inspect the compiled context.
-- Keep a query within a token budget and retrieve larger items separately by handle.
-- Run the [evaluation suite](../CONTRIBUTING.md#run-the-checks) independently of the agent. The default read path and synthetic benchmark do not require a model service.
+- Record a claim, supersede it causally via `--causes`, then submit an uncaused competing claim and inspect the value-free `!CONFLICT ... => ARBITRATION_REQUIRED` marker in `NORM/2` output.
+- Project bounded KV-cached context (`64..=16384` tokens) with `known_prefix_hash` short-circuiting and retrieve oversized `@blob` / `@claim` payloads and O(1) provenance via `deref`.
+- Synchronize independent stores with CRDT `admin sync` and verify live read-only `FileDigest` / `LeaseUntilMs` anchor drift without mutating the store.
+- Run the full [verification suite](../CONTRIBUTING.md#run-the-checks) (`l0`–`l3`), including `SimFs` `sim_fs_cut_sweep()` power-loss crash verification, independently of any LLM or network service.
 
-The source includes a Cargo lockfile, built-in lookup tables and a separate evaluation harness. It ships without prebuilt binaries, benchmark datasets, a generated NLX1 lexicon or deployment automation. The workspace disables publication to the Cargo registry. Package versions do not promise a stable wire or storage format.
+The source tree uses `workspace.blood` and `package.lock` (6 locked pure Blood packages: `bitmap`, `graph`, `jsonrpc`, `regex`, `trie`, `verify`), built-in EN↔ZH concept synsets, and a separate `norma_eval` package. It ships without prebuilt binaries, external benchmark datasets, or deployment automation.
 
 ## Compatibility limits
 
-The on-disk format, CLI and MCP interfaces may change. Do not open your only copy of an existing store with this preview. Keep any backups private. File permissions do not encrypt data, and redaction can miss secrets. See [Security and privacy](../SECURITY.md).
+On-disk v2 stores use 3 files (`norma.log`, zstd `norma.snap`, `norma.blobs`) plus `norma.lock`. Legacy `0.4.x` (`NMG1`) snapshots and tampered files fail closed with `"rebuild required"`. Always test upgrades on disposable directories and keep backups private. File permissions (`0700`/`0600`) do not encrypt data, and redaction can miss novel secrets. See [Security and privacy](../SECURITY.md).
 
-The built-in tables use [versioned public data and project search rules](../THIRD_PARTY.md#sources-of-the-built-in-tables). For example, `Georgia` names the country; use `Georgia state` for the US state. `Suzhou` resolves to China without choosing a province, while `苏州` and `宿州` resolve to different provinces. The fallback does not resolve every ambiguity.
-
-The optional lexicon recognizes `cmd` as `command` and `猫` as `cat`, but does not expand `repo` to `repository`. Topic links such as allergy and asthma indicate related terms, not subtypes. Pin the same NLX1 file for indexing and retrieval. Evaluate a rebuilt pack on a separate store before switching.
-
-The [Apache-2.0 license](../LICENSE) covers Norma's source. Check the [third-party notices](../THIRD_PARTY.md) before redistributing any data or binaries.
+The [Apache-2.0 license](../LICENSE) covers Norma's source. Check [THIRD_PARTY.md](../THIRD_PARTY.md) before redistributing binaries or data.

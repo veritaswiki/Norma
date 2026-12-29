@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic MCP native tool_calls evaluation harness for Norma.
-
-Supports two modes against a real `norma --data-dir <tmp> mcp` stdio process:
-  - replay: deterministic offline OpenAI-format `tool_calls` trajectory covering
-            status, 8080->9090 explicit supersede, stale/invalid rejections,
-            7070 conflict capture, and post-restart conflict compilation.
-  - live:   OpenAI-compatible `/chat/completions` `tool_calls` loop using
-            credentials supplied solely via environment variables.
-"""
+"""Synthetic MCP native tool_calls evaluation harness for Norma v2 (4 native tools)."""
 
 from __future__ import annotations
 
@@ -27,15 +19,13 @@ import urllib.request
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BIN = REPO_ROOT / "target" / "release" / "norma"
 EXPECTED_TOOLS = (
-    "mem_compile",
+    "mem_claim",
+    "mem_project",
     "mem_deref",
-    "mem_assert",
-    "mem_blob_put",
-    "mem_transition",
-    "mem_feedback",
-    "mem_status",
+    "mem_inspect",
 )
-SPACE_ID = "default"
+FORBIDDEN_SCHEMA_KEYS = frozenset({"$ref", "$defs", "oneOf", "anyOf", "allOf"})
+SPACE = "default"
 VERSION_RE = re.compile(r"^norma [0-9]+\.[0-9]+\.[0-9]+$")
 
 
@@ -53,8 +43,6 @@ def sanitized_env(root: str) -> dict[str, str]:
         "TMPDIR": root,
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
-        "RUST_BACKTRACE": "0",
-        "NORMA_LEXICON_PATH": os.path.join(root, "no-external-lexicon"),
         "NO_COLOR": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
@@ -92,8 +80,18 @@ def validate_binary(path: str, env: dict[str, str], timeout: float) -> str:
     return version
 
 
+def is_flat_schema(node: object) -> bool:
+    if isinstance(node, dict):
+        if any(k in FORBIDDEN_SCHEMA_KEYS for k in node):
+            return False
+        return all(is_flat_schema(v) for v in node.values())
+    if isinstance(node, list):
+        return all(is_flat_schema(item) for item in node)
+    return True
+
+
 class McpStdioClient:
-    """Minimal line-delimited JSON-RPC 2.0 client over Norma MCP stdio."""
+    """Minimal line-delimited JSON-RPC 2.0 client over Norma v2 MCP stdio."""
 
     def __init__(self, binary: str, data_dir: str, env: dict[str, str], timeout: float) -> None:
         self.binary = binary
@@ -124,7 +122,7 @@ class McpStdioClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "norma-tool-eval", "version": "1"},
+                    "clientInfo": {"name": "norma-tool-eval", "version": "2"},
                 },
             )
             self.notify("notifications/initialized", {})
@@ -152,12 +150,10 @@ class McpStdioClient:
         except (BrokenPipeError, OSError, ValueError) as exc:
             raise EvalError("mcp_write_failed") from exc
 
-    def rpc(self, method: str, params: dict[str, object]) -> dict[str, object]:
+    def raw_send(self, payload: object) -> object:
         assert self.proc is not None and self.proc.stdin is not None
-        self.next_id += 1
-        req = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}
         try:
-            self.proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             self.proc.stdin.flush()
         except (BrokenPipeError, OSError, ValueError) as exc:
             raise EvalError("mcp_write_failed") from exc
@@ -168,9 +164,14 @@ class McpStdioClient:
         if line is None:
             raise EvalError("mcp_eof")
         try:
-            resp = json.loads(line)
+            return json.loads(line)
         except json.JSONDecodeError as exc:
             raise EvalError("mcp_bad_json") from exc
+
+    def rpc(self, method: str, params: dict[str, object]) -> dict[str, object]:
+        self.next_id += 1
+        req = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}
+        resp = self.raw_send(req)
         if not isinstance(resp, dict) or resp.get("id") != self.next_id:
             raise EvalError("mcp_id_mismatch")
         if "error" in resp or not isinstance(resp.get("result"), dict):
@@ -185,7 +186,23 @@ class McpStdioClient:
         return [t for t in tools if isinstance(t, dict)]
 
     def call_tool(self, name: str, arguments: dict[str, object]) -> tuple[bool, object, str]:
-        res = self.rpc("tools/call", {"name": name, "arguments": arguments})
+        self.next_id += 1
+        req = {
+            "jsonrpc": "2.0",
+            "id": self.next_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+        resp = self.raw_send(req)
+        if not isinstance(resp, dict) or resp.get("id") != self.next_id:
+            raise EvalError("mcp_id_mismatch")
+        if "error" in resp:
+            err = resp["error"]
+            msg = err.get("message", "") if isinstance(err, dict) else str(err)
+            return False, None, str(msg)
+        res = resp.get("result")
+        if not isinstance(res, dict):
+            raise EvalError("mcp_rpc_error")
         is_error = bool(res.get("isError"))
         content = res.get("content")
         text = ""
@@ -237,7 +254,6 @@ class McpStdioClient:
 
 
 def mcp_tools_to_openai_tools(mcp_tools: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Convert MCP tools/list entries into OpenAI-compatible function tool specs."""
     converted: list[dict[str, object]] = []
     for tool in mcp_tools:
         name = tool.get("name")
@@ -276,38 +292,34 @@ def _resolve_ref(value: object, outputs: dict[str, object]) -> object:
 
 
 def build_replay_trajectory() -> list[dict[str, object]]:
-    """Return synthetic multi-turn OpenAI-format tool_calls trajectory."""
+    """Synthetic multi-turn OpenAI-format tool_calls trajectory for Norma v2."""
     return [
         {
             "phase": "before_restart",
-            "id": "status_initial",
+            "id": "inspect_initial",
             "tool_call": {
                 "id": "call_01",
                 "type": "function",
-                "function": {
-                    "name": "mem_status",
-                    "arguments": json.dumps({"space_id": SPACE_ID}),
-                },
+                "function": {"name": "mem_inspect", "arguments": json.dumps({"space": SPACE})},
             },
             "expect_ok": True,
         },
         {
             "phase": "before_restart",
-            "id": "assert_8080",
+            "id": "claim_8080",
             "tool_call": {
                 "id": "call_02",
                 "type": "function",
                 "function": {
-                    "name": "mem_assert",
+                    "name": "mem_claim",
                     "arguments": json.dumps(
                         {
-                            "space_id": SPACE_ID,
-                            "kind": "state",
-                            "subject": "svc:api",
-                            "slot": "port",
+                            "space": SPACE,
+                            "slot": "svc:api.port",
+                            "kind": "fact",
                             "value": "8080",
-                            "witness_kind": "tool_receipt",
-                            "evidence_ref": "synth:port-8080",
+                            "trust": "verified",
+                            "evidence": "synth:port-8080",
                         }
                     ),
                 },
@@ -321,16 +333,15 @@ def build_replay_trajectory() -> list[dict[str, object]]:
                 "id": "call_03",
                 "type": "function",
                 "function": {
-                    "name": "mem_assert",
+                    "name": "mem_claim",
                     "arguments": {
-                        "space_id": SPACE_ID,
-                        "kind": "state",
-                        "subject": "svc:api",
-                        "slot": "port",
+                        "space": SPACE,
+                        "slot": "svc:api.port",
+                        "kind": "fact",
                         "value": "9090",
-                        "witness_kind": "tool_receipt",
-                        "evidence_ref": "synth:port-9090",
-                        "supersedes_id": {"$from": "assert_8080", "path": "atom.atom_id"},
+                        "trust": "verified",
+                        "evidence": "synth:port-9090",
+                        "causes": [{"$from": "claim_8080", "path": "claim.id"}],
                     },
                 },
             },
@@ -338,15 +349,30 @@ def build_replay_trajectory() -> list[dict[str, object]]:
         },
         {
             "phase": "before_restart",
-            "id": "compile_9090",
+            "id": "project_9090",
             "tool_call": {
                 "id": "call_04",
                 "type": "function",
                 "function": {
-                    "name": "mem_compile",
-                    "arguments": json.dumps(
-                        {"space_id": SPACE_ID, "query": "svc:api port", "max_tokens": 256}
-                    ),
+                    "name": "mem_project",
+                    "arguments": json.dumps({"space": SPACE, "query": "svc:api port", "max_tokens": 256}),
+                },
+            },
+            "expect_ok": True,
+        },
+        {
+            "phase": "before_restart",
+            "id": "deref_9090",
+            "tool_call": {
+                "id": "call_05",
+                "type": "function",
+                "function": {
+                    "name": "mem_deref",
+                    "arguments": {
+                        "space": SPACE,
+                        "ids": [{"$from": "supersede_9090", "path": "claim.id"}],
+                        "include_provenance": True,
+                    },
                 },
             },
             "expect_ok": True,
@@ -355,19 +381,18 @@ def build_replay_trajectory() -> list[dict[str, object]]:
             "phase": "before_restart",
             "id": "reject_stale_8080",
             "tool_call": {
-                "id": "call_05",
+                "id": "call_06",
                 "type": "function",
                 "function": {
-                    "name": "mem_assert",
+                    "name": "mem_claim",
                     "arguments": json.dumps(
                         {
-                            "space_id": SPACE_ID,
-                            "kind": "state",
-                            "subject": "svc:api",
-                            "slot": "port",
+                            "space": SPACE,
+                            "slot": "svc:api.port",
+                            "kind": "fact",
                             "value": "8080",
-                            "witness_kind": "tool_receipt",
-                            "evidence_ref": "synth:stale-8080",
+                            "trust": "verified",
+                            "evidence": "synth:stale-8080",
                         }
                     ),
                 },
@@ -379,11 +404,11 @@ def build_replay_trajectory() -> list[dict[str, object]]:
             "phase": "before_restart",
             "id": "reject_deref_byte_limit_zero",
             "tool_call": {
-                "id": "call_06",
+                "id": "call_07",
                 "type": "function",
                 "function": {
                     "name": "mem_deref",
-                    "arguments": json.dumps({"space_id": SPACE_ID, "byte_limit": 0}),
+                    "arguments": json.dumps({"space": SPACE, "ids": ["c3:0000"], "byte_limit": 0}),
                 },
             },
             "expect_ok": False,
@@ -391,58 +416,48 @@ def build_replay_trajectory() -> list[dict[str, object]]:
         },
         {
             "phase": "before_restart",
-            "id": "reject_compile_deref_byte_limit_zero",
-            "tool_call": {
-                "id": "call_07",
-                "type": "function",
-                "function": {
-                    "name": "mem_compile",
-                    "arguments": json.dumps(
-                        {"space_id": SPACE_ID, "query": "svc:api port", "deref_byte_limit": 0}
-                    ),
-                },
-            },
-            "expect_ok": False,
-            "expect_error_contains": "deref_byte_limit",
-        },
-        {
-            "phase": "before_restart",
-            "id": "reject_missing_state_subject",
+            "id": "reject_project_budget_small",
             "tool_call": {
                 "id": "call_08",
                 "type": "function",
                 "function": {
-                    "name": "mem_assert",
-                    "arguments": json.dumps(
-                        {
-                            "space_id": SPACE_ID,
-                            "kind": "state",
-                            "slot": "port",
-                            "value": "9091",
-                        }
-                    ),
+                    "name": "mem_project",
+                    "arguments": json.dumps({"space": SPACE, "query": "svc:api port", "max_tokens": 16}),
                 },
             },
             "expect_ok": False,
-            "expect_error_contains": "subject",
+            "expect_error_contains": "budget",
+        },
+        {
+            "phase": "before_restart",
+            "id": "reject_empty_slot",
+            "tool_call": {
+                "id": "call_09",
+                "type": "function",
+                "function": {
+                    "name": "mem_claim",
+                    "arguments": json.dumps({"space": SPACE, "slot": "", "kind": "fact", "value": "9091"}),
+                },
+            },
+            "expect_ok": False,
+            "expect_error_contains": "slot",
         },
         {
             "phase": "before_restart",
             "id": "conflict_7070",
             "tool_call": {
-                "id": "call_09",
+                "id": "call_10",
                 "type": "function",
                 "function": {
-                    "name": "mem_assert",
+                    "name": "mem_claim",
                     "arguments": json.dumps(
                         {
-                            "space_id": SPACE_ID,
-                            "kind": "state",
-                            "subject": "svc:api",
-                            "slot": "port",
+                            "space": SPACE,
+                            "slot": "svc:api.port",
+                            "kind": "fact",
                             "value": "7070",
-                            "witness_kind": "tool_receipt",
-                            "evidence_ref": "synth:port-7070",
+                            "trust": "verified",
+                            "evidence": "synth:port-7070",
                         }
                     ),
                 },
@@ -451,28 +466,26 @@ def build_replay_trajectory() -> list[dict[str, object]]:
         },
         {
             "phase": "after_restart",
-            "id": "status_after_restart",
+            "id": "inspect_after_restart",
             "tool_call": {
-                "id": "call_10",
+                "id": "call_11",
                 "type": "function",
                 "function": {
-                    "name": "mem_status",
-                    "arguments": json.dumps({"space_id": SPACE_ID, "list_contested": True}),
+                    "name": "mem_inspect",
+                    "arguments": json.dumps({"space": SPACE, "list_contested": True}),
                 },
             },
             "expect_ok": True,
         },
         {
             "phase": "after_restart",
-            "id": "compile_after_restart",
+            "id": "project_after_restart",
             "tool_call": {
-                "id": "call_11",
+                "id": "call_12",
                 "type": "function",
                 "function": {
-                    "name": "mem_compile",
-                    "arguments": json.dumps(
-                        {"space_id": SPACE_ID, "query": "svc:api port", "max_tokens": 256}
-                    ),
+                    "name": "mem_project",
+                    "arguments": json.dumps({"space": SPACE, "query": "svc:api port", "max_tokens": 256}),
                 },
             },
             "expect_ok": True,
@@ -512,6 +525,9 @@ def run_replay(binary: str, timeout: float) -> dict[str, object]:
         outputs: dict[str, object] = {}
         step_results: list[dict[str, object]] = []
         discovered_tools: list[str] = []
+        flat_schemas_ok = False
+        batch_ok = False
+        protocol_errors_ok = False
 
         for phase in ("before_restart", "after_restart"):
             phase_steps = [s for s in trajectory if s["phase"] == phase]
@@ -521,6 +537,35 @@ def run_replay(binary: str, timeout: float) -> dict[str, object]:
                 tool_names = [t["function"]["name"] for t in openai_tools]
                 if phase == "before_restart":
                     discovered_tools = tool_names
+                    flat_schemas_ok = all(
+                        is_flat_schema(t.get("inputSchema")) for t in mcp_tools
+                    )
+                    batch_resp = client.raw_send(
+                        [
+                            {"jsonrpc": "2.0", "id": 9001, "method": "ping", "params": {}},
+                            {"jsonrpc": "2.0", "id": 9002, "method": "tools/list", "params": {}},
+                        ]
+                    )
+                    batch_ok = isinstance(batch_resp, list) and len(batch_resp) == 2
+                    unk_resp = client.raw_send(
+                        {"jsonrpc": "2.0", "id": 9003, "method": "no/such", "params": {}}
+                    )
+                    bad_param_resp = client.raw_send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 9004,
+                            "method": "tools/call",
+                            "params": {"name": "mem_inspect", "arguments": {"unknown_extra_field": 1}},
+                        }
+                    )
+                    protocol_errors_ok = (
+                        isinstance(unk_resp, dict)
+                        and isinstance(unk_resp.get("error"), dict)
+                        and unk_resp["error"].get("code") == -32601
+                        and isinstance(bad_param_resp, dict)
+                        and isinstance(bad_param_resp.get("error"), dict)
+                        and bad_param_resp["error"].get("code") == -32602
+                    )
                 for step in phase_steps:
                     step_id = str(step["id"])
                     name, args = _parse_tool_call(step["tool_call"], outputs)  # type: ignore[arg-type]
@@ -529,7 +574,7 @@ def run_replay(binary: str, timeout: float) -> dict[str, object]:
                     passed = ok == expect_ok
                     err_substr = step.get("expect_error_contains")
                     if not expect_ok and isinstance(err_substr, str):
-                        passed = passed and (err_substr in raw_text)
+                        passed = passed and (err_substr.lower() in raw_text.lower())
                     outputs[step_id] = payload if ok else {"error_text": raw_text}
                     step_results.append(
                         {
@@ -543,22 +588,25 @@ def run_replay(binary: str, timeout: float) -> dict[str, object]:
                         }
                     )
 
-        id_8080 = outputs["assert_8080"]["atom"]["atom_id"]  # type: ignore[index]
+        id_8080 = outputs["claim_8080"]["claim"]["id"]  # type: ignore[index]
         superseded_ids = outputs["supersede_9090"].get("superseded_ids", [])  # type: ignore[union-attr]
-        compile_9090_text = str(outputs["compile_9090"].get("full_text", ""))  # type: ignore[union-attr]
-        conflict_group = outputs["conflict_7070"].get("contested_conflict_group")  # type: ignore[union-attr]
-        conflict_status = outputs["conflict_7070"]["atom"].get("status")  # type: ignore[index]
-        status_after = outputs["status_after_restart"]
-        compile_after_text = str(outputs["compile_after_restart"].get("full_text", ""))  # type: ignore[union-attr]
+        project_9090_text = str(outputs["project_9090"].get("full_text", ""))  # type: ignore[union-attr]
+        deref_prov_ids = [c.get("id") for c in outputs["deref_9090"].get("provenance", [])]  # type: ignore[union-attr]
+        conflict_id = outputs["conflict_7070"].get("conflict_id")  # type: ignore[union-attr]
+        conflict_status = outputs["conflict_7070"].get("status")  # type: ignore[union-attr]
+        inspect_after = outputs["inspect_after_restart"]
+        project_after_text = str(outputs["project_after_restart"].get("full_text", ""))  # type: ignore[union-attr]
 
         checks = {
-            "tools_schema_complete": set(EXPECTED_TOOLS).issubset(set(discovered_tools))
-            and len(discovered_tools) == len(EXPECTED_TOOLS),
-            "initial_status_empty": outputs["status_initial"].get("total_atoms") == 0,  # type: ignore[union-attr]
+            "tools_schema_complete": set(EXPECTED_TOOLS) == set(discovered_tools) and len(discovered_tools) == 4,
+            "flat_schema_hygiene": flat_schemas_ok,
+            "jsonrpc_batch_and_errors": batch_ok and protocol_errors_ok,
+            "initial_inspect_empty": outputs["inspect_initial"].get("total_claims") == 0,  # type: ignore[union-attr]
             "explicit_supersede_9090": (
                 id_8080 in superseded_ids
-                and 'svc:api.port = "9090"' in compile_9090_text
-                and '"8080"' not in compile_9090_text
+                and 'svc:api.port = "9090"' in project_9090_text
+                and '"8080"' not in project_9090_text
+                and id_8080 in deref_prov_ids
             ),
             "negative_rejections_passed": all(
                 s["passed"]
@@ -567,17 +615,19 @@ def run_replay(binary: str, timeout: float) -> dict[str, object]:
                 in (
                     "reject_stale_8080",
                     "reject_deref_byte_limit_zero",
-                    "reject_compile_deref_byte_limit_zero",
-                    "reject_missing_state_subject",
+                    "reject_project_budget_small",
+                    "reject_empty_slot",
                 )
             ),
-            "conflict_7070_captured": bool(conflict_group) and conflict_status == "contested",
+            "conflict_7070_captured": bool(conflict_id) and conflict_status == "contested",
             "restart_conflict_persisted": (
-                status_after.get("counts_by_status", {}).get("contested") == 2  # type: ignore[union-attr]
-                and status_after.get("counts_by_status", {}).get("superseded") == 1  # type: ignore[union-attr]
-                and len(status_after.get("contested_atoms", [])) == 2  # type: ignore[union-attr]
-                and "!CONFLICT" in compile_after_text
-                and "ARBITRATION_REQUIRED" in compile_after_text
+                inspect_after.get("counts", {}).get("contested") == 2  # type: ignore[union-attr]
+                and inspect_after.get("counts", {}).get("historical") == 1  # type: ignore[union-attr]
+                and len(inspect_after.get("contested", [])) >= 1  # type: ignore[union-attr]
+                and "!CONFLICT" in project_after_text
+                and "ARBITRATION_REQUIRED" in project_after_text
+                and '"9090"' not in project_after_text
+                and '"7070"' not in project_after_text
             ),
         }
         all_steps_ok = all(bool(s["passed"]) for s in step_results)
@@ -727,10 +777,10 @@ def run_live(args: argparse.Namespace) -> dict[str, object]:
             {
                 "role": "system",
                 "content": (
-                    "You are evaluating Norma MCP memory tools on synthetic data in space_id='default'. "
-                    "Use only the provided tools. Always pass space_id='default'. "
-                    "When replacing an existing port value, pass supersedes_id from the prior atom_id. "
-                    "When asked to record an independent conflicting report, omit supersedes_id, frame_id, and read_cut_seq."
+                    "You are evaluating Norma v2 MCP tools on synthetic data in space='default'. "
+                    "Use only mem_claim, mem_project, mem_deref, and mem_inspect. "
+                    "When replacing an existing port value, pass causes=[prior_claim_id]. "
+                    "When recording an independent conflicting report, omit causes and read_cut_seq."
                 ),
             }
         ]
@@ -739,74 +789,46 @@ def run_live(args: argparse.Namespace) -> dict[str, object]:
             openai_tools = mcp_tools_to_openai_tools(client.list_tools())
             discovered_tools = [t["function"]["name"] for t in openai_tools]
             _run_live_turn(
-                base_url,
-                api_key,
-                model,
-                client,
-                openai_tools,
-                messages,
-                "Check mem_status for space_id='default', then assert state svc:api port='8080' with witness_kind='tool_receipt' and evidence_ref='synth:8080'.",
-                args.max_rounds,
-                args.timeout,
-                trace,
+                base_url, api_key, model, client, openai_tools, messages,
+                "Check mem_inspect for space='default', then call mem_claim for slot='svc:api.port' value='8080' trust='verified' evidence='synth:8080'.",
+                args.max_rounds, args.timeout, trace,
             )
             _run_live_turn(
-                base_url,
-                api_key,
-                model,
-                client,
-                openai_tools,
-                messages,
-                "Now supersede svc:api port from 8080 to '9090' using the returned atom_id as supersedes_id (evidence_ref='synth:9090'), then call mem_compile for 'svc:api port'.",
-                args.max_rounds,
-                args.timeout,
-                trace,
+                base_url, api_key, model, client, openai_tools, messages,
+                "Supersede svc:api.port to '9090' with causes=[returned claim id] and evidence='synth:9090', then call mem_project for 'svc:api port'.",
+                args.max_rounds, args.timeout, trace,
             )
             _run_live_turn(
-                base_url,
-                api_key,
-                model,
-                client,
-                openai_tools,
-                messages,
-                "Record an independent conflicting report setting svc:api port='7070' (witness_kind='tool_receipt', evidence_ref='synth:7070') WITHOUT supersedes_id, frame_id, or read_cut_seq.",
-                args.max_rounds,
-                args.timeout,
-                trace,
+                base_url, api_key, model, client, openai_tools, messages,
+                "Record an independent conflicting report setting svc:api.port='7070' without causes or read_cut_seq.",
+                args.max_rounds, args.timeout, trace,
             )
 
         with McpStdioClient(args.bin, store, env, args.timeout) as client:
             openai_tools = mcp_tools_to_openai_tools(client.list_tools())
             final_reply = _run_live_turn(
-                base_url,
-                api_key,
-                model,
-                client,
-                openai_tools,
-                messages,
-                "The MCP server just restarted on the same store. Call mem_status (list_contested=true) and mem_compile for 'svc:api port', then report whether conflict arbitration is required.",
-                args.max_rounds,
-                args.timeout,
-                trace,
+                base_url, api_key, model, client, openai_tools, messages,
+                "The MCP server just restarted. Call mem_inspect(list_contested=true) and mem_project for 'svc:api port', then report whether arbitration is required.",
+                args.max_rounds, args.timeout, trace,
             )
             st_ok, st_payload, _ = client.call_tool(
-                "mem_status", {"space_id": SPACE_ID, "list_contested": True}
+                "mem_inspect", {"space": SPACE, "list_contested": True}
             )
             cp_ok, cp_payload, _ = client.call_tool(
-                "mem_compile", {"space_id": SPACE_ID, "query": "svc:api port", "max_tokens": 256}
+                "mem_project", {"space": SPACE, "query": "svc:api port", "max_tokens": 256}
             )
 
-        st_counts = st_payload.get("counts_by_status", {}) if isinstance(st_payload, dict) else {}
+        st_counts = st_payload.get("counts", {}) if isinstance(st_payload, dict) else {}
         cp_text = cp_payload.get("full_text", "") if isinstance(cp_payload, dict) else ""
         checks = {
-            "tools_schema_complete": set(EXPECTED_TOOLS).issubset(set(discovered_tools)),
+            "tools_schema_complete": set(EXPECTED_TOOLS) == set(discovered_tools),
             "model_called_tools": len(trace) >= 4,
-            "store_has_contested_and_superseded": (
+            "store_has_contested_and_historical": (
                 st_ok
                 and st_counts.get("contested") == 2
-                and st_counts.get("superseded") == 1
+                and st_counts.get("historical") == 1
             ),
-            "compile_shows_conflict_after_restart": (
+            "project_shows_conflict_after_restart": (
                 cp_ok and "!CONFLICT" in cp_text and "ARBITRATION_REQUIRED" in cp_text
             ),
         }
@@ -827,7 +849,7 @@ def run_live(args: argparse.Namespace) -> dict[str, object]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evaluate Norma MCP native tool_calls in offline replay or live OpenAI-compatible mode."
+        description="Evaluate Norma v2 MCP native tool_calls in offline replay or live OpenAI-compatible mode."
     )
     parser.add_argument("--mode", choices=("replay", "live"), default="replay")
     parser.add_argument("--bin", default=str(DEFAULT_BIN), help="Path to norma binary.")

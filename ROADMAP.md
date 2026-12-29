@@ -1,22 +1,20 @@
-# Norma roadmap
+# Norma Roadmap
 
-The [source preview](docs/source-preview.md) already lets agents replace facts, flag conflicts and compile local context. The next questions concern how reliably those behaviors hold across clients, restarts and different inputs. These are proposed priorities, with no scheduled release dates.
+Norma v2 (pure Blood `0.0.26`) collapses the engine into a 5-package **Causal Merkle-DAG** (`State = fold(Log)`) with zero `unsafe`, zero FFI, compiler-enforced capabilities, 4 flat-schema native MCP tools, 5 orthogonal CLI verbs, hybrid EN/ZH concept + trigram + graph retrieval, CRDT multi-agent log sync, and exhaustive `SimFs` `sim_fs_cut_sweep()` power-loss crash verification.
 
-## Next milestones after 0.4.4
+## Post-2.0.0 Priorities
 
 [中文开发计划与验收标准](docs/development-plan.zh-CN.md)
 
-1. **Client consistency.** Exercise the same stale read, supersession and restart through the CLI and MCP. Test the active value and conflict group, including the expired frame case. Document a verified recovery sequence.
-2. **Upgrade safety.** Extend the synthetic 0.4.2 storage matrix with a 0.4.4 snapshot. Test both Linux I/O backends and read-only attachment. Repeat G08 on an idle host and report each latency and memory result, including any misses. Record reproducible Linux and Apple Silicon release checks separately.
-3. **Retrieval quality.** Separate missing evidence, ranking errors and budget truncation in preference and multi-session examples. Compare paired English and Chinese queries with and without the optional lexicon. Keep the frozen 0.4.3 scores as a historical reference.
+1. **Multi-platform v2 binary previews & MCPB release.** Cut signed Linux x86-64 and macOS Apple Silicon `.pyz` archives and a 4-tool `.mcpb` native bundle for `v2.0.0`, verifying deterministic clean rebuilds and updating `packaging/mcp-registry/server.json`, `packaging/mcpb/manifest.json`, `site/public/index.html`, and release guides together.
+2. **Public QA & long-context re-benchmarking.** Re-run Phase 1 (`PrecisionMemBench`, `recall-eval`, `LegalBench-RAG`) and Phase 2 (`LongMemEval-S`, `PersonaMem 32k`) against Norma v2's `NORM/2` active truth table and concept/trigram/graph matcher while preserving the frozen `v0.4.3` scores as historical baseline.
+3. **Encrypted peer CRDT transport (opt-in tooling outside core).** Keep `norma_core` (`caps: []`) and `norma_store` (`[.Fs, .Clock]`) strictly network-free while enabling optional offline/file-sync workflows over `norma admin export` / `norma admin sync` across multi-agent sessions.
+4. **Expanded domain concept synsets & corpus stress testing.** Measure paraphrase and cross-lingual recall across additional engineering domains (observability, networking, frontend, data engineering) with zero external model dependencies and zero distractor false positives.
 
-## Existing work and acceptance criteria
+## Completed in v2.0.0
 
-| Priority | What would count as progress |
-| --- | --- |
-| Make client updates easier to verify | Publish matching CLI and MCP examples for a stale read, a process restart and a confirmed replacement. Check the conflict group and final active value in each case. |
-| Document storage compatibility | Test a disposable snapshot against each proposed format change. Record which versions can reopen it and when a rebuild is required. *(In progress: a frozen synthetic `v0.4.2` snapshot and compatibility suite in `crates/norma-store/tests/storage_compat_v042.rs` now verify lossless read-only/read-write reopen plus explicit rebuild-required errors on tampered magic/version or truncated tails; future format revisions remain to be appended.)* |
-| Make evaluation easier to compare | Report correctness separately from timing, record the toolchain and machine for timed runs, and identify tests that need optional data. *(In progress: `norma-eval` JSON scorecards and truth-decay reports now emit separate `correctness`, `timing`, and `environment` groups alongside top-level compatibility fields, and annotate optional lexicon pack dependencies per check.)* |
-| Improve multilingual lookup | Add paired queries for ambiguous place names and abbreviations. Compare built-in and optional lexicon results without redistributing restricted inputs. |
+- **Causal Merkle-DAG kernel (`norma_core`, `caps: []`):** Replaced 0.4.4's mutable multi-tier state machine with content-addressed `Claim` nodes, pure `fold_space`, algebraic `Contested` forks, Git-merge arbitration, `Anc_E0` disjoint-session anti-laundering, stale-resurrection blocking, and CRDT `merge_claim_logs`.
+- **Self-healing reality anchors & minimal storage (`norma_store`, `[.Fs, .Clock]`):** Collapsed `norma-engine` + `norma-store` into 3 on-disk files (`norma.log`, zstd `norma.snap`, `norma.blobs`) with `ReadOnlyFs` zero-mutation enforcement, O(1) provenance deref, live `FileDigest` / `LeaseUntilMs` drift checks, and `SimFs` exhaustive crash-edge verification.
+- **Lean 4-tool MCP & 5-verb CLI (`norma_mcp`, `norma_cli`):** Replaced 17 CLI subcommands and 7–9 overlapping MCP tools with `claim`/`project`/`deref`/`inspect`/`admin` + `mcp` and 4 flat Draft 2020-12 JSON Schema MCP tools.
 
-If you can reproduce a case that falls outside the [current benchmark](README.md#reproduce-the-results), share a minimal synthetic example using the [contribution guide](CONTRIBUTING.md#report-a-problem).
+If you can reproduce an issue outside the current suites, open a minimal synthetic repro following [CONTRIBUTING.md](CONTRIBUTING.md#report-a-problem).

@@ -1,11 +1,431 @@
 namespace norma_core
 
-pub fn tokenize_terms(text: str) -> Vec<str> { [] }
+pub const CONCEPT_SYNSET_COUNT: u64 = 160u64
 
-pub fn extract_concepts(text: str) -> Vec<u16> { [] }
+pub fn concept_count() -> u64 { CONCEPT_SYNSET_COUNT }
 
-pub fn extract_trigrams(text: str) -> Vec<u32> { [] }
+priv fn is_cjk_scalar(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x3040u32 && cp <= 0x30FFu32) || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+}
 
-pub fn concept_count() -> u64 { 0u64 }
+priv fn stem_en(tok: str) -> str {
+    let n = tok.len()
+    if n < 4u64 { return tok.clone() }
+    match tok {
+        "kept" => return "keep", "sent" => return "send", "thrown" | "threw" => return "throw",
+        "ran" => return "run", "gave" | "given" => return "give", "goes" | "went" => return "go",
+        "built" => return "build", "written" | "wrote" => return "write", "broken" | "broke" => return "break",
+        "frozen" => return "freeze", "lost" => return "lose", "paid" => return "pay", _ => {}
+    }
+    if n >= 5u64 && tok.ends_with("ies") { let out = tok[0..(n - 3u64)].clone(); out.push("y"); return out }
+    if n >= 6u64 && tok.ends_with("ing") {
+        let base = tok[0..(n - 3u64)].clone(); let bn = base.len()
+        return if bn >= 3u64 && std.text.byte(base, bn - 1u64) == std.text.byte(base, bn - 2u64) { base[0..(bn - 1u64)].clone() } else { base }
+    }
+    if n >= 5u64 && tok.ends_with("ed") {
+        let base = tok[0..(n - 2u64)].clone(); let bn = base.len()
+        return if bn >= 3u64 && std.text.byte(base, bn - 1u64) == std.text.byte(base, bn - 2u64) { base[0..(bn - 1u64)].clone() } else { base }
+    }
+    if n >= 5u64 && (tok.ends_with("ches") || tok.ends_with("shes") || tok.ends_with("xes") || tok.ends_with("zes") || tok.ends_with("ses")) {
+        return tok[0..(n - 2u64)].clone()
+    }
+    if tok.ends_with("s") && !tok.ends_with("ss") && !tok.ends_with("us") && !tok.ends_with("is") { return tok[0..(n - 1u64)].clone() }
+    tok.clone()
+}
 
-pub fn parse_iso_date_ms(raw: str) -> i64 fails { CoreError } { 0i64 }
+priv fn push_tok(mut out: Vec<str>, mut seen: Set<str>, tok: str) {
+    if tok.is_empty() { return }
+    if seen.insert(tok.clone()) { out.push(tok.clone()) }
+    let st = stem_en(tok)
+    if st != tok && st.len() >= 3u64 && seen.insert(st.clone()) { out.push(move st) }
+}
+
+priv fn push_ascii_word(text: str, lo: u64, hi: u64, mut out: Vec<str>, mut seen: Set<str>) {
+    if hi <= lo { return }
+    let bs = std.bytes.of_str(text)
+    let full = std.text.ascii_lower_str(text[lo..hi].clone())
+    if full.len() >= 2u64 || std.text.is_ascii_digit(bs[lo]) { push_tok(mut out, mut seen, full) }
+    let seg = lo
+    for i in (lo + 1u64)..hi {
+        let prev = bs[i - 1u64]; let cur = bs[i]
+        let split = (std.text.is_ascii_lower(prev) && std.text.is_ascii_upper(cur))
+            || (i + 1u64 < hi && std.text.is_ascii_upper(prev) && std.text.is_ascii_upper(cur) && std.text.is_ascii_lower(bs[i + 1u64]))
+        if split {
+            if i - seg >= 2u64 { push_tok(mut out, mut seen, std.text.ascii_lower_str(text[seg..i].clone())) }
+            seg = i
+        }
+    }
+    if seg > lo && hi - seg >= 2u64 { push_tok(mut out, mut seen, std.text.ascii_lower_str(text[seg..hi].clone())) }
+}
+
+priv fn emit_cjk_ngrams(cps: [std.text.Char], mut out: Vec<str>, mut seen: Set<str>) {
+    let n = cps.len()
+    for i in 0u64..n {
+        let b1 = std.text.Builder.with_capacity(4u64); b1.push_char(cps[i]); let u = b1.finish()
+        if seen.insert(u.clone()) { out.push(move u) }
+        if i + 1u64 < n {
+            let b2 = std.text.Builder.with_capacity(8u64); b2.push_char(cps[i]); b2.push_char(cps[i + 1u64]); let s = b2.finish()
+            if seen.insert(s.clone()) { out.push(move s) }
+        }
+        if i + 2u64 < n {
+            let b3 = std.text.Builder.with_capacity(12u64); b3.push_char(cps[i]); b3.push_char(cps[i + 1u64]); b3.push_char(cps[i + 2u64]); let s = b3.finish()
+            if seen.insert(s.clone()) { out.push(move s) }
+        }
+    }
+}
+
+pub fn tokenize_terms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let bs = std.bytes.of_str(text)
+    let i: u64 = 0u64
+    let cjk: Vec<std.text.Char> = []
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 0x80u8 {
+            if !cjk.is_empty() { emit_cjk_ngrams(cjk.view_of(), mut out, mut seen); cjk.clear() }
+            if std.text.is_ascii_alnum(b) {
+                let lo = i
+                while i < bs.len() && std.text.is_ascii_alnum(bs[i]) { i += 1u64 }
+                push_ascii_word(text, lo, i, mut out, mut seen)
+            } else { i += 1u64 }
+        } else {
+            let dec = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => { i += 1u64; continue } }
+            i += dec.len
+            if is_cjk_scalar(dec.c) { cjk.push(dec.c) }
+            else if !cjk.is_empty() { emit_cjk_ngrams(cjk.view_of(), mut out, mut seen); cjk.clear() }
+        }
+    }
+    if !cjk.is_empty() { emit_cjk_ngrams(cjk.view_of(), mut out, mut seen) }
+    out
+}
+
+priv fn match_concept_tok(w: str, mut out: Vec<u16>) {
+    match w {
+        "gateway" | "ingress" | "edge" | "proxy" | "router" | "envoy" | "nginx" | "网关" | "入口" | "代理" => out.push(1u16)
+        "timeout" | "deadline" | "hang" | "abort" | "wait" | "超时" | "时限" | "等待" => out.push(2u16)
+        "port" | "listen" | "bind" | "socket" | "端口" | "监听" => out.push(3u16)
+        "host" | "hostname" | "domain" | "fqdn" | "address" | "addr" | "主机" | "域名" | "地址" => out.push(4u16)
+        "endpoint" | "url" | "uri" | "route" | "api" | "rest" | "接口" | "端点" | "路由" => out.push(5u16)
+        "dns" | "resolver" | "nameserver" | "cname" | "解析" => out.push(6u16)
+        "tls" | "ssl" | "https" | "cert" | "certificate" | "cipher" | "x509" | "证书" | "加密" => out.push(7u16)
+        "lb" | "balancer" | "upstream" | "backend" | "负载" | "上游" | "后端" => out.push(8u16)
+        "firewall" | "acl" | "allowlist" | "blocklist" | "cidr" | "whitelist" | "防火" | "白名" | "黑名" => out.push(9u16)
+        "vpc" | "subnet" | "network" | "mesh" | "tunnel" | "vpn" | "网络" | "子网" | "隧道" => out.push(10u16)
+        "region" | "zone" | "datacenter" | "dc" | "site" | "geo" | "location" | "locat" | "located" | "az" | "区域" | "地区" | "机房" | "位置" | "可用区" => out.push(11u16)
+        "cdn" | "cloudfront" | "fastly" | "distribution" | "加速" | "分发" => out.push(12u16)
+        "bandwidth" | "throughput" | "qps" | "rps" | "traffic" | "带宽" | "吞吐" | "流量" => out.push(13u16)
+        "protocol" | "http" | "grpc" | "websocket" | "tcp" | "udp" | "协议" => out.push(14u16)
+        "header" | "cors" | "metadata" | "请求头" | "响应头" => out.push(15u16)
+        "webhook" | "callback" | "回调" | "钩子" => out.push(16u16)
+        "ratelimit" | "throttle" | "quota" | "burst" | "backpressure" | "限流" | "节流" | "配额" => out.push(17u16)
+        "circuit" | "breaker" | "bulkhead" | "degradation" | "fallback" | "熔断" | "降级" | "兜底" => out.push(18u16)
+        "healthcheck" | "probe" | "liveness" | "readiness" | "heartbeat" | "健康" | "探针" | "心跳" => out.push(19u16)
+        "latency" | "p99" | "p95" | "p50" | "rtt" | "slow" | "delay" | "延迟" | "耗时" => out.push(20u16)
+        "connection" | "conn" | "pool" | "keepalive" | "idle" | "handshake" | "连接" | "长连" => out.push(21u16)
+        "compress" | "compression" | "gzip" | "zstd" | "brotli" | "deflate" | "压缩" | "解压" => out.push(22u16)
+        "serializ" | "serialization" | "json" | "protobuf" | "wire" | "encode" | "encoding" | "format" | "编码" | "格式" | "序列化" => out.push(23u16)
+        "pagination" | "cursor" | "offset" | "page" | "batch" | "chunk" | "分页" | "游标" | "批次" => out.push(24u16)
+        "idempotent" | "idempotency" | "dedup" | "deduplicat" | "replay" | "幂等" | "去重" => out.push(25u16)
+        "database" | "db" | "datastore" | "sql" | "postgres" | "postgresql" | "mysql" | "sqlite" | "数据库" | "数据" | "存储库" => out.push(26u16)
+        "replica" | "standby" | "secondary" | "follower" | "mirror" | "failover" | "副本" | "备库" | "从库" | "镜像" | "容灾" => out.push(27u16)
+        "copy" => { out.push(27u16); out.push(29u16) }
+        "primary" | "master" | "leader" | "writer" | "主库" | "主节" => out.push(28u16)
+        "backup" | "snapshot" | "dump" | "restore" | "recovery" | "recover" | "rpo" | "rto" | "备份" | "快照" | "恢复" => out.push(29u16)
+        "schema" | "table" | "column" | "row" | "ddl" | "表结" | "模式" => out.push(30u16)
+        "index" | "posting" | "btree" | "inverted" | "fulltext" | "索引" | "检索" | "查询" => out.push(31u16)
+        "transaction" | "acid" | "isolation" | "deadlock" | "wal" | "事务" | "死锁" => out.push(32u16)
+        "shard" | "partition" | "bucket" | "cluster" | "rebalance" | "分片" | "分区" | "集群" => out.push(33u16)
+        "cache" | "redis" | "memcached" | "hot" | "buffer" | "memo" | "缓存" | "热点" => out.push(34u16)
+        "evict" | "eviction" | "lru" | "lfu" | "discard" | "purge" | "flush" | "drop" | "throw" | "淘汰" | "驱逐" | "清理" | "清除" => out.push(35u16)
+        "retain" | "retention" | "keep" | "preserv" | "preserve" | "archive" | "archiv" | "lifecycle" | "保留" | "留存" | "归档" | "保存" | "多久" => out.push(36u16)
+        "expir" | "expire" | "expiry" | "expiration" | "ttl" | "valid" | "lifetime" | "lease" | "reauth" | "过期" | "失效" | "有效" | "有效期" | "租约" => out.push(37u16)
+        "blob" | "s3" | "gcs" | "file" | "disk" | "storage" | "store" | "存储" | "文件" | "磁盘" => out.push(38u16)
+        "compact" | "compaction" | "vacuum" | "gc" | "sweep" | "reclaim" | "prune" | "回收" | "整理" => out.push(39u16)
+        "consistency" | "quorum" | "crdt" | "sync" | "converge" | "一致" | "同步" | "收敛" => out.push(40u16)
+        "directory" | "dir" | "path" | "mount" | "volume" | "filesystem" | "fs" | "目录" | "路径" | "挂载" => out.push(41u16)
+        "checksum" | "digest" | "hash" | "crc" | "blake3" | "sha256" | "integrity" | "verify" | "校验" | "摘要" | "哈希" | "完整" => out.push(42u16)
+        "capacity" | "limit" | "max" | "ceiling" | "cap" | "threshold" | "bound" | "上限" | "限制" | "容量" | "阈值" | "最大" => out.push(43u16)
+        "memory" | "ram" | "heap" | "rss" | "oom" | "alloc" | "leak" | "内存" | "分配" | "泄漏" => out.push(44u16)
+        "cpu" | "core" | "compute" | "thread" | "process" | "affinity" | "线程" | "进程" | "计算" => out.push(45u16)
+        "stream" | "event" | "topic" | "queue" | "kafka" | "broker" | "pubsub" | "队列" | "主题" => out.push(46u16)
+        "consumer" | "producer" | "lag" | "dlq" | "消费" | "生产" | "死信" | "积压" => out.push(47u16)
+        "warehouse" | "analytics" | "olap" | "etl" | "数仓" | "分析" | "离线" => out.push(48u16)
+        "export" | "import" | "seed" | "导出" | "导入" => out.push(49u16)
+        "kms" | "vault" | "keyring" | "ciphertext" => out.push(50u16)
+        "artifact" | "build" | "output" | "binary" | "bundle" | "package" | "dist" | "compil" | "compile" | "产物" | "构建" | "编译" | "打包" => out.push(51u16)
+        "runner" | "worker" | "executor" | "job" | "task" | "pipeline" | "ci" | "运行" | "运行器" | "执行" | "执行器" | "作业" | "任务" | "流水线" => out.push(52u16)
+        "concurren" | "concurrency" | "concurrent" | "parallel" | "simultaneous" | "simultaneously" | "slot" | "并发" | "并行" | "同时" => out.push(53u16)
+        "deploy" | "deployment" | "release" | "rollout" | "ship" | "prod" | "production" | "launch" | "部署" | "发布" | "上线" => out.push(54u16)
+        "staging" | "canary" | "preview" | "dev" | "sandbox" | "environment" | "env" | "预发" | "灰度" | "环境" => out.push(55u16)
+        "rollback" | "revert" | "undo" | "downgrade" | "回滚" | "撤销" | "退回" => out.push(56u16)
+        "approv" | "approve" | "approval" | "signoff" | "review" | "gate" | "authoriz" | "authorize" | "审批" | "批准" | "审核" | "签核" | "门禁" => out.push(57u16)
+        "sign" => { out.push(57u16); out.push(101u16) }
+        "version" | "semver" | "tag" | "pin" | "upgrade" | "bump" | "compat" | "版本" | "标签" | "升级" | "兼容" => out.push(58u16)
+        "dependency" | "dep" | "lockfile" | "vendor" | "crate" | "module" | "library" | "依赖" | "模块" => out.push(59u16)
+        "container" | "docker" | "image" | "registry" | "oci" | "容器" | "仓库" => out.push(60u16)
+        "kubernetes" | "k8s" | "pod" | "helm" | "namespace" | "编排" | "扩缩" => out.push(61u16)
+        "schedule" | "cron" | "interval" | "periodic" | "cadence" | "daily" | "weekly" | "hourly" | "定时" | "周期" | "计划" | "每天" | "每周" => out.push(62u16)
+        "config" | "configuration" | "setting" | "flag" | "param" | "parameter" | "配置" | "参数" | "开关" | "选项" => out.push(63u16)
+        "startup" | "boot" | "init" | "warmup" | "shutdown" | "graceful" | "启动" | "初始" | "关闭" => out.push(64u16)
+        "scale" | "scaling" | "autoscale" | "autoscaling" | "horizontal" | "vertical" | "扩容" | "缩容" | "弹性" => out.push(65u16)
+        "git" | "branch" | "commit" | "merge" | "rebase" | "main" | "分支" | "提交" | "合并" | "主干" => out.push(66u16)
+        "pr" | "mr" | "diff" | "patch" | "评审" | "补丁" => out.push(67u16)
+        "test" | "testing" | "unit" | "integration" | "e2e" | "fuzz" | "bench" | "benchmark" | "coverage" | "测试" | "单测" | "压测" | "覆盖" => out.push(68u16)
+        "lint" | "formatter" | "clippy" | "style" | "规范" | "检查" => out.push(69u16)
+        "compiler" | "toolchain" | "linker" | "abi" | "optimiz" | "optimize" | "工具链" | "优化" => out.push(70u16)
+        "migrat" | "migration" | "cutover" | "backfill" | "迁移" | "切换" | "回填" => out.push(71u16)
+        "maintenance" | "window" | "freeze" | "blackout" | "downtime" | "outage" | "维护" | "停机" | "故障" => out.push(72u16)
+        "serverless" | "lambda" | "cloudrun" => out.push(73u16)
+        "monorepo" | "workspace" | "submodule" | "工作区" => out.push(74u16)
+        "cli" | "command" | "subcommand" | "stdio" | "shell" | "命令" | "指令" => out.push(75u16)
+        "sdk" | "client" | "driver" | "adapter" | "plugin" | "extension" | "客户" | "驱动" | "插件" => out.push(76u16)
+        "mcp" | "tool" | "server" | "rpc" | "jsonrpc" | "transport" | "工具" | "服务" => out.push(77u16)
+        "script" | "automation" | "makefile" | "hook" | "trigger" | "脚本" | "自动" | "触发" => out.push(78u16)
+        "template" | "scaffold" | "generator" | "模板" => out.push(79u16)
+        "download" | "artifactory" => out.push(80u16)
+        "log" | "logging" | "diagnostic" | "journal" | "stderr" | "日志" | "诊断" => out.push(81u16)
+        "rotat" | "rotate" | "rotation" | "roll" | "rollover" | "split" | "truncate" | "轮转" | "切割" | "滚动" => out.push(82u16)
+        "metric" | "telemetry" | "measurement" | "monitor" | "prometheus" | "stat" | "dashboard" | "指标" | "监控" | "度量" | "遥测" | "面板" => out.push(83u16)
+        "sampl" | "sample" | "sampling" | "collect" | "collection" | "frequency" | "scrape" | "采样" | "采集" | "频率" | "抓取" => out.push(84u16)
+        "rate" => { out.push(84u16); out.push(17u16) }
+        "trace" | "tracing" | "span" | "opentelemetry" | "otel" | "追踪" | "链路" => out.push(85u16)
+        "alert" | "alerting" | "pager" | "oncall" | "incident" | "escalation" | "告警" | "值班" | "事件" => out.push(86u16)
+        "error" | "fault" | "exception" | "crash" | "panic" | "bug" | "错误" | "异常" | "崩溃" | "缺陷" => out.push(87u16)
+        "fail" | "failure" | "失败" => { out.push(87u16); out.push(88u16) }
+        "retry" | "repeat" | "backoff" | "jitter" | "attempt" | "redeliver" | "重试" | "退避" | "重复" => out.push(88u16)
+        "sla" | "slo" | "sli" | "availability" | "uptime" | "可用" => out.push(89u16)
+        "postmortem" | "debug" | "troubleshoot" | "triage" | "根因" | "复盘" | "调试" | "排查" => out.push(90u16)
+        "profile" | "profiling" | "flamegraph" | "bottleneck" | "hotspot" | "瓶颈" | "性能" => out.push(91u16)
+        "status" | "health" | "healthy" | "degraded" | "doctor" | "状态" => out.push(92u16)
+        "audit" | "compliance" | "governance" | "provenance" | "lineage" | "审计" | "合规" | "溯源" => out.push(93u16)
+        "conflict" | "contested" | "divergence" | "fork" | "collision" | "arbitration" | "冲突" | "分歧" | "仲裁" => out.push(94u16)
+        "drift" | "stale" | "outdated" | "obsolete" | "invalidate" | "漂移" | "过时" => out.push(95u16)
+        "suppress" | "silence" | "mute" | "noise" => out.push(96u16)
+        "saturation" | "exhausted" | "overflow" => out.push(97u16)
+        "chaos" | "resilience" => out.push(98u16)
+        "sink" | "collector" | "forwarder" => out.push(99u16)
+        "redact" | "mask" | "scrub" | "sanitiz" | "sanitize" | "pii" | "anonymize" | "脱敏" | "遮蔽" | "敏感" => out.push(100u16)
+        "session" | "auth" | "login" | "signin" | "authenticat" | "authenticate" | "logout" | "会话" | "登录" | "认证" | "鉴权" => out.push(101u16)
+        "token" | "jwt" | "oauth" | "oidc" | "bearer" | "cookie" | "令牌" | "凭证" | "票据" => out.push(102u16)
+        "secret" | "credential" | "password" | "passwd" | "apikey" | "passphrase" | "密钥" | "秘钥" | "密码" | "口令" | "机密" => out.push(103u16)
+        "permission" | "role" | "rbac" | "iam" | "policy" | "scope" | "privilege" | "access" | "权限" | "角色" | "访问" | "策略" => out.push(104u16)
+        "encrypt" | "encryption" | "decrypt" | "signature" | "hmac" | "keypair" | "签名" | "私钥" | "解密" => out.push(105u16)
+        "trust" | "untrusted" | "boundary" | "containment" | "沙箱" | "隔离" | "信任" => out.push(106u16)
+        "vulnerability" | "cve" | "advisory" | "hardening" | "漏洞" | "加固" | "扫描" => out.push(107u16)
+        "mfa" | "2fa" | "sso" | "identity" | "principal" | "user" | "account" | "身份" | "用户" | "账号" => out.push(108u16)
+        "symlink" | "chmod" | "ownership" => out.push(109u16)
+        "ddos" | "captcha" | "waf" | "bot" => out.push(110u16)
+        "revoke" | "revocation" => out.push(111u16)
+        "mtls" | "attestation" => out.push(112u16)
+        "gdpr" | "privacy" | "consent" | "隐私" => out.push(113u16)
+        "csrf" | "xss" | "injection" | "escape" => out.push(114u16)
+        "immutable" | "immutability" | "tamper" | "merkle" => out.push(115u16)
+        "mail" | "email" | "smtp" | "outbound" | "message" | "notification" | "notify" | "邮件" | "通知" | "消息" => out.push(116u16)
+        "deliver" | "delivery" | "send" | "dispatch" | "channel" | "relay" | "发送" | "投递" | "通道" | "渠道" | "派发" => out.push(117u16)
+        "payment" | "billing" | "charge" | "invoice" | "checkout" | "stripe" | "refund" | "pay" | "支付" | "计费" | "扣款" | "账单" | "结算" | "退款" => out.push(118u16)
+        "order" | "cart" | "subscription" | "plan" | "tier" | "pricing" | "订单" | "订阅" | "套餐" => out.push(119u16)
+        "customer" | "tenant" | "org" | "project" | "租户" | "组织" | "项目" => out.push(120u16)
+        "owner" | "maintainer" | "team" | "lead" | "steward" | "contact" | "负责" | "维护者" | "团队" | "联系" => out.push(121u16)
+        "preference" | "pref" | "convention" | "default" | "guideline" | "偏好" | "习惯" | "约定" | "默认" => out.push(122u16)
+        "rule" | "guard" | "constraint" | "invariant" | "forbid" | "ban" | "prohibit" | "规则" | "约束" | "禁止" | "守卫" => out.push(123u16)
+        "procedure" | "runbook" | "playbook" | "workflow" | "step" | "checklist" | "sop" | "流程" | "步骤" | "手册" | "指南" => out.push(124u16)
+        "doc" | "documentation" | "readme" | "spec" | "design" | "adr" | "wiki" | "文档" | "说明" | "设计" => out.push(125u16)
+        "language" | "locale" | "i18n" | "translation" | "timezone" | "utf8" | "语言" | "时区" | "翻译" => out.push(126u16)
+        "editor" | "ide" | "vim" | "vscode" | "shortcut" => out.push(127u16)
+        "cost" | "spend" | "budget" | "expense" | "finops" | "成本" | "预算" | "费用" => out.push(128u16)
+        "priority" | "severity" | "critical" | "urgent" | "p0" | "p1" | "优先" | "紧急" => out.push(129u16)
+        "milestone" | "eta" | "roadmap" | "quarter" => out.push(130u16)
+        "thirdparty" | "provider" => out.push(131u16)
+        "feature" | "capability" | "experiment" | "功能" | "实验" => out.push(132u16)
+        "model" | "llm" | "inference" | "prompt" | "context" | "embedding" | "模型" | "推理" | "上下文" => out.push(133u16)
+        "agent" | "assistant" | "copilot" | "autonomy" => out.push(134u16)
+        "recall" | "fact" | "claim" | "knowledge" | "truth" | "记忆" | "召回" | "事实" | "知识" => out.push(135u16)
+        "search" | "ranking" | "score" | "match" | "relevance" | "retrieval" | "搜索" | "排序" => out.push(136u16)
+        "graph" | "node" | "hop" | "relation" | "entity" | "link" | "图谱" | "节点" | "实体" | "关联" => out.push(137u16)
+        "web" | "frontend" | "ui" | "browser" | "react" | "css" | "dom" | "ssr" | "前端" | "界面" => out.push(138u16)
+        "mobile" | "ios" | "android" | "app" | "push" => out.push(139u16)
+        "validat" | "validation" | "strict" => out.push(140u16)
+        "lock" | "mutex" | "flock" | "filelock" => out.push(141u16)
+        "dispatching" | "scheduler" => out.push(142u16)
+        "checkpoint" => out.push(143u16)
+        "egress" | "bastion" | "nat" => out.push(144u16)
+        "cold" | "warm" | "glacier" => out.push(145u16)
+        "observability" | "sre" | "devops" | "ops" | "可观测" | "运维" => out.push(146u16)
+        "ticket" | "support" | "feedback" => out.push(147u16)
+        "architecture" | "component" | "service" | "svc" | "microservice" | "layer" | "架构" | "组件" | "微服" => out.push(148u16)
+        "state" | "transition" | "active" | "retired" => out.push(149u16)
+        "semaphore" | "barrier" | "fairness" | "信号量" => out.push(150u16)
+        "gpu" | "nvme" | "ssd" | "hardware" => out.push(151u16)
+        "linux" | "macos" | "windows" | "kernel" | "syscall" | "posix" => out.push(152u16)
+        "rust" | "blood" | "python" | "golang" | "typescript" | "java" => out.push(153u16)
+        "cargo" | "npm" | "pip" | "brew" | "apt" => out.push(154u16)
+        "dotenv" | "envvar" => out.push(155u16)
+        "date" | "time" | "timestamp" | "epoch" | "utc" | "clock" | "duration" | "日期" | "时间" | "时长" => out.push(156u16)
+        "report" | "summary" | "scorecard" | "报告" | "汇总" => out.push(157u16)
+        "delete" | "remove" | "retract" | "tombstone" | "cleanup" | "删除" | "撤回" => out.push(158u16)
+        "create" | "insert" | "assert" | "write" | "record" | "新增" | "创建" | "写入" | "记录" => out.push(159u16)
+        "read" | "fetch" | "lookup" | "deref" | "inspect" | "query" | "读取" | "获取" | "查看" => out.push(160u16)
+        _ => {}
+    }
+}
+
+priv fn match_en_bigram(a: str, b: str, mut out: Vec<u16>) {
+    match "$a $b" {
+        "front door" | "reverse proxy" => out.push(1u16)
+        "give up" | "gives up" | "time out" => out.push(2u16)
+        "load balancer" | "load balance" => out.push(8u16)
+        "rate limit" | "back pressure" => out.push(17u16)
+        "circuit breaker" => out.push(18u16)
+        "health check" => out.push(19u16)
+        "read replica" | "standby copy" | "hot standby" => out.push(27u16)
+        "write ahead" => out.push(32u16)
+        "hot storage" | "hot data" => out.push(34u16)
+        "throw out" | "thrown out" | "throws out" => out.push(35u16)
+        "how long" => { out.push(36u16); out.push(37u16); out.push(2u16) }
+        "in again" | "authenticate again" | "login again" | "signin again" | "auth again" => { out.push(37u16); out.push(101u16) }
+        "dead letter" => out.push(47u16)
+        "compiled output" | "build output" => out.push(51u16)
+        "same time" | "at once" | "in parallel" => out.push(53u16)
+        "blue green" | "zero downtime" => out.push(54u16)
+        "sign off" | "signs off" => out.push(57u16)
+        "feature flag" => out.push(63u16)
+        "cold start" | "grace period" => out.push(64u16)
+        "pull request" | "code review" => out.push(67u16)
+        "unit test" | "smoke test" => out.push(68u16)
+        "roll over" | "rolls over" => out.push(82u16)
+        "how often" => { out.push(84u16); out.push(62u16) }
+        "on call" => out.push(86u16)
+        "root cause" | "post mortem" => out.push(90u16)
+        "audit trail" => out.push(93u16)
+        "log in" | "sign in" | "signed in" | "logged in" => out.push(101u16)
+        "api key" | "secret key" | "access key" | "private key" => out.push(103u16)
+        "access control" => out.push(104u16)
+        "single sign" => out.push(108u16)
+        "key rotation" => out.push(111u16)
+        "outbound email" | "outbound mail" => out.push(116u16)
+        "how many" => out.push(43u16)
+        _ => {}
+    }
+}
+
+pub fn extract_concepts(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for tok in tokenize_terms(text) { match_concept_tok(tok, mut out) }
+    let bs = std.bytes.of_str(text)
+    let prev = ""
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if std.text.is_ascii_alnum(bs[i]) {
+            let lo = i
+            while i < bs.len() && std.text.is_ascii_alnum(bs[i]) { i += 1u64 }
+            let cur = std.text.ascii_lower_str(text[lo..i].clone())
+            if !prev.is_empty() { match_en_bigram(prev, cur, mut out) }
+            prev = move cur
+        } else { i += 1u64 }
+    }
+    out.sort(); out.dedup()
+    out
+}
+
+@overflow(wrap)
+priv fn hash_cjk_gram(a: u32, b: u32, c: u32) -> u32 {
+    let h: u32 = (((2166136261u32 ^ a) * 16777619u32 ^ b) * 16777619u32 ^ c) * 16777619u32
+    0x8000_0000u32 | (h & 0x7FFF_FFFFu32)
+}
+
+priv fn push_cjk_trigrams(cjk: [std.text.Char], mut out: Vec<u32>) {
+    for k in 0u64..cjk.len() {
+        if k + 1u64 < cjk.len() { out.push(hash_cjk_gram(cjk[k], cjk[k + 1u64], 0u32)) }
+        if k + 2u64 < cjk.len() { out.push(hash_cjk_gram(cjk[k], cjk[k + 1u64], cjk[k + 2u64])) }
+    }
+}
+
+pub fn extract_trigrams(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let bs = std.bytes.of_str(text)
+    let i: u64 = 0u64
+    let cjk: Vec<std.text.Char> = []
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 0x80u8 {
+            if !cjk.is_empty() { push_cjk_trigrams(cjk.view_of(), mut out); cjk.clear() }
+            if std.text.is_ascii_alnum(b) {
+                let lo = i
+                while i < bs.len() && std.text.is_ascii_alnum(bs[i]) { i += 1u64 }
+                if i - lo >= 3u64 {
+                    for k in lo..(i - 2u64) {
+                        out.push((std.text.ascii_lower(bs[k]).to_u32() << 16u32) | (std.text.ascii_lower(bs[k + 1u64]).to_u32() << 8u32) | std.text.ascii_lower(bs[k + 2u64]).to_u32())
+                    }
+                }
+            } else { i += 1u64 }
+        } else {
+            let dec = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => { i += 1u64; continue } }
+            i += dec.len
+            if is_cjk_scalar(dec.c) { cjk.push(dec.c) }
+        }
+    }
+    if !cjk.is_empty() { push_cjk_trigrams(cjk.view_of(), mut out) }
+    out.sort(); out.dedup()
+    out
+}
+
+priv fn parse_digits_i64(bs: [u8], lo: u64, n: u64) -> i64 fails { CoreError } {
+    if lo + n > bs.len() { fail CoreError.InvalidDate { reason: "truncated field" } }
+    let v: i64 = 0i64
+    for i in lo..(lo + n) {
+        if !std.text.is_ascii_digit(bs[i]) { fail CoreError.InvalidDate { reason: "expected digit" } }
+        v = v * 10i64 + (bs[i] - '0').to_i64()
+    }
+    v
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn parse_iso_date_ms(raw: str) -> i64 fails { CoreError } {
+    let s = std.text.trim(raw); let bs = std.bytes.of_str(s)
+    if bs.len() < 10u64 || bs[4u64] != '-' || bs[7u64] != '-' { fail CoreError.InvalidDate { reason: "expected YYYY-MM-DD" } }
+    let y = parse_digits_i64(bs, 0u64, 4u64)?; let m = parse_digits_i64(bs, 5u64, 2u64)?; let d = parse_digits_i64(bs, 8u64, 2u64)?
+    let leap = (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+    let max_d = match m { 1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64, 4i64 | 6i64 | 9i64 | 11i64 => 30i64, 2i64 => if leap { 29i64 } else { 28i64 }, _ => fail CoreError.InvalidDate { reason: "month out of range" } }
+    if d < 1i64 || d > max_d { fail CoreError.InvalidDate { reason: "day out of range" } }
+    let base_ms = days_from_civil(y, m, d) * 86_400_000i64
+    if bs.len() == 10u64 { return base_ms }
+    if bs.len() < 19u64 || !(bs[10u64] == 'T' || bs[10u64] == 't' || bs[10u64] == ' ') || bs[13u64] != ':' || bs[16u64] != ':' {
+        fail CoreError.InvalidDate { reason: "invalid time separator" }
+    }
+    let hh = parse_digits_i64(bs, 11u64, 2u64)?; let mm = parse_digits_i64(bs, 14u64, 2u64)?; let ss = parse_digits_i64(bs, 17u64, 2u64)?
+    if hh > 23i64 || mm > 59i64 || ss > 59i64 { fail CoreError.InvalidDate { reason: "time field out of range" } }
+    let pos: u64 = 19u64; let frac_ms: i64 = 0i64
+    if pos < bs.len() && bs[pos] == '.' {
+        pos += 1u64; let f_start = pos; let mult: i64 = 100i64
+        while pos < bs.len() && std.text.is_ascii_digit(bs[pos]) {
+            if mult > 0i64 { frac_ms += (bs[pos] - '0').to_i64() * mult; mult /= 10i64 }
+            pos += 1u64
+        }
+        if pos == f_start { fail CoreError.InvalidDate { reason: "empty fractional seconds" } }
+    }
+    let tz_ms: i64 = 0i64
+    if pos < bs.len() {
+        let tb = bs[pos]
+        if tb == 'Z' || tb == 'z' {
+            if pos + 1u64 != bs.len() { fail CoreError.InvalidDate { reason: "trailing chars after Z" } }
+        } else if tb == '+' || tb == '-' {
+            if pos + 6u64 != bs.len() || bs[pos + 3u64] != ':' { fail CoreError.InvalidDate { reason: "invalid offset" } }
+            let oh = parse_digits_i64(bs, pos + 1u64, 2u64)?; let om = parse_digits_i64(bs, pos + 4u64, 2u64)?
+            if oh > 23i64 || om > 59i64 { fail CoreError.InvalidDate { reason: "offset out of range" } }
+            let delta = (oh * 3600i64 + om * 60i64) * 1000i64
+            tz_ms = if tb == '+' { -delta } else { delta }
+        } else { fail CoreError.InvalidDate { reason: "unexpected timezone suffix" } }
+    }
+    base_ms + ((hh * 3600i64 + mm * 60i64 + ss) * 1000i64) + frac_ms + tz_ms
+}

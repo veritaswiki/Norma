@@ -3,6 +3,103 @@ namespace norma_mcp
 pub const MAX_REQUEST_BODY_BYTES: u64 = 262_144u64
 pub const MAX_JSONRPC_BATCH_SIZE: u64 = 32u64
 
+priv const READ_CHUNK_BYTES: u64 = 8_192u64
+
+priv enum LineRead { Line { bytes: Vec<u8> }, Overflow, Eof }
+
+priv struct BoundedLineReader {
+    pending: std.bytes.Bytes
+    pos: u64
+    max_bytes: u64
+    eof: bool
+}
+
+priv fn finish_line(move line: std.bytes.Bytes, overflow: bool, max_bytes: u64) -> LineRead {
+    if overflow { return .Overflow }
+    let n = line.len()
+    if n > 0u64 && line.byte(n - 1u64) == 13u8 { line.truncate(n - 1u64) }
+    if line.len() > max_bytes { .Overflow } else { .Line { bytes: line.into_vec() } }
+}
+
+priv fn read_bounded_line(mut r: BoundedLineReader) -> LineRead
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let line = std.bytes.Bytes.new()
+    let overflow = false
+    let buf_cap = r.max_bytes + 1u64
+    while true {
+        if r.pos < r.pending.len() {
+            let n = r.pending.len()
+            let nl_pos: Option<u64> = .None
+            for i in r.pos..n {
+                if r.pending.byte(i) == 10u8 { nl_pos = .Some(i); break }
+            }
+            let end = match nl_pos { .Some(nl) => nl, .None => n }
+            if !overflow {
+                let add = end - r.pos
+                if line.len() + add > buf_cap { overflow = true; line.clear() }
+                else if add > 0u64 { line.push_bytes(r.pending.view_range(r.pos, end)) }
+            }
+            if nl_pos is .Some(nl) {
+                r.pos = nl + 1u64
+                if r.pos >= n { r.pending.clear(); r.pos = 0u64 }
+                return finish_line(move line, overflow, r.max_bytes)
+            }
+            r.pending.clear()
+            r.pos = 0u64
+        }
+        if r.eof {
+            if !overflow && line.is_empty() { return .Eof }
+            return finish_line(move line, overflow, r.max_bytes)
+        }
+        if std.sys.Stdio.read_in_max(mut r.pending, READ_CHUNK_BYTES)? == 0u64 { r.eof = true }
+    }
+    .Eof
+}
+
+priv fn write_response_line(mut out: std.io.StdoutWriter, bytes: [u8]) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    try {
+        out.write_bytes(bytes)?
+        out.write_byte(10u8)?
+        out.flush()?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .BrokenPipe { return false }
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+    }
+}
+
 pub fn serve_stdio(mut s: McpSession)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
-{}
+{
+    let reader = BoundedLineReader {
+        pending: std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES),
+        pos: 0u64, max_bytes: MAX_REQUEST_BODY_BYTES, eof: false,
+    }
+    let out = std.io.StdoutWriter.new()
+    while true {
+        match read_bounded_line(mut reader)? {
+            .Eof => break
+            .Overflow => {
+                let buf = std.bytes.Bytes.new()
+                let err = jsonrpc.RpcError.invalid_request_msg("request body exceeds $MAX_REQUEST_BODY_BYTES byte limit")
+                jsonrpc.encode_error_into(.Null, err, mut buf)
+                if !write_response_line(mut out, buf.view_of())? { break }
+            }
+            .Line { bytes } => {
+                if s.handle_line_bytes(bytes) is .Some(resp) {
+                    if !write_response_line(mut out, resp)? { break }
+                }
+            }
+        }
+    }
+    try { out.finish()? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind != .BrokenPipe { fail std.sys.IoError { kind: kind, path: path } }
+        }
+    }
+}

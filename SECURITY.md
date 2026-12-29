@@ -1,10 +1,10 @@
 # Security and privacy
 
-Use a dedicated account and an empty data directory on a trusted machine. Keep directories at `0700` and store files at `0600`. File permissions are not encryption. Treat backups, exported context, query output and diagnostic files as sensitive. Redaction is a safeguard and can miss secrets.
+Use a dedicated account and an empty data directory on a trusted machine. Keep directories at `0700` and store files (`norma.log`, `norma.snap`, `norma.blobs`, `norma.lock`) at `0600`. File permissions are not encryption. Treat backups, exported context, query output, and diagnostic files as sensitive. Redaction is a safeguard and can miss secrets.
 
-Start with synthetic facts. Review documents, histories, imports and any optional model or network configuration before enabling them. Clients with access to the local service may read or change state. Do not expose the HTTP interface to a network or share a store between untrusted clients. Leave optional integrations disabled unless you control both ends.
+Start with synthetic facts. Review documents, histories, and imports before loading them. Local processes with access to the store directory may read or mutate state. Norma exposes no network listener and enforces `caps` without `.Net` or `.Db` at compile time; never share a store across untrusted accounts or clients.
 
-For a security issue, use GitHub's **Report a vulnerability** option under Security if available. Otherwise request a private contact channel without disclosing the issue publicly. Include the version, platform and a minimal synthetic reproduction in the private report. Do not attach a real store, private prompts, tokens or raw logs.
+For a security issue, use GitHub's **Report a vulnerability** option under Security if available. Otherwise request a private contact channel without disclosing the issue publicly. Include the version, platform, and a minimal synthetic reproduction in the private report. Do not attach a real store, private prompts, tokens, or raw logs.
 
 ## Non-Threats
 
@@ -14,5 +14,6 @@ For a security issue, use GitHub's **Report a vulnerability** option under Secur
 
 ## Security Change Review Triggers
 
-- Changes touching `crates/norma-sys` (`unsafe` FFI/syscall surface), redaction logic (`redact` in `crates/norma-core`), or the MCP stdio transport/schema boundary (`crates/norma-server`) require independent fresh-eyes review at Puck tier **L2** or **L3** (see `AGENTS.md`).
-- Specifically, `redact` or MCP boundary changes trigger at least **L2** (`verify-norma.py --tier l2` + independent review), and any `norma-sys` `unsafe` change triggers **L3** (`verify-norma.py --tier l3` + full independent audit).
+- Norma v2 is pure Blood (`0.0.26`) with **zero `unsafe`**, **zero FFI (`allow_ffi`/`@ptr`/`extern service`)**, and compiler-enforced package capabilities (`norma_core` `caps: []`, `norma_store` `[.Fs, .Clock]`, `norma_mcp` `[.Fs, .Clock, .Stdio]`, `norma_cli` `[.Fs, .Clock, .Env, .Stdio]`).
+- Changes touching redaction (`packages/norma_core/redact.blood`), filesystem/TOCTOU/permission guards (`packages/norma_store/fs_guard.blood`), blob/log persistence (`packages/norma_store/{log_snap,store}.blood`), or the MCP stdio/firewall/schema boundary (`packages/norma_mcp/{stdio,firewall,v2_server}.blood`) require independent fresh-eyes review at tier **L2** or **L3** (see `AGENTS.md`).
+- Specifically, redaction, `ReadOnlyFs`, or MCP boundary changes trigger at least **L2** (`verify-norma.py --tier l2` + independent review), and any capability-manifest, persistence/crash-safety, or `G06`/`G10`/`G16` change triggers **L3** (`verify-norma.py --tier l3 --include-perf` + full independent audit).

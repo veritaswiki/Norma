@@ -1,52 +1,45 @@
 # Contributing to Norma
 
-Start with the [CLI walkthrough](README.md#try-the-cli) on a disposable store. A small example that shows a stale fact, a missing conflict or an unexpected search result is particularly useful. The [roadmap](ROADMAP.md) lists other areas to investigate.
+Start with the [CLI walkthrough](README.md#try-the-cli) on a disposable store (`mktemp -d`). A small synthetic reproduction showing a stale fact, missing conflict, redaction edge case, or unexpected recall hit is especially helpful. See [ROADMAP.md](ROADMAP.md) for current priorities.
 
 ## Report a problem
 
-Search [existing issues](https://github.com/veritaswiki/Norma/issues) first. For a new report, include the commit, OS, Rust version, minimal synthetic inputs, exact commands, expected result and the smallest relevant excerpt of actual output. For a state update, include the order of reads and writes and whether the client restarted.
+Search [existing issues](https://github.com/veritaswiki/Norma/issues) first. For a new report, include the commit, OS, Blood toolchain version (`blood --version`), minimal synthetic inputs, exact commands, expected result, and the smallest relevant excerpt of actual output. For state transitions, include the causal order of writes/reads and whether the process restarted.
 
-Never post a real store, personal data, private prompts, credentials or raw logs. Follow [Security and privacy](SECURITY.md) for private reports.
+Never post a real store, personal data, private prompts, credentials, or raw logs. Follow [Security and privacy](SECURITY.md) for private reports.
 
 ## Propose a change
 
-1. Fork the repository and branch from `main`. Discuss storage formats, public interfaces, new dependencies or data sources in an issue before writing a large patch.
-2. Keep each pull request focused. For a bug, add a regression case that fails before the fix and passes afterwards. For documentation, run the examples you touch. Keep the [English](README.md) and [Chinese](README.zh-CN.md) walkthroughs in sync.
-3. Run the relevant checks below. In the pull request, explain the user-visible change, list the checks you ran and identify any you skipped. Include source and license information for new data.
+1. Fork the repository and branch from `main`. Discuss storage formats, public interfaces, capability changes, or new dependencies in an issue before writing a large patch.
+2. Keep each pull request focused. For a bug, add a regression test that fails before the fix and passes afterwards. For documentation, run the examples you touch and keep [README.md](README.md) and [README.zh-CN.md](README.zh-CN.md) in sync.
+3. Run the relevant checks below and report exact exit codes and any skipped checks.
 
-Keep deterministic compilation in `norma-core`, local persistence in `norma-engine` and `norma-store`, and transport handling in `norma-server`. Keep the evaluation harness separate from the shipped CLI. Use synthetic fixtures and leave redaction enabled.
+Keep pure Causal Merkle-DAG, redaction, concept/trigram, and `NORM/2` projection in `packages/norma_core` (`caps: []`); local 3-file persistence, `ReadOnlyFs`/`FaultFs`, and hybrid recall in `packages/norma_store` (`[.Fs, .Clock]`); 4-tool stdio MCP in `packages/norma_mcp` (`[.Fs, .Clock, .Stdio]`); 5-verb CLI in `packages/norma_cli` (`[.Fs, .Clock, .Env, .Stdio]`, independent of `norma_eval`); and benchmarks/gates in `packages/norma_eval`.
 
 ## Run the checks
 
-From the repository root, use stable Rust with rustfmt and Clippy, a C toolchain, Python 3.11+ (for `tomllib`, with SQLite FTS5 for memory-value checks) and Bash. Use the default system temporary directory with short paths for Unix sockets.
+From the repository root, install Blood `0.0.26` (`blood --version`), Clang 16+, Python 3.11+ (with SQLite FTS5 for `verify-memory-value.py`), `jq`, and Bash.
 
-Use `scripts/verify-norma.py` as the single verification entrypoint and choose the lowest tier that covers your change:
+Use `scripts/verify-norma.py` as the single deterministic verification entrypoint and choose the highest applicable tier:
 
 ```bash
-# l0: formatting, architecture & Rust L1 invariants, release parity
+# l0: arch-check, blood check --frozen, blood lint (0 findings), release/MCP parity, MCP docs
 python3 -B scripts/verify-norma.py --tier l0 --json
 
-# l1: l0 + Clippy (-D warnings) + production crate tests
+# l1: l0 + production package tests + seeded std.Tape property tests (0:8)
 python3 -B scripts/verify-norma.py --tier l1 --json
 
-# l2: l1 + release build (norma + norma-eval), truth-decay, G01-G10, memory-value & offline MCP tests
+# l2: l1 + release builds (norma, norma-eval), Truth-Decay, G01-G10, memory-value & MCP tool-calling tests
 python3 -B scripts/verify-norma.py --tier l2 --json
 
-# l3: l2 + norma-eval release tests (skipping hardware-sensitive full suite) + G11-G17
+# l3: l2 + release property tests (--seeds 0:32), G11-G17, and SimFs sim_fs_cut_sweep() crash proof
 python3 -B scripts/verify-norma.py --tier l3 --json
 ```
 
-`verify-norma.py` runs `norma-eval` in **release mode only** and sets `CARGO_BUILD_JOBS` (override with `--jobs <N>`). To include the hardware-sensitive full `--ultra-strict` suite and full `norma-eval` release tests on an idle host, pass `--include-perf`:
+Pass `--include-perf` with `--tier l3` on an idle host to also run the combined `--ultra-strict` (`G01`–`G17`) gate pass:
 
 ```bash
 python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
 ```
 
-Timing depends on the host. Some lexicon tests return early without an optional pack. State which data and tools you used when reporting results.
-
-Linux tests expect native `io_uring` by default. If a sandbox denies
-`io_uring_setup`, prefix the command with `NORMA_DISABLE_URING=1` for a
-separate `pread` run. Report which path ran. Verify native I/O on a Linux
-host that permits the syscall. The release evaluation runs tests one at a
-time so other corpus tests do not compete with G08. Concurrency within a
-gate and all timing and memory limits stay unchanged.
+When running multiple `blood` invocations in parallel, pass `--db /tmp/blood-db-<worker>` (or `--blood-db` to `verify-norma.py`) so compiler databases do not contend. Never relax gates in `arch-check.sh`, `verify-norma.py`, `check-release-parity.py`, `check-mcp-registry.py`, or `norma_eval`; fix the root cause instead.

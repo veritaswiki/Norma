@@ -1,10 +1,10 @@
 # Use Norma over MCP
 
-This example runs the same port change as the [CLI walkthrough](../README.md#try-the-cli) through Model Context Protocol over stdio. It uses a fresh store and a local subprocess. No client SDK, HTTP listener or model is required.
+This example runs the same port change as the [CLI walkthrough](../README.md#try-the-cli) through Model Context Protocol over stdio using Norma v2's 4 native flat-schema tools (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`). It uses a fresh temporary store and a local subprocess. No client SDK, HTTP listener, or model is required.
 
 ## Run a round trip
 
-Build `norma-cli` as shown in the walkthrough. From the repository root, paste the following block into Bash with Python 3.9 or newer installed. It sends one JSON-RPC message per line and waits for each reply before the next request.
+Build `norma` with `blood build --release norma_cli.main -o target/release/norma`. From the repository root, run the following Python 3.9+ snippet. It sends one NDJSON JSON-RPC 2.0 message per line and waits for each reply.
 
 ```bash
 python3 - <<'PY'
@@ -29,38 +29,54 @@ with tempfile.TemporaryDirectory() as store, subprocess.Popen(
 
     def call(request_id, name, **args):
         result = send("tools/call", {
-            "name": name, "arguments": {"space_id": "default", **args},
+            "name": name, "arguments": {"space": "default", **args},
         }, request_id)
         assert not result.get("isError"), result
         return json.loads(result["content"][0]["text"])
 
     send("initialize", {
         "protocolVersion": "2025-03-26", "capabilities": {},
-        "clientInfo": {"name": "port-demo", "version": "1"},
+        "clientInfo": {"name": "port-demo", "version": "2"},
     }, 1)
     send("notifications/initialized", {})
-    port = dict(kind="state", subject="svc:api", slot="port",
-                witness_kind="tool_receipt")
-    first = call(2, "mem_assert", **port, value="8080",
-                 evidence_ref="demo:8080")
-    old = first["atom"]["atom_id"]
-    update = call(3, "mem_assert", **port, value="9090",
-                  evidence_ref="demo:9090", supersedes_id=old)
-    assert old in update["superseded_ids"]
-    result = call(4, "mem_compile", query="svc:api port", max_tokens=256)
-    text = result["full_text"]
+
+    first = call(2, "mem_claim", slot="svc:api.port", kind="fact",
+                 value="8080", trust="verified", evidence="demo:8080")
+    old_id = first["claim"]["id"]
+    update = call(3, "mem_claim", slot="svc:api.port", kind="fact",
+                  value="9090", trust="verified", evidence="demo:9090",
+                  causes=[old_id])
+    assert old_id in update["superseded_ids"]
+
+    proj = call(4, "mem_project", query="svc:api port", max_tokens=256)
+    text = proj["full_text"]
     assert 'svc:api.port = "9090"' in text and '"8080"' not in text
+
+    prov = call(5, "mem_deref", ids=[update["claim"]["id"]], include_provenance=True)
+    assert any(c["id"] == old_id for c in prov["provenance"])
+
+    status = call(6, "mem_inspect", include_doctor=True)
+    assert status["counts"]["active"] == 1
     print(text)
 PY
 ```
 
-The `SCOPED_DELTA` section should show `svc:api.port = "9090"`. Python closes the server's input and removes the temporary store on exit.
+The `NORM/2` output shows `svc:api.port = "9090"` and omits `"8080"`. Python closes stdin and removes the temporary store on exit.
+
+## Native v2 MCP tools
+
+| Tool | Purpose |
+| --- | --- |
+| `mem_claim` | Append a causal `fact`, `rule`, `procedure`, `blob`, or `retract` claim; pass `causes` to supersede or merge contested tips. |
+| `mem_project` | Project deterministic KV-cached `NORM/2` context within `max_tokens` (`64..=16384`) with optional `known_prefix_hash` short-circuit, `include_evidence`, and `explain`. |
+| `mem_deref` | Fetch bounded (`<= 16 KiB`) claim/blob payloads and O(1) causal provenance chains by ID. |
+| `mem_inspect` | Inspect space counts (`active`, `contested`, `tentative`, `historical`, `drifted`), conflict/drift lists, slot history, and store `doctor` health. |
+
+All 4 tool schemas are flat Draft 2020-12 JSON Schema objects with zero `$ref`, `$defs`, `oneOf`, `anyOf`, or `allOf`, and reject unknown fields (`-32602`).
 
 ## Configure a client
 
-For the installed Linux preview, see [client commands, verification and removal · 客户端接入、验证和移除](clients.md).
-
-For clients that use `mcpServers`, replace both absolute paths below. Create an empty directory accessible only to your account. Use a separate store for each trust boundary. See [Security and privacy](../SECURITY.md).
+For clients that use `mcpServers`, replace both absolute paths below. Create an empty `0700` directory accessible only to your account and use a separate store per trust boundary. See [Security and privacy](../SECURITY.md).
 
 ```json
 {
@@ -73,10 +89,6 @@ For clients that use `mcpServers`, replace both absolute paths below. Create an 
 }
 ```
 
-If a query returns nothing, check that both calls use the same store, `space_id` and scope. Use `tools/list` to inspect the running server's tool definitions.
-
 ## Update only what you observed
 
-Use `supersedes_id` when you know which record changed. If the client just compiled the same scope in this live process, it can instead pass the returned `frame_id`. A restarted server may no longer recognize that cached frame. Compile again or pass the `snapshot_seq` you actually observed as `read_cut_seq`.
-
-Check `superseded_ids` and `contested_conflict_group` after a write. If two reports conflict, obtain fresh evidence before acting. The server can omit conflicting values from its response, so check the conflict marker rather than parsing specific port numbers.
+Pass `causes: [prior_claim_id]` (or `read_cut_seq`) when updating a slot you have already read. Writing an uncaused competing claim on an occupied `Single` slot creates a `Contested` fork and surfaces a value-free `!CONFLICT ... => ARBITRATION_REQUIRED` marker in `mem_project`. Resolve a fork atomically by passing all contested tip IDs in `causes`.

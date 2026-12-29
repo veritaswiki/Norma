@@ -1,10 +1,319 @@
 namespace norma_cli
 
-test "v2 CLI --version emits exact norma 2.0.0" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+@derive(Copy)
+priv struct WriteCountState {
+    writes: u64 = 0u64
+}
+
+priv fn bump_writes(state: std.sync.Shared<std.sync.Mutex<WriteCountState>>) {
+    state.with { m => m.with { mut s => s.writes += 1u64 } }
+}
+
+priv layer WriteSpyFs(state: std.sync.Shared<std.sync.Mutex<WriteCountState>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        match how {
+            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => {}
+            _ => bump_writes(state)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        bump_writes(state)
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        bump_writes(state)
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        bump_writes(state)
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        bump_writes(state)
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        bump_writes(state)
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        bump_writes(state)
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+priv fn assert_cli_ok_json(args: Vec<str>) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { std.Malformed, std.json.Bad }
+{
+    std.sys.Stdio.Capture.clear_stdout()
+    let rc = run_cli_args(args)
+    assert rc == EXIT_OK
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    std.json.Value.parse(std.text.trim(out))?
+}
+
+test "v2 CLI --version, --help, exit codes, and redacted stderr logs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
         let rc = run_cli_args(["--version"])
         assert rc == EXIT_OK
-        let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out == "norma 2.0.0\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "norma 2.0.0\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_args(["--help"]) == EXIT_OK
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(help, "claim")
+        assert std.text.contains(help, "project")
+        assert std.text.contains(help, "deref")
+        assert std.text.contains(help, "inspect")
+        assert std.text.contains(help, "admin")
+        assert std.text.contains(help, "mcp")
+
+        // Unknown command -> EXIT_INVALID_ARG (2)
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["nonexistent"]) == EXIT_INVALID_ARG
+        let err_compact = std.sys.Stdio.Capture.stderr_text()?
+        assert std.text.starts_with(err_compact, "error: ")
+
+        // JSON log mode + secret redaction on stderr
+        let aws = "AKIA"
+        aws.push("IOSFODNN7EXAMPLE")
+        std.sys.Env.Test.set("NORMA_LOG_FORMAT", "json")
+        std.sys.Stdio.Capture.clear_stderr()
+        emit_redacted_err(.InvalidArgument { msg: "leaked $aws" }, true)
+        let err_json = std.sys.Stdio.Capture.stderr_text()?
+        assert !std.text.contains(err_json, aws)
+        let parsed = std.json.Value.parse(std.text.trim(err_json))?
+        let .Some(lvl) = parsed.get_view("level") else { assert false; return }
+        assert lvl.as_str() == .Some("error")
+    }
+}
+
+test "v2 CLI 5 verbs end-to-end with --json, --flag=val, XDG resolution, and ReadOnlyFs enforcement" {
+    let spy = std.sync.Shared.new_mutex(WriteCountState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { std.sys.MemFs, WriteSpyFs(spy), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg")
+
+        // 1. claim fact, rule, procedure, blob
+        let c1 = assert_cli_ok_json([
+            "--json", "claim", "--slot=svc:api.port", "--value=8080",
+            "--scope=repo=norma", "--trust=verified", "--session=s1",
+        ])?
+        let .Some(c1_obj) = c1.get_view("claim") else { assert false; return }
+        let .Some(c1_id_v) = c1_obj.get_view("id") else { assert false; return }
+        let .Some(c1_id) = c1_id_v.as_str() else { assert false; return }
+
+        // Supersede via --causes
+        let c2 = assert_cli_ok_json([
+            "claim", "--json", "--slot", "svc:api.port", "--value", "9090",
+            "--scope", "repo=norma", "--causes", c1_id,
+        ])?
+        let .Some(c2_obj) = c2.get_view("claim") else { assert false; return }
+        let .Some(c2_id_v) = c2_obj.get_view("id") else { assert false; return }
+        let .Some(c2_id) = c2_id_v.as_str() else { assert false; return }
+
+        // Claim rule with redirect and procedure with steps
+        let _ = assert_cli_ok_json([
+            "claim", "--json", "--kind=rule", "--slot=guard:deploy",
+            "--forbid", "--rule=no force push", "--redirect=use PR review", "--pin",
+        ])?
+        let _ = assert_cli_ok_json([
+            "claim", "--json", "--kind=procedure", "--slot=op:release",
+            "--triggers=release,tag", "--steps=test,build", "--expect=green",
+        ])?
+        let b1 = assert_cli_ok_json([
+            "claim", "--json", "--kind=blob", "--slot=doc:spec",
+            "--blob-data=hello-blob-payload", "--hint=spec",
+        ])?
+        assert b1.get_view("claim").is_some()
+
+        // Reset spy counter and verify ZERO mutations across ALL read-only commands!
+        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+
+        // 2. project (ReadOnlyFs enforced)
+        let proj = assert_cli_ok_json([
+            "project", "--json", "--query", "svc api port", "--scope", "repo=norma",
+            "--max-tokens=512", "--frame-id=f1", "--explain",
+        ])?
+        let .Some(ft_v) = proj.get_view("full_text") else { assert false; return }
+        let .Some(ft) = ft_v.as_str() else { assert false; return }
+        assert std.text.contains(ft, "9090")
+        assert proj.get_view("explanation").is_some()
+        let .Some(ph_v) = proj.get_view("prefix_hash") else { assert false; return }
+        let .Some(ph) = ph_v.as_str() else { assert false; return }
+
+        // KV prefix short-circuit
+        let proj2 = assert_cli_ok_json([
+            "project", "--json", "--query", "svc api port", "--scope", "repo=norma",
+            "--known-prefix-hash", ph,
+        ])?
+        let .Some(unch_v) = proj2.get_view("prefix_unchanged") else { assert false; return }
+        assert unch_v.as_bool() == .Some(true)
+
+        // 3. deref (ReadOnlyFs enforced)
+        let deref = assert_cli_ok_json(["deref", "--json", c2_id, "--provenance", "--byte-limit=4096"])?
+        let .Some(d_claims) = deref.get_view("claims") else { assert false; return }
+        assert d_claims.len() == 1u64
+        let .Some(d_prov) = deref.get_view("provenance") else { assert false; return }
+        assert d_prov.len() >= 1u64
+
+        // 4. inspect & inspect --doctor (ReadOnlyFs enforced)
+        let insp = assert_cli_ok_json(["inspect", "--json", "--slot", "svc:api.port", "--limit", "10"])?
+        let .Some(hist_v) = insp.get_view("history") else { assert false; return }
+        assert hist_v.len() >= 2u64
+
+        let doc = assert_cli_ok_json(["inspect", "--json", "--doctor"])?
+        let .Some(h_v) = doc.get_view("healthy") else { assert false; return }
+        assert h_v.as_bool() == .Some(true)
+
+        // 5. admin export --format jsonl --out - (ReadOnlyFs enforced)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_args(["admin", "export", "--format", "jsonl", "--out", "-"]) == EXIT_OK
+        let exported_lines = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(exported_lines, "svc:api.port")
+
+        // Verify ZERO writes occurred across project, deref, inspect, doctor, and stdout export!
+        let ro_writes = spy.with { m => m.with { mut s => s.writes } }
+        assert ro_writes == 0u64
+    }
+}
+
+test "v2 CLI --anchor-file auto-hashes and detects live drift + self-heals on revert" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.Fs.write("/ws/config.toml", std.bytes.of_str("port = 8080\n"))?
+
+        // Claim with --anchor-file (auto-hashed via hash_file_anchor)
+        let _ = assert_cli_ok_json([
+            "--data-dir", "/anchor-db", "--json", "claim",
+            "--slot", "cfg.port", "--value", "8080", "--anchor-file", "/ws/config.toml",
+        ])?
+
+        // Intact file -> active in project
+        let p1 = assert_cli_ok_json([
+            "--data-dir", "/anchor-db", "--json", "project",
+            "--query", "cfg port", "--check-anchors",
+        ])?
+        let .Some(ft1) = p1.get_view("full_text") else { assert false; return }
+        assert std.text.contains(match ft1.as_str() { .Some(s) => s, .None => "" }, "8080")
+
+        // Edit file on disk -> live Drifted (zero store mutations!)
+        std.sys.Fs.write("/ws/config.toml", std.bytes.of_str("port = 9999\n"))?
+        let p2 = assert_cli_ok_json([
+            "--data-dir", "/anchor-db", "--json", "project",
+            "--query", "cfg port", "--check-anchors",
+        ])?
+        let .Some(ft2) = p2.get_view("full_text") else { assert false; return }
+        assert !std.text.contains(match ft2.as_str() { .Some(s) => s, .None => "" }, "8080")
+
+        // Revert file -> self-heals back to active!
+        std.sys.Fs.write("/ws/config.toml", std.bytes.of_str("port = 8080\n"))?
+        let p3 = assert_cli_ok_json([
+            "--data-dir", "/anchor-db", "--json", "project",
+            "--query", "cfg port", "--check-anchors",
+        ])?
+        let .Some(ft3) = p3.get_view("full_text") else { assert false; return }
+        assert std.text.contains(match ft3.as_str() { .Some(s) => s, .None => "" }, "8080")
+    }
+}
+
+test "v2 CLI admin export, import, compact, bench, CRDT sync, and mcp verb" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        // Store A and Store B diverge independently
+        let _ = assert_cli_ok_json(["--data-dir", "/db-a", "--json", "claim", "--slot", "alpha.v", "--value", "1", "--session", "a"])?
+        let _ = assert_cli_ok_json(["--data-dir", "/db-a", "--json", "claim", "--slot", "shared.v", "--value", "from-a", "--session", "a"])?
+        let _ = assert_cli_ok_json(["--data-dir", "/db-b", "--json", "claim", "--slot", "beta.v", "--value", "2", "--session", "b"])?
+        let _ = assert_cli_ok_json(["--data-dir", "/db-b", "--json", "claim", "--slot", "shared.v", "--value", "from-b", "--session", "b"])?
+
+        // Export B to JSONL and sync A <- B.jsonl, and sync B <- /db-a (directory sync!)
+        let exp = assert_cli_ok_json(["--data-dir", "/db-b", "--json", "admin", "export", "--format", "jsonl", "--out", "/b.jsonl"])?
+        let .Some(ec) = exp.get_view("claims_exported") else { assert false; return }
+        assert ec.as_u64() == .Some(2u64)
+
+        let sync_a = assert_cli_ok_json(["--data-dir", "/db-a", "--json", "admin", "sync", "/b.jsonl"])?
+        let .Some(a_added) = sync_a.get_view("merged_added") else { assert false; return }
+        assert a_added.as_u64() == .Some(2u64)
+        let .Some(a_cont) = sync_a.get_view("contested_slots") else { assert false; return }
+        assert a_cont.as_u64() == .Some(1u64)
+
+        let sync_b = assert_cli_ok_json(["--data-dir", "/db-b", "--json", "admin", "sync", "/db-a"])?
+        let .Some(b_cont) = sync_b.get_view("contested_slots") else { assert false; return }
+        assert b_cont.as_u64() == .Some(1u64)
+
+        // Verify CRDT convergence: A and B have identical active & contested counts
+        let insp_a = assert_cli_ok_json(["--data-dir", "/db-a", "--json", "inspect"])?
+        let insp_b = assert_cli_ok_json(["--data-dir", "/db-b", "--json", "inspect"])?
+        assert insp_a.get_view("counts") == insp_b.get_view("counts")
+
+        // Compact, markdown/backup export, import, bench
+        let _ = assert_cli_ok_json(["--data-dir", "/db-a", "--json", "admin", "compact"])?
+        let _ = assert_cli_ok_json(["--data-dir", "/db-a", "--json", "admin", "export", "--format", "markdown", "--out", "/wiki"])?
+        let _ = assert_cli_ok_json(["--data-dir", "/db-a", "--json", "admin", "export", "--format", "backup", "--out", "/bak"])?
+        std.sys.Fs.create_dir_mode("/db-c", 0o700u32)?
+        let imp_v = assert_cli_ok_json(["--data-dir", "/db-c", "--json", "admin", "import", "--verify-only", "/b.jsonl"])?
+        assert imp_v.get_view("verify_only") == .Some(.Bool { value: true })
+        let imp_d = assert_cli_ok_json(["--data-dir", "/db-c", "--json", "admin", "import", "--dry-run", "/b.jsonl"])?
+        assert imp_d.get_view("dry_run") == .Some(.Bool { value: true })
+        let imp = assert_cli_ok_json(["--data-dir", "/db-c", "--json", "admin", "import", "/b.jsonl"])?
+        let .Some(ic) = imp.get_view("claims_imported") else { assert false; return }
+        assert ic.as_u64() == .Some(2u64)
+
+        let bench = assert_cli_ok_json(["--data-dir", "/db-bench", "--json", "admin", "bench", "--count=5"])?
+        let .Some(bw) = bench.get_view("claims_written") else { assert false; return }
+        assert bw.as_u64() == .Some(5u64)
+
+        // MCP verb via Stdio.Capture
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n")
+        assert run_cli_args(["--data-dir", "/db-a", "mcp"]) == EXIT_OK
+        let mcp_out = std.sys.Stdio.Capture.stdout_text()?
+        let mcp_v = std.json.Value.parse(std.text.trim(mcp_out))?
+        let .Some(idv) = mcp_v.get_view("id") else { assert false; return }
+        assert idv.as_i64() == .Some(9i64)
+    }
+}
+
+test "v2 CLI dry-run/verify-only create zero files on empty dir and blob redacts/strict-rejects secrets" {
+    let spy = std.sync.Shared.new_mutex(WriteCountState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { std.sys.MemFs, WriteSpyFs(spy), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.create_dir_mode("/empty-ro", 0o700u32)?
+        std.sys.Fs.write("/empty.jsonl", b"")?
+        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+
+        let cmp = assert_cli_ok_json(["--data-dir", "/empty-ro", "--json", "admin", "compact", "--dry-run"])?
+        assert cmp.get_view("dry_run") == .Some(.Bool { value: true })
+        let imp_v = assert_cli_ok_json(["--data-dir", "/empty-ro", "--json", "admin", "import", "--verify-only", "/empty.jsonl"])?
+        assert imp_v.get_view("verify_only") == .Some(.Bool { value: true })
+        let imp_d = assert_cli_ok_json(["--data-dir", "/empty-ro", "--json", "admin", "import", "--dry-run", "/empty.jsonl"])?
+        assert imp_d.get_view("dry_run") == .Some(.Bool { value: true })
+
+        let ro_writes = spy.with { m => m.with { mut s => s.writes } }
+        assert ro_writes == 0u64
+
+        // P0-1: blob --strict-secrets rejects raw secret; default .Redact persists redacted blob
+        let aws = "AKIA"
+        aws.push("IOSFODNN7EXAMPLE")
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_strict = run_cli_args([
+            "--data-dir", "/blob-strict", "--json", "claim", "--kind=blob",
+            "--slot=sec.blob", "--blob-data", aws.clone(), "--hint=h", "--strict-secrets",
+        ])
+        assert rc_strict == EXIT_ERROR
+
+        let br = assert_cli_ok_json([
+            "--data-dir", "/blob-redact", "--json", "claim", "--kind=blob",
+            "--slot=sec.blob", "--blob-data", "key=$aws", "--hint=h",
+        ])?
+        let .Some(br_claim) = br.get_view("claim") else { assert false; return }
+        let .Some(br_blobs) = br_claim.get_view("blobs") else { assert false; return }
+        let .Some(bid_v) = br_blobs.at_view(0u64) else { assert false; return }
+        let .Some(bid) = bid_v.as_str() else { assert false; return }
+        let dr = assert_cli_ok_json(["--data-dir", "/blob-redact", "--json", "deref", bid])?
+        assert !std.text.contains(std.json.Value.encode(dr), aws)
     }
 }

@@ -12,7 +12,7 @@ Use Python 3.11+ for packaging. From the repository root, run
 
 ```bash
 bash scripts/package-linux.sh
-version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+version=$(python3 -B -c 'from pathlib import Path; from scripts.package_preview import read_workspace_version; print(read_workspace_version(Path(".")))')
 bundle="norma-${version}-linux-x64.mcpb"
 (cd target && sha256sum -c "$bundle.sha256")
 python3 -B -m unittest -v scripts/test_mcp_registry.py

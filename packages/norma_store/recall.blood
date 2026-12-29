@@ -85,3 +85,266 @@ pub struct ProjectResponse {
     @std.Json(omit_empty: true)
     pub explanation: Option<ExplainReport> = .None
 }
+
+priv struct RecallOutput {
+    pub hits: Vec<QueryHit>, pub ranked_delta: Vec<norma_core.RankedClaim>, pub truth_table: Vec<norma_core.Claim>,
+    pub conflicts: Vec<ConflictSummary>, pub contested_notices: Vec<norma_core.ContestedNotice>,
+    pub drifted_count: u64, pub explanation: Option<ExplainReport>,
+}
+priv struct ScoredDoc { pub doc_id: u32, pub score_milli: u64, pub channels: Vec<str>, pub trust_r: u8, pub seq: u64, pub claim_id: str }
+
+priv fn idf_milli(total_docs: u64, df: u64) -> u64 {
+    if total_docs == 0u64 || df == 0u64 { return 1000u64 }
+    let num = std.f64.max(0.5, total_docs.to_f64() - df.to_f64() + 0.5)
+    let m = (std.f64.ln(1.0 + num / (df.to_f64() + 0.5)) * 1200.0).to_u64()
+    if m < 500u64 { 500u64 } else if m > 5000u64 { 5000u64 } else { m }
+}
+
+priv fn dedup<T: std.Eq + std.Hash + std.Clone>(xs: [T]) -> Vec<T> {
+    let seen: Set<T> = Set.new(); let out: Vec<T> = []
+    for x in xs { if seen.insert(x.clone()) { out.push(x.clone()) } }; out
+}
+
+priv fn extract_query_tokens_raw(query: str, entities: [str]) -> Vec<str> {
+    let out: Vec<str> = []; let seen: Set<str> = Set.new()
+    for w in std.text.split_whitespace(std.text.ascii_lower_str(query)) {
+        let t = std.text.trim_matches(w, "?!.,;:'\"()[]{}")
+        if !t.is_empty() && seen.insert(t.clone()) { out.push(t) }
+    }
+    for e in entities {
+        let el = std.text.ascii_lower_str(std.text.trim(e))
+        if !el.is_empty() && seen.insert(el.clone()) { out.push(el) }
+    }
+    out
+}
+
+priv fn detect_query_date_ms(tokens: [str]) -> Option<i64> {
+    for t in tokens {
+        if t.len() == 10u64 && std.text.byte(t, 4u64) == '-' && std.text.byte(t, 7u64) == '-' {
+            if (try norma_core.parse_iso_date_ms(t)) is .Ok(ms) { return .Some(ms) }
+        }
+    }
+    .None
+}
+
+priv fn has_recency_cue(ql: str) -> bool {
+    std.text.contains(ql, "latest") || std.text.contains(ql, "recent") || std.text.contains(ql, "current")
+        || std.text.contains(ql, "today") || std.text.contains(ql, "最新") || std.text.contains(ql, "最近") || std.text.contains(ql, "当前")
+}
+
+priv fn collect_claim_blobs(c: norma_core.Claim, cat: BlobCatalog) -> Vec<norma_core.BlobMeta> {
+    let out: Vec<norma_core.BlobMeta> = []; let seen: Set<str> = Set.new()
+    if c.payload is .Blob { blob_id, .. } && seen.insert(blob_id.clone()) && cat.metas.get_view_str(blob_id) is .Some(m) { out.push(m.to_owned()) }
+    for bid in c.blobs { if seen.insert(bid.clone()) && cat.metas.get_view_str(bid) is .Some(m) { out.push(m.to_owned()) } }
+    out
+}
+
+priv fn score_contested_match(claims: [norma_core.Claim], tip_idxs: [u32], slot: str, ql: str, raw_toks: [str], q_terms: [str], q_concepts: [u16]) -> bool {
+    let sl = std.text.ascii_lower_str(slot); let (subj, key) = split_slot_parts(sl)
+    if ql == sl { return true }
+    for tok in raw_toks { if tok == sl || tok == subj || (!key.is_empty() && tok == key) || (tok.len() >= 3u64 && std.text.starts_with(sl, tok)) { return true } }
+    for st in norma_core.tokenize_terms(slot) { for qt in q_terms { if st == qt { return true } } }
+    for sc in norma_core.extract_concepts(slot) { for qc in q_concepts { if sc == qc { return true } } }
+    for ti in tip_idxs { for a in claims[ti.to_u64()].anchors { if a is .FileDigest { path, .. } { let pl = std.text.ascii_lower_str(path); for tok in raw_toks { if tok == pl || std.text.ends_with(pl, tok) { return true } } } } }
+    false
+}
+
+priv fn cmp_scored_doc(a: ScoredDoc, b: ScoredDoc) -> Ordering {
+    if a.score_milli != b.score_milli { return if a.score_milli > b.score_milli { .Less } else { .Greater } }
+    if a.trust_r != b.trust_r { return if a.trust_r > b.trust_r { .Less } else { .Greater } }
+    if a.seq != b.seq { return if a.seq > b.seq { .Less } else { .Greater } }
+    std.text.cmp(a.claim_id, b.claim_id)
+}
+
+priv fn doc_eligible(d: DocEntry, c: norma_core.Claim, req: ProjectRequest) -> bool {
+    !(d.is_tentative && (!req.include_tentative || c.session != req.session)) && c.scope.subsumes(req.target_scope)
+}
+
+priv fn claim_matches_anchor(c: norma_core.Claim, raw_toks: [str]) -> bool {
+    for a in c.anchors {
+        if a is .FileDigest { path, .. } {
+            let pl = std.text.ascii_lower_str(path)
+            for tok in raw_toks { if tok == pl || (tok.len() >= 4u64 && std.text.ends_with(pl, tok)) { return true } }
+            if std.path.file_name_view(pl) is .Some(bn) {
+                for tok in raw_toks { if tok == bn { return true } }
+            }
+        }
+    }
+    false
+}
+
+priv fn run_recall(req: ProjectRequest, claims: [norma_core.Claim], idx: SpaceIndex, blobs: BlobCatalog, now_ms: i64) -> RecallOutput {
+    let total_docs = idx.docs.len(); let lim = if req.limit == 0u64 { 12u64 } else { req.limit }
+    let has_query = !std.text.trim_view(req.query).is_empty() || !req.active_entities.is_empty()
+    let ql = std.text.ascii_lower_str(req.query); let raw_toks = extract_query_tokens_raw(req.query, req.active_entities.view_of())
+    let combined_q = req.query.clone(); for e in req.active_entities { combined_q.push(" "); combined_q.push(e) }
+    let q_terms = dedup(norma_core.tokenize_terms(combined_q).view_of())
+    let q_concepts = dedup(norma_core.extract_concepts(combined_q).view_of())
+    let q_tris = dedup(norma_core.extract_trigrams(combined_q).view_of())
+    let raw_cap = (req.max_tokens.to_u64() / 10u64) + 32u64; let truth_cap = if raw_cap > 512u64 { 512u64 } else { raw_cap }
+    let truth_table: Vec<norma_core.Claim> = []
+    for d in idx.docs {
+        if truth_table.len() >= truth_cap && !d.is_pinned_rule { break }
+        let c = claims[d.claim_idx.to_u64()]
+        if doc_eligible(d, c, req) { truth_table.push(c.clone()) }
+    }
+    let conflicts: Vec<ConflictSummary> = []; let notices: Vec<norma_core.ContestedNotice> = []; let drifted_count: u64 = 0u64
+    for ce in idx.contested {
+        if ce.tip_indices.is_empty() || !claims[ce.tip_indices[0].to_u64()].scope.subsumes(req.target_scope) { continue }
+        if !has_query || score_contested_match(claims, ce.tip_indices.view_of(), ce.slot, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of()) {
+            let tids: Vec<str> = []; let tips: Vec<norma_core.Claim> = []
+            for ti in ce.tip_indices { let tc = claims[ti.to_u64()]; tids.push(tc.id.clone()); tips.push(tc.clone()) }
+            conflicts.push(ConflictSummary { slot: ce.slot.clone(), conflict_id: ce.conflict_id.clone(), tip_count: tips.len(), tip_ids: move tids })
+            notices.push(norma_core.ContestedNotice { slot: ce.slot.clone(), conflict_id: ce.conflict_id.clone(), count: tips.len(), tips: move tips })
+        }
+    }
+    for di in idx.drifted_indices { if claims[di.to_u64()].scope.subsumes(req.target_scope) { drifted_count += 1u64 } }
+
+    let scored: Vec<ScoredDoc> = []; let excl_exp: Vec<ExplainCandidate> = []; let total_cands: u64 = 0u64
+    if !has_query {
+        let cap_nq = if lim * 4u64 > 64u64 { lim * 4u64 } else { 64u64 }
+        for d in idx.docs {
+            let c = claims[d.claim_idx.to_u64()]
+            if !doc_eligible(d, c, req) { continue }
+            total_cands += 1u64
+            let sc = 1000u64 + (if d.is_pinned_rule { 2000u64 } else { 0u64 }) + c.scope.specificity().to_u64() * 150u64 + trust_rank(c.trust).to_u64() * 100u64
+            scored.push(ScoredDoc { doc_id: d.doc_id, score_milli: sc, channels: ["truth_table"], trust_r: trust_rank(c.trust), seq: c.seq, claim_id: c.id.clone() })
+            if scored.len() >= cap_nq { break }
+        }
+    } else {
+        let cands = bitmap.Roaring.new(); let pfx_hits = bitmap.Roaring.new()
+        let broad_keys: Vec<str> = []; let has_unknown_tok = false
+        for tok in raw_toks {
+            let matched_tok = false
+            if idx.entity_postings.get_view_str(tok) is .Some(p) {
+                matched_tok = true
+                if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { broad_keys.push(tok.clone()) }
+            }
+            if idx.anchor_postings.get_view_str(tok) is .Some(p) {
+                matched_tok = true
+                if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) }
+            }
+            if tok.len() >= 3u64 {
+                idx.slot_trie.for_each_prefix(std.bytes.of_str(tok), { _k, p =>
+                    matched_tok = true
+                    posting_union_into(p, mut cands); posting_union_into(p, mut pfx_hits)
+                })
+            }
+            if !matched_tok && idx.term_postings.get_view_str(tok) is .None && tok.len() >= 3u64 { has_unknown_tok = true }
+        }
+        for qt in q_terms {
+            if idx.term_postings.get_view_str(qt) is .Some(p) {
+                if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { broad_keys.push(qt.clone()) }
+            }
+        }
+        for qc in q_concepts { if idx.concept_postings.get_view(qc) is .Some(p) && posting_len(p) <= 1024u64 { posting_union_into(p, mut cands) } }
+        let tri_cnt: Map<u32, u32> = Map.new()
+        let min_tri = if q_tris.len() <= 2u64 { 1u32 } else { 2u32 }
+        if cands.is_empty() || has_unknown_tok {
+            for qg in q_tris {
+                if idx.trigram_postings.get_view(qg) is .Some(p) && posting_len(p) <= 2048u64 {
+                    match p {
+                        .One(did) => { let _ = tri_cnt.update_or_insert(did, { => 1u32 }, { mut cnt => cnt += 1u32 }) }
+                        .Many(r) => r.for_each { did => let _ = tri_cnt.update_or_insert(did, { => 1u32 }, { mut cnt => cnt += 1u32 }) }
+                    }
+                }
+            }
+            tri_cnt.for_each { did, cnt => if cnt >= min_tri { let _ = cands.insert(did) } }
+        }
+        if cands.is_empty() && !broad_keys.is_empty() {
+            let bset = bitmap.Roaring.new(); let init = false
+            for bk in broad_keys {
+                if idx.term_postings.get_view_str(bk) is .Some(p) {
+                    if !init { posting_union_into(p, mut bset); init = true }
+                    else if p is .Many(r) { bset.intersection_with(r) }
+                    else if p is .One(x) { let kept = bset.contains(x); bset.clear(); if kept { let _ = bset.insert(x) } }
+                }
+            }
+            let added: u64 = 0u64
+            bset.for_each { did => if added < 128u64 { let _ = cands.insert(did); added += 1u64 } }
+        }
+        let date_ms = detect_query_date_ms(raw_toks.view_of()); let recency = has_recency_cue(ql)
+        let base_map: Map<u32, ScoredDoc> = Map.new(); let seeds: Vec<(u32, u64)> = []
+        let cand_ids = cands.to_vec(); total_cands = cand_ids.len()
+        for did in cand_ids {
+            let d = idx.docs[did.to_u64()]; let c = claims[d.claim_idx.to_u64()]
+            if !doc_eligible(d, c, req) {
+                if req.explain && excl_exp.len() < 32u64 { excl_exp.push(ExplainCandidate { claim_id: c.id.clone(), slot: c.slot.clone(), score_milli: 0u64, selected: false, reason: if d.is_tentative { "tentative_excluded" } else { "scope_mismatch" }, channels: [] }) }
+                continue
+            }
+            let slot_lower = std.text.ascii_lower_str(c.slot); let (subj_lower, key_lower) = split_slot_parts(slot_lower)
+            let chans: Vec<str> = []; let s1: u64 = 0u64; let exact_h = ql == slot_lower; let slot_h = false; let ent_h = false
+            for tok in raw_toks { if tok == slot_lower { exact_h = true }; if tok == subj_lower || (!key_lower.is_empty() && tok == key_lower) { slot_h = true } }
+            for ae in req.active_entities {
+                let ael = std.text.ascii_lower_str(std.text.trim(ae))
+                if ael == slot_lower { exact_h = true }
+                if idx.entity_postings.get_view_str(ael) is .Some(ep) && posting_contains(ep, did) { ent_h = true }
+            }
+            if exact_h { s1 += 12_000u64; chans.push("exact") }
+            if slot_h { s1 += 4_500u64; chans.push("slot") }
+            if pfx_hits.contains(did) && !exact_h && !slot_h { s1 += 2_500u64; chans.push("prefix") }
+            if ent_h { s1 += 3_500u64; chans.push("entity") }
+            let s2_lex: u64 = 0u64; let t_hits: u64 = 0u64
+            for qt in q_terms {
+                if idx.term_postings.get_view_str(qt) is .Some(tp) && posting_contains(tp, did) {
+                    t_hits += 1u64; let norm = (idf_milli(total_docs, posting_len(tp)) * 10u64) / (8u64 + d.term_count.to_u64())
+                    s2_lex += if norm < 300u64 { 300u64 } else { norm }
+                }
+            }
+            if t_hits > 0u64 { if t_hits >= 2u64 && !q_terms.is_empty() { s2_lex += (t_hits * 1_400u64) / q_terms.len() }; chans.push("surface") }
+            let s2_tri: u64 = 0u64; let thits = match tri_cnt.get_view(did) { .Some(v) => v.to_u64(), .None => 0u64 }
+            if thits >= min_tri.to_u64() && !q_tris.is_empty() {
+                let denom = q_tris.len() + d.trigram_count.to_u64() - thits + 1u64
+                let sim = (thits * 4_000u64) / (if denom == 0u64 { 1u64 } else { denom })
+                if sim >= 250u64 { s2_tri = if sim > 3_500u64 { 3_500u64 } else { sim }; chans.push("trigram") }
+            }
+            let s3: u64 = 0u64; let c_hits: u64 = 0u64
+            for qc in q_concepts { if idx.concept_postings.get_view(qc) is .Some(cp) && posting_contains(cp, did) { c_hits += 1u64; s3 += idf_milli(total_docs, posting_len(cp)) } }
+            if c_hits > 0u64 && !q_concepts.is_empty() {
+                let cov = (c_hits * 3_500u64) / q_concepts.len(); let prec = (c_hits * 2_000u64) / (if d.concept_count == 0u32 { 1u64 } else { d.concept_count.to_u64() })
+                s3 += if c_hits >= 2u64 || q_concepts.len() == 1u64 { cov + prec } else { cov / 2u64 }; chans.push("concept")
+            }
+            let s4: u64 = if claim_matches_anchor(c, raw_toks.view_of()) { chans.push("anchor"); 4_000u64 } else { 0u64 }
+            let base = s1 + s2_lex + s2_tri + s3 + s4
+            if base == 0u64 || (chans.len() == 1u64 && chans[0] == "trigram" && s2_tri < 600u64) { continue }
+            let tboost: u64 = 0u64
+            if date_ms is .Some(dms) { if (if c.created_ms >= dms { c.created_ms - dms } else { dms - c.created_ms }) <= 604_800_000i64 { tboost = 2_000u64; chans.push("temporal") } }
+            else if recency && c.created_ms <= now_ms && (now_ms - c.created_ms) <= 604_800_000i64 { tboost = 500u64; chans.push("temporal") }
+            let total = base + tboost + c.scope.specificity().to_u64() * 150u64 + trust_rank(c.trust).to_u64() * 75u64
+            if s1 + s2_lex + s3 + s4 >= 2_500u64 { seeds.push((did, total)) }
+            base_map.insert(did, ScoredDoc { doc_id: did, score_milli: total, channels: move chans, trust_r: trust_rank(c.trust), seq: c.seq, claim_id: c.id.clone() })
+        }
+        seeds.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+        let top_seeds: Vec<(u32, u64)> = []; let scap = if seeds.len() < 12u64 { seeds.len() } else { 12u64 }
+        for i in 0u64..scap { top_seeds.push(seeds[i]) }
+        graph_expand_hops(idx.graph, top_seeds.view_of(), 3u8).for_each { did, info =>
+            let d = idx.docs[did.to_u64()]; let c = claims[d.claim_idx.to_u64()]
+            if !doc_eligible(d, c, req) { return }
+            let pct = if info.0 == 1u8 { 35u64 } else if info.0 == 2u8 { 20u64 } else { 10u64 }
+            let cap = if info.0 == 1u8 { 3_500u64 } else if info.0 == 2u8 { 2_000u64 } else { 1_000u64 }
+            let raw_b = (info.1 * pct) / 100u64; let boost = if raw_b > cap { cap } else { raw_b }
+            if boost < 400u64 { return }
+            let _ = base_map.update_or_insert(
+                did,
+                { => ScoredDoc { doc_id: did, score_milli: boost + c.scope.specificity().to_u64() * 150u64 + trust_rank(c.trust).to_u64() * 75u64, channels: ["graph"], trust_r: trust_rank(c.trust), seq: c.seq, claim_id: c.id.clone() } },
+                { mut sd => sd.score_milli += boost; sd.channels.push("graph") },
+            )
+        }
+        base_map.for_each { _k, sd => scored.push(sd.clone()) }
+    }
+    scored.sort_by { a, b => cmp_scored_doc(a, b) }
+    let hits: Vec<QueryHit> = []; let ranked: Vec<norma_core.RankedClaim> = []; let sel_exp: Vec<ExplainCandidate> = []
+    for sd in scored {
+        let d = idx.docs[sd.doc_id.to_u64()]; let c = claims[d.claim_idx.to_u64()]
+        if hits.len() < lim {
+            let line = norma_core.format_claim_line(c); let cb = collect_claim_blobs(c, blobs)
+            hits.push(QueryHit { claim: c.clone(), line: move line, score_milli: sd.score_milli, channels: sd.channels.clone(), blobs: cb.clone() })
+            ranked.push(norma_core.RankedClaim { claim: c.clone(), score_milli: sd.score_milli, channels: sd.channels.clone(), blobs: move cb })
+            if req.explain { sel_exp.push(ExplainCandidate { claim_id: c.id.clone(), slot: c.slot.clone(), score_milli: sd.score_milli, selected: true, reason: "ranked_top_k", channels: sd.channels.clone() }) }
+        } else if req.explain && excl_exp.len() < 32u64 {
+            excl_exp.push(ExplainCandidate { claim_id: c.id.clone(), slot: c.slot.clone(), score_milli: sd.score_milli, selected: false, reason: "below_limit", channels: sd.channels.clone() })
+        }
+    }
+    let explanation: Option<ExplainReport> = if req.explain { Option.Some(ExplainReport { space: req.space.clone(), total_candidates: total_cands, selected: move sel_exp, excluded: move excl_exp }) } else { Option.None }
+    RecallOutput { hits: move hits, ranked_delta: move ranked, truth_table: move truth_table, conflicts: move conflicts, contested_notices: move notices, drifted_count: drifted_count, explanation: move explanation }
+}

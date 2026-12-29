@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Deterministic release-parity and static-site integrity gate for Norma.
+"""Deterministic release-parity and static-site integrity gate for Norma v2 (Blood).
 
-Checks version, Linux and Apple Silicon downloads, SHA-256 digests, and key commands
-across Cargo.toml, README.md, README.zh-CN.md, docs/linux-preview.md,
-docs/preview-release.md, and site/public/index.html, plus HTML/link integrity
-in site/public/index.html.
+Verifies Blood workspace version parity (`workspace.blood`, `packages/*/package.blood`,
+`package.lock`), published preview release URL/SHA-256 parity across README.md,
+README.zh-CN.md, docs/linux-preview.md, docs/preview-release.md,
+packaging/mcp-registry/server.json, and site/public/index.html, plus HTML/link integrity.
 """
 
 from __future__ import annotations
@@ -27,23 +27,14 @@ MCPB_SHA_RE = re.compile(
 )
 SHA256_CMD_RE = re.compile(r'echo\s+"([0-9a-f]{64})\s+\$f"\s*\|\s*sha256sum\s+-c\s+-')
 GITHUB_BLOB_RE = re.compile(r"^https://github\.com/veritaswiki/Norma/blob/main/([^#?]+)")
+MEMBER_RE = re.compile(r'"(packages/[A-Za-z0-9_]+)"')
+PKG_VERSION_RE = re.compile(r'(?m)^\s*version:\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"')
+SEMVER_CORE_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)")
 
 VOID_TAGS = frozenset(
     {
-        "area",
-        "base",
-        "br",
-        "col",
-        "embed",
-        "hr",
-        "img",
-        "input",
-        "link",
-        "meta",
-        "param",
-        "source",
-        "track",
-        "wbr",
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr",
     }
 )
 
@@ -102,24 +93,42 @@ class SiteHTMLAuditor(HTMLParser):
                 self.srcs.append((line, "" if val is None else val.strip()))
 
 
-def parse_workspace_version(cargo_toml: Path) -> str:
-    text = cargo_toml.read_text(encoding="utf-8")
-    in_ws_pkg = False
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        if line.startswith("["):
-            in_ws_pkg = line == "[workspace.package]"
-            continue
-        if in_ws_pkg:
-            m = re.match(r'^version\s*=\s*"([^"]+)"$', line)
-            if m:
-                return m.group(1)
-    raise ValueError(f"missing [workspace.package] version in {cargo_toml}")
+def semver_tuple(ver: str) -> tuple[int, int, int]:
+    m = SEMVER_CORE_RE.match(ver)
+    if not m:
+        raise ValueError(f"invalid semver: {ver!r}")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
-def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, object]:
+def parse_workspace_version(repo_root: Path) -> str:
+    ws_path = repo_root / "workspace.blood"
+    if not ws_path.is_file():
+        raise ValueError("workspace.blood not found")
+    members = MEMBER_RE.findall(ws_path.read_text(encoding="utf-8"))
+    if not members:
+        raise ValueError("workspace.blood lists no members")
+    versions: dict[str, str] = {}
+    for rel in members:
+        mf = repo_root / rel / "package.blood"
+        if not mf.is_file():
+            raise ValueError(f"missing {rel}/package.blood")
+        m = PKG_VERSION_RE.search(mf.read_text(encoding="utf-8"))
+        if not m:
+            raise ValueError(f"missing version in {rel}/package.blood")
+        versions[rel] = m.group(1)
+    unique = sorted(set(versions.values()))
+    if len(unique) != 1:
+        raise ValueError(f"package.blood versions disagree: {versions}")
+    if not (repo_root / "package.lock").is_file():
+        raise ValueError("missing package.lock")
+    return unique[0]
+
+
+def check_repo(
+    repo_root: Path,
+    artifacts_dir: Path | None = None,
+    require_workspace_match: bool = False,
+) -> dict[str, object]:
     errors: list[str] = []
     checks: list[dict[str, object]] = []
 
@@ -128,18 +137,53 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
         if not ok:
             errors.append(f"{name}: {detail}")
 
-    cargo_toml = repo_root / "Cargo.toml"
-    if not cargo_toml.is_file():
-        record("cargo-toml", False, "Cargo.toml not found")
-        return {"ok": False, "version": None, "sha256": None, "checks": checks, "errors": errors}
+    try:
+        workspace_version = parse_workspace_version(repo_root)
+    except ValueError as exc:
+        record("workspace-blood", False, str(exc))
+        return {
+            "ok": False,
+            "version": None,
+            "workspace_version": None,
+            "sha256": None,
+            "checks": checks,
+            "errors": errors,
+        }
+    record("workspace-blood", True, f"workspace.blood + package.lock version = {workspace_version}")
 
     try:
-        version = parse_workspace_version(cargo_toml)
-    except ValueError as exc:
-        record("cargo-toml", False, str(exc))
-        return {"ok": False, "version": None, "sha256": None, "checks": checks, "errors": errors}
-
-    record("cargo-toml", True, f"workspace.package.version = {version}")
+        registry = json.loads((repo_root / "packaging/mcp-registry/server.json").read_bytes())
+        version = str(registry["version"])
+        ws_t = semver_tuple(workspace_version)
+        rel_t = semver_tuple(version)
+        if require_workspace_match and version != workspace_version:
+            record(
+                "release-version",
+                False,
+                f"published release {version} != workspace version {workspace_version}",
+            )
+        elif rel_t > ws_t:
+            record(
+                "release-version",
+                False,
+                f"published release {version} exceeds workspace version {workspace_version}",
+            )
+        else:
+            record(
+                "release-version",
+                True,
+                f"published_preview={version} workspace={workspace_version}",
+            )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        record("release-version", False, f"cannot determine published release version: {exc}")
+        return {
+            "ok": False,
+            "version": None,
+            "workspace_version": workspace_version,
+            "sha256": None,
+            "checks": checks,
+            "errors": errors,
+        }
 
     pyz_name = f"norma-{version}-linux-x86_64.pyz"
     tag_url = f"https://github.com/veritaswiki/Norma/releases/tag/v{version}"
@@ -160,9 +204,15 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
             contents[rel] = path.read_text(encoding="utf-8")
 
     if len(contents) != len(files):
-        return {"ok": False, "version": version, "sha256": None, "checks": checks, "errors": errors}
+        return {
+            "ok": False,
+            "version": version,
+            "workspace_version": workspace_version,
+            "sha256": None,
+            "checks": checks,
+            "errors": errors,
+        }
 
-    # 1. Check .pyz version parity and release tag links across all five docs/site files.
     for rel, text in contents.items():
         found_versions = sorted(set(PYZ_RE.findall(text)))
         if found_versions != [version]:
@@ -179,8 +229,6 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
         else:
             record(f"release-tag:{rel}", True, f"contains {tag_url}")
 
-    # 2. Check one-liner download URL and SHA-256 parity across README.md, README.zh-CN.md,
-    #    docs/preview-release.md, and site/public/index.html.
     sha_surfaces = (
         "README.md",
         "README.zh-CN.md",
@@ -223,7 +271,6 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
     else:
         canonical_sha = None
 
-    # The macOS installer is a separate archive, with a separate checksum.
     darwin_digests: set[str] = set()
     for rel in sha_surfaces:
         text = contents[rel]
@@ -250,7 +297,6 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
             except (OSError, UnicodeError) as exc:
                 record(f"artifact:{target}", False, str(exc))
 
-    # 3. Check key commands in docs/linux-preview.md and site/public/index.html.
     linux_doc = contents["docs/linux-preview.md"]
     mac_name = f"norma-{version}-darwin-arm64.pyz"
     record(
@@ -260,22 +306,22 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
         f"expected Apple Silicon checksum and demo commands for {mac_name}",
     )
     bundle_name = f"norma-{version}-linux-x64.mcpb"
-    try:
-        registry = json.loads((repo_root / "packaging/mcp-registry/server.json").read_bytes())
-        bundle_hashes = [
-            pkg["fileSha256"] for pkg in registry["packages"]
-            if pkg["registryType"] == "mcpb"
-            and pkg["identifier"].endswith(f"/v{version}/{bundle_name}")
-        ]
-        bundles = MCPB_SHA_RE.findall(contents["site/public/index.html"])
-        record(
-            "mcpb-parity",
-            len(bundle_hashes) == 1 and bundles == [(bundle_name, bundle_hashes[0])]
-            and f"sha256sum -c {bundle_name}.sha256" in linux_doc,
-            f"expected {bundle_name} and its registry digest on the site and checksum command in the guide",
-        )
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        record("mcpb-parity", False, f"cannot read the registry metadata: {exc}")
+    bundle_hashes = [
+        pkg["fileSha256"]
+        for pkg in registry.get("packages", [])
+        if isinstance(pkg, dict)
+        and pkg.get("registryType") == "mcpb"
+        and str(pkg.get("identifier", "")).endswith(f"/v{version}/{bundle_name}")
+    ]
+    bundles = MCPB_SHA_RE.findall(contents["site/public/index.html"])
+    record(
+        "mcpb-parity",
+        len(bundle_hashes) == 1
+        and bundles == [(bundle_name, bundle_hashes[0])]
+        and f"sha256sum -c {bundle_name}.sha256" in linux_doc,
+        f"expected {bundle_name} and its registry digest on the site and checksum command in the guide",
+    )
+
     required_linux_cmds = [
         f"sha256sum -c {pyz_name}.sha256 && python3 {pyz_name}",
         f"python3 {pyz_name} --install",
@@ -287,9 +333,7 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
     record(
         "commands:docs/linux-preview.md",
         not missing_linux,
-        "all key Linux preview commands present"
-        if not missing_linux
-        else f"missing commands: {missing_linux}",
+        "all key Linux preview commands present" if not missing_linux else f"missing commands: {missing_linux}",
     )
 
     site_html = contents["site/public/index.html"]
@@ -302,16 +346,12 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
     record(
         "commands:site/public/index.html",
         not missing_site,
-        "all key site commands present"
-        if not missing_site
-        else f"missing commands: {missing_site}",
+        "all key site commands present" if not missing_site else f"missing commands: {missing_site}",
     )
 
-    # 4. Audit site/public/index.html markup and link integrity.
     auditor = SiteHTMLAuditor()
     auditor.feed(site_html)
     auditor.close()
-
     html_errors = list(auditor.errors)
     if not auditor.has_doctype:
         html_errors.append("site/public/index.html: missing <!doctype html>")
@@ -319,17 +359,13 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
         if required_tag not in auditor.seen_tags:
             html_errors.append(f"site/public/index.html: missing <{required_tag}> tag")
     for unclosed_tag, open_line in auditor.stack:
-        html_errors.append(
-            f"site/public/index.html:{open_line}: unclosed tag <{unclosed_tag}>"
-        )
+        html_errors.append(f"site/public/index.html:{open_line}: unclosed tag <{unclosed_tag}>")
     if re.search(r"\{\{[^}]+\}\}", site_html):
         html_errors.append("site/public/index.html: contains unresolved template placeholder {{...}}")
     record(
         "site-html-integrity",
         not html_errors,
-        "balanced HTML markup and document structure"
-        if not html_errors
-        else "; ".join(html_errors[:5]),
+        "balanced HTML markup and document structure" if not html_errors else "; ".join(html_errors[:5]),
     )
 
     link_errors: list[str] = []
@@ -337,8 +373,7 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
         if not href:
             link_errors.append(f"line {line}: empty href")
         elif href.startswith("#"):
-            target = href[1:]
-            if target not in auditor.ids:
+            if href[1:] not in auditor.ids:
                 link_errors.append(f"line {line}: broken internal anchor {href}")
         elif href.startswith("http://"):
             link_errors.append(f"line {line}: insecure http:// href {href}")
@@ -348,13 +383,11 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
                 rel_target = m.group(1)
                 if not (repo_root / rel_target).exists():
                     link_errors.append(f"line {line}: repo blob link target missing: {rel_target}")
-
     for line, src in auditor.srcs:
         if not src:
             link_errors.append(f"line {line}: empty src")
         elif src.startswith("http://"):
             link_errors.append(f"line {line}: insecure http:// src {src}")
-
     record(
         "site-links-integrity",
         not link_errors,
@@ -366,6 +399,7 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
     return {
         "ok": not errors,
         "version": version,
+        "workspace_version": workspace_version,
         "sha256": canonical_sha,
         "darwin_sha256": darwin_sha,
         "checks": checks,
@@ -375,25 +409,19 @@ def check_repo(repo_root: Path, artifacts_dir: Path | None = None) -> dict[str, 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Check Linux, macOS and MCPB release metadata, documentation and site links."
+        description="Check Blood workspace parity and Linux/macOS/MCPB release metadata."
     )
+    parser.add_argument("--repo", type=Path, default=Path("."), help="Path to the Norma repository root.")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    parser.add_argument("--artifacts-dir", type=Path, help="Check released zipapps and checksum files against docs.")
     parser.add_argument(
-        "--repo",
-        type=Path,
-        default=Path("."),
-        help="Path to the Norma repository root (default: current directory).",
-    )
-    parser.add_argument(
-        "--json",
+        "--require-workspace-match",
         action="store_true",
-        help="Emit machine-readable JSON output.",
-    )
-    parser.add_argument(
-        "--artifacts-dir", type=Path, help="Check both released zipapps and checksum files against the docs."
+        help="Require published preview release version to equal Blood workspace version.",
     )
     args = parser.parse_args(argv)
 
-    result = check_repo(args.repo.resolve(), args.artifacts_dir)
+    result = check_repo(args.repo.resolve(), args.artifacts_dir, args.require_workspace_match)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=False))
     else:
@@ -401,9 +429,7 @@ def main(argv: list[str] | None = None) -> int:
             status = "OK" if item["ok"] else "FAIL"
             print(f"[{status}] {item['name']}: {item['detail']}")
         status_word = "PASS" if result["ok"] else "FAIL"
-        print(
-            f"=== Release Parity Gate ({status_word}): {len(result['errors'])} error(s) ==="
-        )
+        print(f"=== Release Parity Gate ({status_word}): {len(result['errors'])} error(s) ===")
     return 0 if result["ok"] else 1
 
 

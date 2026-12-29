@@ -1,12 +1,374 @@
 namespace norma_mcp
 
-test "v2 MCP tool arg structs derive JsonSchema cleanly" {
-    let _ = MemClaimArgs.json_schema()
-    let _ = MemProjectArgs.json_schema()
-    let _ = MemDerefArgs.json_schema()
-    let _ = MemInspectArgs.json_schema()
-    assert TOOL_MEM_CLAIM == "mem_claim"
-    assert TOOL_MEM_PROJECT == "mem_project"
-    assert TOOL_MEM_DEREF == "mem_deref"
-    assert TOOL_MEM_INSPECT == "mem_inspect"
+priv fn assert_valid_json(raw: [u8]) -> std.json.Value fails { std.Malformed, std.json.Bad } {
+    let text = std.text.from_utf8_slice(raw)?
+    assert !text.is_empty()
+    let val = std.json.Value.parse(text)?
+    assert !val.is_null()
+    val
+}
+
+priv fn assert_rpc_error_code(resp: std.json.Value, expected_code: i64) {
+    let .Some(err) = resp.get_view("error") else { assert false; return }
+    let .Some(cv) = err.get_view("code") else { assert false; return }
+    assert cv.as_i64() == .Some(expected_code)
+}
+
+priv fn assert_tool_ok_payload(resp: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    assert resp.get_view("error").is_none()
+    let .Some(res) = resp.get_view("result") else { assert false; return .Null }
+    if res.get_view("isError") is .Some(ie) {
+        assert ie.as_bool() != .Some(true)
+    }
+    let .Some(content) = res.get_view("content") else { assert false; return .Null }
+    let .Some(first) = content.at_view(0u64) else { assert false; return .Null }
+    let .Some(tv) = first.get_view("text") else { assert false; return .Null }
+    let .Some(txt) = tv.as_str() else { assert false; return .Null }
+    std.json.Value.parse(txt)?
+}
+
+priv fn assert_tool_is_error(resp: std.json.Value) -> str {
+    assert resp.get_view("error").is_none()
+    let .Some(res) = resp.get_view("result") else { assert false; return "" }
+    let .Some(ie) = res.get_view("isError") else { assert false; return "" }
+    assert ie.as_bool() == .Some(true)
+    let .Some(content) = res.get_view("content") else { assert false; return "" }
+    let .Some(first) = content.at_view(0u64) else { assert false; return "" }
+    let .Some(tv) = first.get_view("text") else { assert false; return "" }
+    match tv.as_str() { .Some(s) => s, .None => { assert false; "" } }
+}
+
+test "v2 MCP flat tool schemas pass AST hygiene and stay compact" {
+    let tools = tool_definitions_json()
+    assert tools.len() == 4u64
+    let names: Vec<str> = []
+    for t in tools {
+        let .Some(nv) = t.get_view("name") else { assert false; continue }
+        let .Some(n) = nv.as_str() else { assert false; continue }
+        names.push(n)
+        let .Some(schema) = t.get_view("inputSchema") else { assert false; continue }
+        assert verify_flat_schema_hygiene(schema.clone())
+        let enc = std.json.Value.encode(schema.clone())
+        assert !std.text.contains(enc, "$$ref")
+        assert !std.text.contains(enc, "$$defs")
+        assert !std.text.contains(enc, "oneOf")
+        assert !std.text.contains(enc, "anyOf")
+        assert !std.text.contains(enc, "allOf")
+    }
+    assert names == [TOOL_MEM_CLAIM, TOOL_MEM_PROJECT, TOOL_MEM_DEREF, TOOL_MEM_INSPECT]
+    let list_json = std.json.Value.encode(vec_to_json_list(tools))
+    assert list_json.len() < 8_192u64
+
+    // Negative hygiene checks
+    let bad_anyof = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}}}")?
+    assert !verify_flat_schema_hygiene(bad_anyof)
+    let bad_ref = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"x\":{\"$$ref\":\"#/$$defs/Foo\"}}}")?
+    assert !verify_flat_schema_hygiene(bad_ref)
+    let bad_union_type = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"string\",\"null\"]}}}")?
+    assert !verify_flat_schema_hygiene(bad_union_type)
+}
+
+test "MCP handshake, ping, notifications, and JSON-RPC error codes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let store = norma_store.Store.open("/mcp-err", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig {})
+        defer McpSession.close(move sess)
+
+        // Blank line returns None
+        assert sess.handle_line_bytes(b"   \t  ").is_none()
+
+        // initialize
+        let init_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}"
+        let .Some(init_bytes) = sess.handle_line_bytes(init_req) else { assert false; return }
+        let init_resp = assert_valid_json(init_bytes)?
+        let .Some(init_res) = init_resp.get_view("result") else { assert false; return }
+        let .Some(pv) = init_res.get_view("protocolVersion") else { assert false; return }
+        assert pv.as_str() == .Some(MCP_PROTOCOL_VERSION)
+
+        // notifications/initialized produces no response
+        assert sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}").is_none()
+
+        // ping
+        let .Some(ping_bytes) = sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}") else { assert false; return }
+        let ping_resp = assert_valid_json(ping_bytes)?
+        assert ping_resp.get_view("result").is_some()
+
+        // tools/list
+        let .Some(list_bytes) = sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}") else { assert false; return }
+        let list_resp = assert_valid_json(list_bytes)?
+        let .Some(list_res) = list_resp.get_view("result") else { assert false; return }
+        let .Some(tools_val) = list_res.get_view("tools") else { assert false; return }
+        assert tools_val.len() == 4u64
+
+        // -32700 parse error
+        let .Some(e_parse) = sess.handle_line_bytes(b"{not-json") else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(e_parse)?, -32700i64)
+
+        // -32600 invalid request
+        let .Some(e_inv) = sess.handle_line_bytes(b"[]") else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(e_inv)?, -32600i64)
+
+        // -32601 unknown method
+        let .Some(e_meth) = sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"unknown/op\"}") else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(e_meth)?, -32601i64)
+
+        // -32601 unknown tool
+        let .Some(e_tool) = sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_bogus\",\"arguments\":{}}}") else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(e_tool)?, -32601i64)
+
+        // -32602 unknown field (deny_unknown_fields)
+        let .Some(e_unk) = sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"a.b\",\"value\":\"1\",\"extra_field\":true}}}") else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(e_unk)?, -32602i64)
+
+        // -32602 missing required field
+        let .Some(e_miss) = sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"value\":\"1\"}}}") else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(e_miss)?, -32602i64)
+    }
+}
+
+test "MCP batching enforces max 32 items and skips notifications" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = norma_store.Store.open("/mcp-batch", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig {})
+        defer McpSession.close(move sess)
+
+        // Notification-only batch returns None
+        let notif_batch = b"[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]"
+        assert sess.handle_line_bytes(notif_batch).is_none()
+
+        // Mixed batch of 32 requests succeeds
+        let batch32 = "["
+        for i in 0u64..32u64 {
+            if i > 0u64 { batch32.push(",") }
+            batch32.push("{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"ping\"}")
+        }
+        batch32.push("]")
+        let .Some(r32) = sess.handle_line_bytes(std.bytes.of_str(batch32)) else { assert false; return }
+        let v32 = assert_valid_json(r32)?
+        assert v32.is_array()
+        assert v32.len() == 32u64
+
+        // Batch of 33 requests fails with -32600
+        let batch33 = "["
+        for i in 0u64..33u64 {
+            if i > 0u64 { batch33.push(",") }
+            batch33.push("{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"ping\"}")
+        }
+        batch33.push("]")
+        let .Some(r33) = sess.handle_line_bytes(std.bytes.of_str(batch33)) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(r33)?, -32600i64)
+    }
+}
+
+test "MCP serve_stdio drains oversized >256 KiB line and stays synchronized" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let store = norma_store.Store.open("/mcp-overflow", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig {})
+        defer McpSession.close(move sess)
+
+        let huge = std.bytes.Bytes.with_capacity(270_100u64)
+        for _ in 0u64..270_000u64 { huge.push_byte('a') }
+        huge.push_byte(10u8)
+        huge.push_str("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ping\"}\n")
+        std.sys.Stdio.Capture.feed(huge.view_of())
+
+        serve_stdio(mut sess)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = std.text.split(std.text.trim(out), "\n")
+        assert lines.len() == 2u64
+
+        let err_v = std.json.Value.parse(lines[0])?
+        assert_rpc_error_code(err_v, -32600i64)
+
+        let ok_v = std.json.Value.parse(lines[1])?
+        let .Some(idv) = ok_v.get_view("id") else { assert false; return }
+        assert idv.as_i64() == .Some(77i64)
+        assert ok_v.get_view("result").is_some()
+    }
+}
+
+priv fn synthetic_aws_canary() -> str {
+    let s = "AKIA"
+    s.push("IOSFODNN7EXAMPLE")
+    s
+}
+
+priv fn synthetic_gh_canary() -> str {
+    let s = "ghp_"
+    s.push("1234567890abcdef1234567890abcdef1234")
+    s
+}
+
+@derive(Copy)
+priv struct McpWriteCount {
+    writes: u64 = 0u64
+}
+
+priv layer McpWriteSpyFs(state: std.sync.Shared<std.sync.Mutex<McpWriteCount>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        match how {
+            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => {}
+            _ => state.with { m => m.with { mut s => s.writes += 1u64 } }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        state.with { m => m.with { mut s => s.writes += 1u64 } }
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        state.with { m => m.with { mut s => s.writes += 1u64 } }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        state.with { m => m.with { mut s => s.writes += 1u64 } }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+test "MCP firewall rejects @secret: tags, StrictReject secrets, blob secrets, and -32003 read-only writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let aws = synthetic_aws_canary()
+        let gh = synthetic_gh_canary()
+
+        // StrictReject session
+        let store_s = norma_store.Store.open("/mcp-fw-strict", norma_store.StoreConfig { redact_mode: .StrictReject })?
+        let sess_s = McpSession.new(move store_s, McpConfig { redact_mode: .StrictReject })
+        defer McpSession.close(move sess_s)
+
+        // @secret:* tag via unicode escape (\u0040)
+        let tag_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_deref\",\"arguments\":{\"ids\":[\"\\u0040secret:prod_key\"]}}}"
+        let .Some(tag_r) = sess_s.handle_line_bytes(tag_req) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(tag_r)?, -32022i64)
+
+        // StrictReject raw secret canary (fact and blob)
+        let aws_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"auth.key\",\"value\":\"$aws\"}}}"
+        let .Some(aws_r) = sess_s.handle_line_bytes(std.bytes.of_str(aws_req)) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(aws_r)?, -32022i64)
+
+        let blob_strict = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"blob.sec\",\"kind\":\"blob\",\"blob_data\":\"$aws\",\"hint\":\"h\"}}}"
+        let .Some(bs_r) = sess_s.handle_line_bytes(std.bytes.of_str(blob_strict)) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(bs_r)?, -32022i64)
+
+        // Default Redact session: blob_data secret is redacted before persisting (P0-1)
+        let store_r = norma_store.Store.open("/mcp-fw-redact", norma_store.StoreConfig { redact_mode: .Redact })?
+        let sess_r = McpSession.new(move store_r, McpConfig { redact_mode: .Redact })
+        defer McpSession.close(move sess_r)
+        let blob_red = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"blob.red\",\"kind\":\"blob\",\"blob_data\":\"key=$aws\",\"hint\":\"h\"}}}"
+        let .Some(br_b) = sess_r.handle_line_bytes(std.bytes.of_str(blob_red)) else { assert false; return }
+        let br_p = assert_tool_ok_payload(assert_valid_json(br_b)?)?
+        let .Some(br_claim) = br_p.get_view("claim") else { assert false; return }
+        let .Some(br_blobs) = br_claim.get_view("blobs") else { assert false; return }
+        let .Some(bid_v) = br_blobs.at_view(0u64) else { assert false; return }
+        let .Some(bid) = bid_v.as_str() else { assert false; return }
+        let deref_b = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_deref\",\"arguments\":{\"ids\":[\"$bid\",\"$aws\"]}}}"
+        let .Some(db_r) = sess_r.handle_line_bytes(std.bytes.of_str(deref_b)) else { assert false; return }
+        let db_text = std.text.from_utf8_slice(db_r)?
+        assert !std.text.contains(db_text, aws)
+
+        let insp_sec = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"space\":\"$aws\"}}}"
+        let .Some(is_r) = sess_r.handle_line_bytes(std.bytes.of_str(insp_sec)) else { assert false; return }
+        let is_text = std.text.from_utf8_slice(is_r)?
+        assert !std.text.contains(is_text, aws)
+
+        // Egress text scrubber truncates UTF-8 safely
+        let red = norma_core.Redactor.compiled()
+        let clipped = scrub_egress_text(red, "你好世界-1234567890-abcdef", 20u64)
+        assert clipped.len() <= 20u64
+        let scrubbed_secret = scrub_egress_text(red, "token=$gh", 256u64)
+        assert !std.text.contains(scrubbed_secret, gh)
+
+        // Read-only store write returns -32003
+        let ro_store = norma_store.Store.open_ro("/mcp-fw-strict")?
+        let ro_sess = McpSession.new(move ro_store, McpConfig {})
+        defer McpSession.close(move ro_sess)
+        let ro_req = b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"svc.port\",\"value\":\"8080\"}}}"
+        let .Some(ro_r) = ro_sess.handle_line_bytes(ro_req) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(ro_r)?, -32003i64)
+    }
+}
+
+test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadOnlyFs reads, and tool isError" {
+    let spy = std.sync.Shared.new_mutex(McpWriteCount {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { std.sys.MemFs, McpWriteSpyFs(spy), std.sys.Clock.Test } {
+        let store = norma_store.Store.open("/mcp-e2e", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig { session: "agent-1" })
+        defer McpSession.close(move sess)
+
+        // 1. mem_claim with idempotency_key
+        let c1_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"app\",\"slot\":\"svc:api.port\",\"value\":\"8080\",\"idempotency_key\":\"k1\"}}}"
+        let .Some(c1_b) = sess.handle_line_bytes(c1_req) else { assert false; return }
+        let c1_p = assert_tool_ok_payload(assert_valid_json(c1_b)?)?
+        let .Some(c1_claim) = c1_p.get_view("claim") else { assert false; return }
+        let .Some(c1_id_v) = c1_claim.get_view("id") else { assert false; return }
+        let .Some(c1_id) = c1_id_v.as_str() else { assert false; return }
+
+        // Repeat with same (space, idempotency_key) -> cached identical result
+        let .Some(c1_dup_b) = sess.handle_line_bytes(c1_req) else { assert false; return }
+        let c1_dup_p = assert_tool_ok_payload(assert_valid_json(c1_dup_b)?)?
+        assert c1_dup_p == c1_p
+
+        // Same idempotency_key in different space creates a new claim
+        let c_other_req = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"other\",\"slot\":\"svc:api.port\",\"value\":\"7070\",\"idempotency_key\":\"k1\"}}}"
+        let .Some(c_other_b) = sess.handle_line_bytes(c_other_req) else { assert false; return }
+        let c_other_p = assert_tool_ok_payload(assert_valid_json(c_other_b)?)?
+        assert c_other_p != c1_p
+
+        // 2. Supersede 8080 -> 9090 via causes
+        let sup_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"app\",\"slot\":\"svc:api.port\",\"value\":\"9090\",\"causes\":[\"$c1_id\"]}}}"
+        let .Some(sup_b) = sess.handle_line_bytes(std.bytes.of_str(sup_req)) else { assert false; return }
+        let sup_p = assert_tool_ok_payload(assert_valid_json(sup_b)?)?
+        let .Some(sup_claim) = sup_p.get_view("claim") else { assert false; return }
+        let .Some(sup_id_v) = sup_claim.get_view("id") else { assert false; return }
+        let .Some(sup_id) = sup_id_v.as_str() else { assert false; return }
+
+        // Tool-level isError on forbid rule without redirect
+        let pink_req = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"app\",\"slot\":\"guard:push\",\"kind\":\"rule\",\"forbid\":true,\"rule\":\"no direct push\"}}}"
+        let .Some(pink_b) = sess.handle_line_bytes(pink_req) else { assert false; return }
+        let pink_err = assert_tool_is_error(assert_valid_json(pink_b)?)
+        assert std.text.contains(pink_err, "redirect")
+
+        // Reset spy before MCP read-only tools (enforced under ReadOnlyFs)
+        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+
+        // 3. mem_project + KV prefix short-circuit
+        let proj_req = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"app\",\"query\":\"svc api port\",\"max_tokens\":512}}}"
+        let .Some(proj_b) = sess.handle_line_bytes(proj_req) else { assert false; return }
+        let proj_p = assert_tool_ok_payload(assert_valid_json(proj_b)?)?
+        let .Some(ft_v) = proj_p.get_view("full_text") else { assert false; return }
+        let .Some(ft) = ft_v.as_str() else { assert false; return }
+        assert std.text.contains(ft, "9090")
+        let .Some(ph_v) = proj_p.get_view("prefix_hash") else { assert false; return }
+        let .Some(ph) = ph_v.as_str() else { assert false; return }
+
+        let proj2_req = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"app\",\"query\":\"svc api port\",\"max_tokens\":512,\"known_prefix_hash\":\"$ph\"}}}"
+        let .Some(proj2_b) = sess.handle_line_bytes(std.bytes.of_str(proj2_req)) else { assert false; return }
+        let proj2_p = assert_tool_ok_payload(assert_valid_json(proj2_b)?)?
+        let .Some(unch_v) = proj2_p.get_view("prefix_unchanged") else { assert false; return }
+        assert unch_v.as_bool() == .Some(true)
+
+        // 4. mem_deref with provenance
+        let deref_req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_deref\",\"arguments\":{\"space\":\"app\",\"ids\":[\"$sup_id\"],\"include_provenance\":true}}}"
+        let .Some(deref_b) = sess.handle_line_bytes(std.bytes.of_str(deref_req)) else { assert false; return }
+        let deref_p = assert_tool_ok_payload(assert_valid_json(deref_b)?)?
+        let .Some(claims_v) = deref_p.get_view("claims") else { assert false; return }
+        assert claims_v.len() == 1u64
+        let .Some(prov_v) = deref_p.get_view("provenance") else { assert false; return }
+        assert prov_v.len() >= 1u64
+
+        // 5. mem_inspect with include_doctor
+        let insp_req = b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"space\":\"app\",\"slot\":\"svc:api.port\",\"include_doctor\":true}}}"
+        let .Some(insp_b) = sess.handle_line_bytes(insp_req) else { assert false; return }
+        let insp_p = assert_tool_ok_payload(assert_valid_json(insp_b)?)?
+        let .Some(doc_v) = insp_p.get_view("doctor") else { assert false; return }
+        let .Some(healthy_v) = doc_v.get_view("healthy") else { assert false; return }
+        assert healthy_v.as_bool() == .Some(true)
+
+        // Verify ZERO writes occurred across mem_project, mem_deref, and mem_inspect+doctor
+        let ro_writes = spy.with { m => m.with { mut s => s.writes } }
+        assert ro_writes == 0u64
+    }
 }

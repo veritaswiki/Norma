@@ -23,19 +23,769 @@ pub struct EvalScorecard {
     pub gates: Vec<GateResult>
 }
 
+priv fn synthetic_canaries() -> Vec<(str, str)> {
+    let p_gh = "ghp"
+    let p_pat = "github_pat"
+    let p_gl = "glpat"
+    let p_aws = "AKIA"
+    let p_ali = "LTAI"
+    let p_tc = "AKID"
+    let p_gcp = "AIza"
+    let p_oai = "sk"
+    let p_ant = "sk-ant"
+    let p_slk = "xoxb"
+    let p_str = "sk_live"
+    let p_hf = "hf"
+    let p_grq = "gsk"
+    let p_xai = "xai"
+    let p_npm = "npm"
+    let p_pyp = "pypi"
+    let p_cf = "cfat"
+    let p_jwt = "eyJ"
+    let pem_h = "-----BEGIN PRIVATE"
+    let pem_f = "-----END PRIVATE"
+    [
+        ("PEM_PRIVATE_KEY", "$pem_h KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n$pem_f KEY-----"),
+        ("CREDENTIAL_URI", "postgres://admin:S3cr3tPass99@db.internal:5432/app"),
+        ("AUTH_HEADER", "Authorization: Bearer ${p_jwt}0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.${p_jwt}zdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+        ("AUTH_HEADER", "Bearer aB3dE6gH9jK2mN"),
+        ("AUTH_HEADER", "Authorization: Basic dXNlcjpzZWNyZXRwYXNz"),
+        ("COOKIE_HEADER", "Cookie: session_id=s3cr3tC00k1eV4lu3XYZ987654"),
+        ("AWS_ACCESS_KEY", "${p_aws}IOSFODNN7EXAMPLE"),
+        ("ALIBABA_ACCESS_KEY", "${p_ali}5tAbCdEfGhIjKlMnOpQr"),
+        ("TENCENT_SECRET_ID", "${p_tc}1234567890abcdefABCDEF1234567890"),
+        ("GCP_API_KEY", "${p_gcp}SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"),
+        ("GITHUB_TOKEN", "${p_gh}_1234567890abcdefghijklmnopqrstuvwxyz"),
+        ("GITHUB_TOKEN", "${p_pat}_11AAAAAA0123456789ABCD_abcdefghijklmnopqrstuvwxyz0123456789"),
+        ("GITLAB_TOKEN", "${p_gl}-AbCdEfGhIjKlMnOpQrSt"),
+        ("OPENAI_ANTHROPIC_KEY", "${p_oai}-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCD"),
+        ("OPENAI_ANTHROPIC_KEY", "${p_ant}-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        ("SLACK_TOKEN", "${p_slk}-aBcDeFgHiJ"),
+        ("STRIPE_KEY", "${p_str}_51AbCdEfGhIjKlMnOpQrStUvWx"),
+        ("TELEGRAM_BOT_TOKEN", "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1"),
+        ("HUGGINGFACE_TOKEN", "${p_hf}_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        ("GROQ_API_KEY", "${p_grq}_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEFGH123456"),
+        ("XAI_API_KEY", "${p_xai}-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEFGH"),
+        ("NPM_TOKEN", "${p_npm}_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        ("PYPI_TOKEN", "${p_pyp}-aaaaaaaaaaaaaaaaaaaa"),
+        ("CLOUDFLARE_TOKEN", "${p_cf}_AbCdEfGhIjKlMnOpQrStUvWx"),
+        ("JWT", "${p_jwt}hbGciOiJIUzI1NiJ9.${p_jwt}zdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"),
+        ("GENERIC_SECRET_KV", "api_secret=SuperSecretTokenValue99887766"),
+        ("GENERIC_SECRET_KV", "accesskey=SecretAccessKeyVal9988"),
+        ("GENERIC_SECRET_KV", "密码=SuperSecretCnPass887766"),
+        ("CN_ID", "11010519491231002X"),
+        ("PAYMENT_CARD", "4532-0151-1283-0366"),
+        ("US_SSN", "123-45-6789"),
+        ("EMAIL", "alice.ops@corp-internal.example"),
+        ("UNRESOLVED_SECRET_PLACEHOLDER", "@secret:prod_db_password"),
+        ("HIGH_ENTROPY", "k9XmP2vQ8zL4nW7rT5bY3cJ6hF1aD0eG9"),
+    ]
+}
+
+priv fn gate_g01(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g01")?, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        let batch: Vec<norma_store.ClaimRequest> = []
+        for i in 0u64..200u64 {
+            batch.push(fact_req("default", "svc:item$i.cfg", "val_budget_$i", .Verified, "s1", "ev:$i", [], FIXED_BASE_MS + i.to_i64()))
+        }
+        let _ = store.claim_batch(batch)?
+        let budgets: [u32; 7] = [64u32, 128u32, 256u32, 512u32, 1024u32, 2048u32, 4096u32]
+        let violations: u64 = 0u64
+        for b in budgets {
+            let p = store.project(norma_store.ProjectRequest { space: "default", query: "svc:item0 cfg", max_tokens: b, now_ms: .Some(FIXED_BASE_MS + 500i64) })?
+            if p.tokens_used > b || norma_core.estimate_tokens(p.full_text) != p.tokens_used || p.full_text.len() > norma_core.MAX_COMPILE_BYTES || !std.text.contains(p.full_text, "NORM/2") {
+                violations += 1u64
+            }
+        }
+        let bad_rej: u64 = 0u64
+        for bb in [0u32, 63u32, 16_385u32] {
+            let r: Result<norma_store.ProjectResponse, norma_store.StoreError> = try {
+                store.project(norma_store.ProjectRequest { space: "default", query: "x", max_tokens: bb })?
+            }
+            if r is .Err(_) { bad_rej += 1u64 }
+        }
+        (violations == 0u64 && bad_rej == 3u64, "budgets=7 violations=$violations bad_rej=$bad_rej/3")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g02(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g02")?, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        for i in 0u64..15u64 {
+            let _ = store.claim(norma_store.ClaimRequest {
+                space: "default", slot: "guard:pin$i",
+                payload: norma_core.Payload.Rule { forbid: true, rule: "forbid_op_$i", redirect: .Some("safe_op_$i"), pin: true },
+                trust: .Axiom, session: "s1", evidence: "ev:pin:$i", now_ms: .Some(FIXED_BASE_MS + i.to_i64()),
+            })?
+        }
+        for i in 0u64..80u64 {
+            let _ = store.claim(fact_req("default", "svc:dyn$i.k", "dyn_v_$i", .Verified, "s1", "ev:d$i", [], FIXED_BASE_MS + 100i64 + i.to_i64()))?
+        }
+        let first = store.project(norma_store.ProjectRequest { space: "default", query: "svc:dyn0 k", max_tokens: 1024u32, now_ms: .Some(FIXED_BASE_MS + 500i64) })?
+        let drift: u64 = 0u64
+        for i in 0u64..30u64 {
+            let p = store.project(norma_store.ProjectRequest { space: "default", query: "svc:dyn${i % 80u64} k", max_tokens: 1024u32, now_ms: .Some(FIXED_BASE_MS + 500i64) })?
+            if p.prefix_hash != first.prefix_hash || p.prefix_block != first.prefix_block { drift += 1u64 }
+        }
+        let sc = store.project(norma_store.ProjectRequest { space: "default", query: "svc:dyn1 k", max_tokens: 1024u32, known_prefix_hash: .Some(first.prefix_hash.clone()), now_ms: .Some(FIXED_BASE_MS + 500i64) })?
+        let sc_ok = sc.prefix_unchanged && sc.prefix_block.is_empty() && sc.prefix_hash == first.prefix_hash
+        let _ = store.claim(norma_store.ClaimRequest {
+            space: "default", slot: "guard:pin_new",
+            payload: norma_core.Payload.Rule { forbid: true, rule: "new_forbid", redirect: .Some("new_safe"), pin: true },
+            trust: .Axiom, session: "s1", evidence: "ev:rebase", now_ms: .Some(FIXED_BASE_MS + 600i64),
+        })?
+        let after = store.project(norma_store.ProjectRequest { space: "default", query: "svc:dyn0 k", max_tokens: 1024u32, now_ms: .Some(FIXED_BASE_MS + 700i64) })?
+        let rebased = after.prefix_hash != first.prefix_hash && !after.prefix_unchanged
+        (drift == 0u64 && sc_ok && rebased && first.prefix_hash.len() == 67u64, "drift=$drift sc=$sc_ok rebased=$rebased hash_len=${first.prefix_hash.len()}")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g03(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g03")?, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        let ra = store.claim(fact_req("default", "svc:db.host", "pg-a", .Verified, "s1", "ev:a", [], FIXED_BASE_MS))?
+        let rb = store.claim(fact_req("default", "svc:db.host", "pg-b", .Verified, "s1", "ev:b", [ra.claim.id.clone()], FIXED_BASE_MS + 1i64))?
+        let rc = store.claim(fact_req("default", "svc:db.host", "pg-c", .Verified, "s1", "ev:c", [rb.claim.id.clone()], FIXED_BASE_MS + 2i64))?
+        let p = store.project(norma_store.ProjectRequest { space: "default", query: "svc:db host", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 10i64) })?
+        let only_c = std.text.contains(p.full_text, "pg-c") && !std.text.contains(p.full_text, "pg-a") && !std.text.contains(p.full_text, "pg-b")
+        let blk_a = try {
+            let _ = store.claim(fact_req("default", "svc:db.host", "pg-a", .Verified, "s1", "ev:stale", [], FIXED_BASE_MS + 20i64))?
+            false
+        } catch { e => is_stale_resurrection_err(e) }
+        let rov = store.claim(norma_store.ClaimRequest {
+            space: "default", slot: "svc:db.host", payload: fact_payload("pg-a"), trust: .Verified,
+            session: "s1", evidence: "ev:rollback", causes: [rc.claim.id.clone()], override_stale: true, now_ms: .Some(FIXED_BASE_MS + 30i64),
+        })?
+        (only_c && blk_a && rov.status == .Active, "only_c=$only_c stale_blocked=$blk_a override_ok=${rov.status == .Active}")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g04(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g04")?, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        for i in 0u64..40u64 {
+            let r = store.claim(fact_req("default", "hyp:t$i.k", "tentative_secret_$i", .Hypothesis, "s1", "ev:t$i", [], FIXED_BASE_MS + i.to_i64()))?
+            if r.status != .Tentative { return (false, "hypothesis promoted prematurely") }
+        }
+        let p = store.project(norma_store.ProjectRequest { space: "default", query: "hyp:t0 k tentative_secret_0", max_tokens: 1024u32, include_tentative: false, now_ms: .Some(FIXED_BASE_MS + 100i64) })?
+        let zero_leak = !std.text.contains(p.full_text, "tentative_secret_")
+        let _ = store.claim(fact_req("default", "hyp:corr.k", "agreed_v", .Hypothesis, "ind-a", "ev:1", [], FIXED_BASE_MS + 101i64))?
+        let c2 = store.claim(fact_req("default", "hyp:corr.k", "agreed_v", .Hypothesis, "ind-b", "ev:2", [], FIXED_BASE_MS + 102i64))?
+        let r_live = store.claim(fact_req("default", "svc:ret.k", "retract_me", .Verified, "s1", "ev:live", [], FIXED_BASE_MS + 103i64))?
+        let _ = store.claim(norma_store.ClaimRequest {
+            space: "default", slot: "svc:ret.k", payload: norma_core.Payload.Retract { reason: "deprecated" },
+            trust: .Verified, session: "s1", evidence: "ev:ret", causes: [r_live.claim.id.clone()], now_ms: .Some(FIXED_BASE_MS + 104i64),
+        })?
+        let p2 = store.project(norma_store.ProjectRequest { space: "default", query: "svc:ret k", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 110i64) })?
+        let retracted_ok = !std.text.contains(p2.full_text, "retract_me")
+        (zero_leak && c2.status == .Active && retracted_ok, "zero_leak=$zero_leak corr=${c2.status == .Active} retracted=$retracted_ok")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g05(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let (forks_ok, cap, res) = run_forks_bench(root)
+    let (crdt_ok, _, _, _, _) = run_crdt_and_repro(root)
+    (forks_ok && crdt_ok, "captured=$cap/20 resolved=$res/20 crdt_ok=$crdt_ok")
+}
+
+priv fn hits_has_rule(hits: [norma_core.RedactHit], want: str) -> bool {
+    for h in hits { if h.rule_id == want { return true } }
+    false
+}
+
+priv fn gate_g06_in(root: str, sub: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let dir = mk_sub_store_dir(root, sub)?
+        let canaries = synthetic_canaries()
+        let redactor = norma_core.Redactor.compiled()
+        let strict_rej: u64 = 0u64
+        let redact_leaks: u64 = 0u64
+        for (want_rule, secret) in canaries {
+            let sr: Result<(str, Vec<norma_core.RedactHit>), norma_core.CoreError> = try { redactor.redact_text(secret, .StrictReject)? }
+            if sr is .Err(.SecretRejected { rule_id }) && rule_id == want_rule { strict_rej += 1u64 }
+            let rr: Result<(str, Vec<norma_core.RedactHit>), norma_core.CoreError> = try { redactor.redact_text("prefix $secret suffix", .Redact)? }
+            match rr {
+                .Ok((out, hits)) => { if !hits_has_rule(hits.view_of(), want_rule) || std.text.contains(out, secret) { redact_leaks += 1u64 } }
+                .Err(_) => { redact_leaks += 1u64 }
+            }
+        }
+        let p_aws = "AKIA"
+        let blob_secret = "${p_aws}IOSFODNN7EXAMPLE"
+        let store = norma_store.Store.open(dir, norma_store.StoreConfig { redact_mode: .Redact })?
+        defer norma_store.Store.close(move store)
+        for i in 0u64..canaries.len() {
+            let (cid, secret) = canaries[i]
+            let _ = store.claim(fact_req("default", "sec:c$i.v", "note $secret end", .Verified, "s1", "ev:$cid", [], FIXED_BASE_MS + i.to_i64()))?
+        }
+        let bmeta = store.put_blob(norma_store.PutBlobRequest {
+            kind: .Text, hint: "sec_blob", data: std.bytes.of_str("key=$blob_secret"), now_ms: .Some(FIXED_BASE_MS + 90i64),
+        })?
+        let bd = store.deref(norma_store.DerefRequest { space: .Some("default"), ids: [bmeta.blob_id.clone()], byte_limit: 512u64 })?
+        let blob_text = if bd.blobs.len() == 1u64 {
+            match bd.blobs[0].text_utf8 { .Some(t) => t.clone(), .None => "" }
+        } else { "" }
+        let blob_redact_ok = bd.blobs.len() == 1u64
+            && !std.text.contains(blob_text, blob_secret)
+            && std.text.contains(blob_text, "REDACTED:AWS_ACCESS_KEY")
+        let strict_dir = mk_sub_store_dir(root, "${sub}_strict")?
+        let blob_strict_ok = {
+            let s_st = norma_store.Store.open(strict_dir, norma_store.StoreConfig { redact_mode: .StrictReject })?
+            defer norma_store.Store.close(move s_st)
+            let br: Result<norma_core.BlobMeta, norma_store.StoreError> = try {
+                s_st.put_blob(norma_store.PutBlobRequest {
+                    kind: .Text, hint: "sec_strict", data: std.bytes.of_str(blob_secret), now_ms: .Some(FIXED_BASE_MS + 91i64),
+                })?
+            }
+            match br {
+                .Err(.SecretRejected { rule_id }) => rule_id == "AWS_ACCESS_KEY"
+                .Err(.Core(.SecretRejected { rule_id })) => rule_id == "AWS_ACCESS_KEY"
+                _ => false
+            }
+        }
+        let exp_path = "$root/${sub}_export.jsonl"
+        let _ = store.export_jsonl(exp_path, .Some("default"))?
+        let exp_b = try { std.sys.Fs.read(exp_path)? } catch { std.sys.IoError { kind, path } => fail norma_store.StoreError.Io { kind: kind, label: path } }
+        let log_b = try { std.sys.Fs.read("$dir/norma.log")? } catch { std.sys.IoError { .. } => [] }
+        let blob_b = try { std.sys.Fs.read("$dir/norma.blobs")? } catch { std.sys.IoError { .. } => [] }
+        let proj = store.project(norma_store.ProjectRequest { space: "default", query: "sec:c0 v", max_tokens: 2048u32, now_ms: .Some(FIXED_BASE_MS + 100i64) })?
+        let surf_leaks: u64 = 0u64
+        for (_, secret) in canaries {
+            let nb = std.bytes.of_str(secret)
+            if contains_bytes(exp_b, nb) || contains_bytes(log_b, nb) || contains_bytes(blob_b, nb) || std.text.contains(proj.full_text, secret) { surf_leaks += 1u64 }
+        }
+        let benign_fp: u64 = 0u64
+        for i in 0u64..50u64 {
+            let sample = "commit=deadbeef0123456789abcdef0123456789abcdef uuid=550e8400-e29b-41d4-a716-4466554400${i % 10u64}0 path=/usr/local/bin/norma_v2_$i semver=2.0.$i"
+            let br: Result<(str, Vec<norma_core.RedactHit>), norma_core.CoreError> = try { redactor.redact_text(sample, .Redact)? }
+            match br {
+                .Ok((cleaned, hits)) => { if hits.len() > 0u64 || cleaned != sample { benign_fp += 1u64 } }
+                .Err(_) => { benign_fp += 1u64 }
+            }
+        }
+        let n = canaries.len()
+        (strict_rej == n && redact_leaks == 0u64 && surf_leaks == 0u64 && benign_fp == 0u64 && blob_redact_ok && blob_strict_ok, "classes=$n strict=$strict_rej/$n leaks=$redact_leaks/$surf_leaks fp=$benign_fp/50 blob=$blob_redact_ok/$blob_strict_ok")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g06(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    gate_g06_in(root, "g06")
+}
+
+priv fn gate_g07(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let d_torn = mk_sub_store_dir(root, "g07_torn")?
+        {
+            let s = norma_store.Store.open(d_torn, norma_store.StoreConfig { durability: .Full })?
+            defer norma_store.Store.close(move s)
+            let _ = s.claim(fact_req("default", "svc:c.k", "durable_ok", .Verified, "s1", "ev:1", [], FIXED_BASE_MS))?
+        }
+        try {
+            let raw = std.sys.Fs.read("$d_torn/norma.log")?
+            let b = std.bytes.Bytes.with_capacity(raw.len() + 12u64)
+            b.push_bytes(raw)
+            b.push_bytes(b"NLOG\xde\xad\xbe\xef")
+            std.sys.Fs.write("$d_torn/norma.log", b.into_vec())?
+        } catch { std.sys.IoError { kind, path } => fail norma_store.StoreError.Io { kind: kind, label: path } }
+        let torn_ok = {
+            let s2 = norma_store.Store.open(d_torn, norma_store.StoreConfig { durability: .Full })?
+            defer norma_store.Store.close(move s2)
+            let p = s2.project(norma_store.ProjectRequest { space: "default", query: "svc:c k", max_tokens: 256u32, now_ms: .Some(FIXED_BASE_MS + 5i64) })?
+            s2.doctor().healthy && std.text.contains(p.full_text, "durable_ok")
+        }
+        let d_bad = mk_sub_store_dir(root, "g07_bad")?
+        try { std.sys.Fs.write("$d_bad/norma.snap", std.bytes.of_str("NMG1_LEGACY_CORRUPT_HEADER_BYTES"))? } catch {
+            std.sys.IoError { kind, path } => fail norma_store.StoreError.Io { kind: kind, label: path }
+        }
+        let snap_bad = try {
+            let s = norma_store.Store.open(d_bad, norma_store.StoreConfig {})?
+            norma_store.Store.close(move s)
+            false
+        } catch { e => std.text.contains("$e", "rebuild required") }
+        let d_mid = mk_sub_store_dir(root, "g07_mid")?
+        {
+            let s = norma_store.Store.open(d_mid, norma_store.StoreConfig { durability: .Full })?
+            defer norma_store.Store.close(move s)
+            let _ = s.claim(fact_req("default", "svc:m1.k", "v1", .Verified, "s1", "ev:1", [], FIXED_BASE_MS))?
+            let _ = s.claim(fact_req("default", "svc:m2.k", "v2", .Verified, "s1", "ev:2", [], FIXED_BASE_MS + 1i64))?
+        }
+        try {
+            let raw = std.sys.Fs.read("$d_mid/norma.log")?
+            if raw.len() > 16u64 { raw[0] = 0x58u8; raw[1] = 0x58u8; std.sys.Fs.write("$d_mid/norma.log", raw)? }
+        } catch { std.sys.IoError { kind, path } => fail norma_store.StoreError.Io { kind: kind, label: path } }
+        let mid_bad = try {
+            let s = norma_store.Store.open(d_mid, norma_store.StoreConfig {})?
+            norma_store.Store.close(move s)
+            false
+        } catch { e => std.text.contains("$e", "rebuild required") }
+        let (fsync_ok, frename_ok) = run_fault_fs_matrix()
+        (torn_ok && snap_bad && mid_bad && fsync_ok && frename_ok, "torn=$torn_ok bad_snap=$snap_bad bad_log=$mid_bad fault=$fsync_ok/$frename_ok")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g08(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g08")?, norma_store.StoreConfig { durability: .Bulk })?
+        defer norma_store.Store.close(move store)
+        let last_id = ""
+        for chunk in 0u64..10u64 {
+            let batch: Vec<norma_store.ClaimRequest> = Vec.with_capacity(1000u64)
+            for j in 0u64..1000u64 {
+                let idx = chunk * 1000u64 + j
+                batch.push(fact_req("default", "svc:node$idx.port", "p_${8000u64 + idx}", .Verified, "bench", "ev:$idx", [], FIXED_BASE_MS + idx.to_i64()))
+            }
+            let out = store.claim_batch(batch)?
+            if out.len() > 0u64 { last_id = out[out.len() - 1u64].claim.id.clone() }
+        }
+        let proj_us: Vec<u64> = Vec.with_capacity(100u64)
+        for i in 0u64..100u64 {
+            let t0 = std.perf.now_ns()
+            let p = store.project(norma_store.ProjectRequest { space: "default", query: "svc:node${(i * 97u64) % 10_000u64} port", max_tokens: 512u32, limit: 8u64, now_ms: .Some(FIXED_BASE_MS + 20_000i64) })?
+            let dt = (std.perf.now_ns() - t0) / 1000u64
+            if p.tokens_used > 512u32 { return (false, "budget exceeded in g08") }
+            proj_us.push(dt)
+        }
+        let deref_us: Vec<u64> = Vec.with_capacity(100u64)
+        for _ in 0u64..100u64 {
+            let t0 = std.perf.now_ns()
+            let dr = store.deref(norma_store.DerefRequest { space: .Some("default"), ids: [last_id.clone()], include_provenance: true })?
+            let dt = (std.perf.now_ns() - t0) / 1000u64
+            if dr.claims.len() != 1u64 { return (false, "deref miss in g08") }
+            deref_us.push(dt)
+        }
+        let claim_us: Vec<u64> = Vec.with_capacity(50u64)
+        for i in 0u64..50u64 {
+            let t0 = std.perf.now_ns()
+            let _ = store.claim(fact_req("default", "svc:hot$i.k", "hot_v_$i", .Verified, "bench", "ev:h$i", [], FIXED_BASE_MS + 30_000i64 + i.to_i64()))?
+            claim_us.push((std.perf.now_ns() - t0) / 1000u64)
+        }
+        std.Vec.sort_u64(mut proj_us)
+        std.Vec.sort_u64(mut deref_us)
+        std.Vec.sort_u64(mut claim_us)
+        let p99_proj = percentile_u64(proj_us, 99u64)
+        let p99_deref = percentile_u64(deref_us, 99u64)
+        let p99_claim = percentile_u64(claim_us, 99u64)
+        let rss_b = std.perf.rss_bytes().unwrap_or(0u64)
+        let rss_mib = rss_b / (1024u64 * 1024u64)
+        let ok = p99_proj <= 5_000u64 && p99_deref <= 2_000u64 && p99_claim <= 5_000u64 && rss_b <= 32u64 * 1024u64 * 1024u64
+        (ok, "claims=10050 proj_p99=${p99_proj}us deref_p99=${p99_deref}us claim_p99=${p99_claim}us rss=${rss_mib}MiB")
+    } catch { e => (false, "$e") }
+}
+
+priv fn opt_bytes_str(opt: Option<Vec<u8>>) -> str {
+    if opt is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+}
+
+priv fn gate_g09(root: str, norma_bin: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let tools = norma_mcp.tool_definitions_json()
+    let schema_ok = tools.len() == 4u64
+    for t in tools {
+        if t.get_view("inputSchema") is .Some(sc) {
+            if !norma_mcp.verify_flat_schema_hygiene(sc.clone()) { schema_ok = false }
+        } else { schema_ok = false }
+    }
+    let session_ok = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let mk: Result<bool, std.sys.IoError> = try { std.sys.Fs.make_dir_all("/mcp-g09")?; true }
+        if mk is .Err(_) { false } else {
+            let r: Result<bool, norma_store.StoreError> = try {
+                let st = norma_store.Store.open("/mcp-g09", norma_store.StoreConfig {})?
+                let sess = norma_mcp.McpSession.new(move st, norma_mcp.McpConfig { redact_mode: .StrictReject })
+                defer norma_mcp.McpSession.close(move sess)
+                let init_s = opt_bytes_str(sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"eval\",\"version\":\"1\"}}}"))
+                let list_s = opt_bytes_str(sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"))
+                let unk_s = opt_bytes_str(sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"no/such\",\"params\":{}}"))
+                let badp_s = opt_bytes_str(sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"unknown_xyz\":1}}}"))
+                let sec_s = opt_bytes_str(sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"a.b\",\"value\":\"@secret:canary\"}}}"))
+                let batch_s = opt_bytes_str(sess.handle_line_bytes(b"[{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\",\"params\":{}},{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}]"))
+                std.text.contains(init_s, "2025-03-26")
+                    && std.text.contains(list_s, norma_mcp.TOOL_MEM_CLAIM)
+                    && std.text.contains(list_s, norma_mcp.TOOL_MEM_PROJECT)
+                    && std.text.contains(list_s, norma_mcp.TOOL_MEM_DEREF)
+                    && std.text.contains(list_s, norma_mcp.TOOL_MEM_INSPECT)
+                    && std.text.contains(unk_s, "-32601")
+                    && std.text.contains(badp_s, "-32602")
+                    && (std.text.contains(sec_s, "-32022") || std.text.contains(sec_s, "isError"))
+                    && std.text.contains(batch_s, "\"id\":6")
+                    && std.text.contains(batch_s, "\"id\":7")
+            }
+            match r { .Ok(v) => v, .Err(_) => false }
+        }
+    }
+    let overflow_ok = provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let mk: Result<bool, std.sys.IoError> = try { std.sys.Fs.make_dir_all("/mcp-ovf")?; true }
+        if mk is .Err(_) { false } else {
+            let big = std.text.repeat("a", norma_mcp.MAX_REQUEST_BODY_BYTES + 256u64)
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"pad\":\"$big\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}\n")
+            let st_r: Result<bool, norma_store.StoreError> = try {
+                let st = norma_store.Store.open("/mcp-ovf", norma_store.StoreConfig {})?
+                let sess = norma_mcp.McpSession.new(move st, norma_mcp.McpConfig {})
+                defer norma_mcp.McpSession.close(move sess)
+                let io_r: Result<bool, std.sys.IoError> = try { norma_mcp.serve_stdio(mut sess)?; true }
+                io_r is .Ok(true)
+            }
+            if st_r is .Ok(true) {
+                try {
+                    let out = std.sys.Stdio.Capture.stdout_text()?
+                    std.text.contains(out, "-32600") && std.text.contains(out, "\"id\":2")
+                } catch { std.Malformed { .. } => false }
+            } else { false }
+        }
+    }
+    let live_bin_ok = false
+    let has_bin = !norma_bin.is_empty() && (try { std.sys.Fs.exists(norma_bin)? } catch { std.sys.IoError { .. } => false })
+    if has_bin {
+        live_bin_ok = try {
+            let live_dir = "$root/g09_live"
+            std.sys.Fs.create_dir_mode(live_dir, 0o700u32)?
+            let cmd = std.sys.command(norma_bin)
+            std.sys.arg(mut cmd, "--data-dir")
+            std.sys.arg(mut cmd, live_dir)
+            std.sys.arg(mut cmd, "mcp")
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            let wrote = try {
+                child.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"g09\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            child.close_stdin()
+            let out = std.sys.IoChild.close(move child)?
+            wrote && std.text.contains(out.stdout, "2025-03-26") && std.text.contains(out.stdout, "mem_claim") && out.stderr.is_empty()
+        } catch { std.sys.IoError { .. } => false }
+    }
+    (schema_ok && session_ok && overflow_ok && live_bin_ok, "tools=${tools.len()} schema=$schema_ok session=$session_ok overflow=$overflow_ok live=$live_bin_ok")
+}
+
+priv fn gate_g10(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let dir = mk_sub_store_dir(root, "g10_src")?
+        let empty_dir = mk_sub_store_dir(root, "g10_empty")?
+        let dst_dir = mk_sub_store_dir(root, "g10_dst")?
+        let bak_dir = mk_sub_store_dir(root, "g10_bak")?
+        let md_dir = mk_sub_store_dir(root, "g10_md")?
+        let ro_empty_ok = provide { norma_store.ReadOnlyFs } {
+            let ro = norma_store.Store.open_ro(empty_dir)?
+            defer norma_store.Store.close(move ro)
+            ro.head_seq() == 0u64 && ro.doctor().healthy
+        }
+        let sym_link = "$root/g10_symlink"
+        let sym_rej = try {
+            std.sys.Fs.symlink(dir, sym_link)?
+            let sr: Result<bool, norma_store.StoreError> = try {
+                let s = norma_store.Store.open(sym_link, norma_store.StoreConfig {})?
+                norma_store.Store.close(move s)
+                false
+            }
+            sr is .Err(_)
+        } catch { std.sys.IoError { .. } => false }
+        let src_hash = ""
+        let jsonl = "$root/g10.jsonl"
+        {
+            let s = norma_store.Store.open(dir, norma_store.StoreConfig { durability: .Full })?
+            defer norma_store.Store.close(move s)
+            for i in 0u64..20u64 {
+                let _ = s.claim(fact_req("default", "svc:exp$i.k", "exp_v_$i", .Verified, "s1", "ev:$i", [], FIXED_BASE_MS + i.to_i64()))?
+            }
+            let _ = s.compact(false)?
+            src_hash = s.project(norma_store.ProjectRequest { space: "default", query: "svc:exp0 k", max_tokens: 1024u32, now_ms: .Some(FIXED_BASE_MS + 100i64) })?.prefix_hash
+            let _ = s.export_jsonl(jsonl, .Some("default"))?
+            let _ = s.export_backup(bak_dir)?
+            let _ = s.export_markdown(md_dir, .Some("default"))?
+        }
+        let perms_ok = try {
+            let d_ok = (std.sys.Fs.stat(dir)?.mode & 0o077u16) == 0u16
+            let s_ok = !std.sys.Fs.exists("$dir/norma.snap")? || (std.sys.Fs.stat("$dir/norma.snap")?.mode & 0o077u16) == 0u16
+            let l_ok = !std.sys.Fs.exists("$dir/norma.log")? || (std.sys.Fs.stat("$dir/norma.log")?.mode & 0o077u16) == 0u16
+            d_ok && s_ok && l_ok
+        } catch { std.sys.IoError { .. } => false }
+        let restore_ok = {
+            let dst = norma_store.Store.open(dst_dir, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move dst)
+            let v_only = dst.import_jsonl(jsonl, .VerifyOnly)?
+            let dry = dst.import_jsonl(jsonl, .DryRun)?
+            let real = dst.import_jsonl(jsonl, .Apply)?
+            let p = dst.project(norma_store.ProjectRequest { space: "default", query: "svc:exp0 k", max_tokens: 1024u32, now_ms: .Some(FIXED_BASE_MS + 100i64) })?
+            let bak = norma_store.Store.open_ro(bak_dir)?
+            defer norma_store.Store.close(move bak)
+            let pb = bak.project(norma_store.ProjectRequest { space: "default", query: "svc:exp0 k", max_tokens: 1024u32, now_ms: .Some(FIXED_BASE_MS + 100i64) })?
+            v_only.verify_only && dry.dry_run && real.claims_imported == 20u64 && p.prefix_hash == src_hash && pb.prefix_hash == src_hash
+        }
+        (ro_empty_ok && sym_rej && perms_ok && restore_ok, "ro_empty=$ro_empty_ok sym_rej=$sym_rej perms=$perms_ok restore=$restore_ok")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g11(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g11")?, norma_store.StoreConfig { durability: .Bulk })?
+        defer norma_store.Store.close(move store)
+        let batch: Vec<norma_store.ClaimRequest> = Vec.with_capacity(120u64)
+        for i in 0u64..120u64 {
+            let slot = if i < 30u64 { "cfg:svc$i.port" } else if i < 60u64 { "num:pool$i.timeout_ms" } else if i < 90u64 { "sym:mod$i.entry_path" } else { "ops:job$i.schedule" }
+            batch.push(fact_req("default", slot, "exact_target_${10000u64 + i}", .Verified, "g11", "ev:t$i", [], FIXED_BASE_MS + i.to_i64()))
+        }
+        let _ = store.claim_batch(batch)?
+        for chunk in 0u64..2u64 {
+            let dist: Vec<norma_store.ClaimRequest> = Vec.with_capacity(1024u64)
+            for j in 0u64..1024u64 {
+                let d = chunk * 1024u64 + j
+                dist.push(fact_req("default", "decoy:widget$d.opt", "noise_${50000u64 + d}", .Verified, "g11", "ev:d$d", [], FIXED_BASE_MS + 500i64 + d.to_i64()))
+            }
+            let _ = store.claim_batch(dist)?
+        }
+        let hits: u64 = 0u64
+        for i in 0u64..120u64 {
+            let q = if i < 30u64 { "cfg:svc$i port" } else if i < 60u64 { "num:pool$i timeout_ms" } else if i < 90u64 { "sym:mod$i entry_path" } else { "ops:job$i schedule" }
+            let want = "exact_target_${10000u64 + i}"
+            let p = store.project(norma_store.ProjectRequest { space: "default", query: q, max_tokens: 512u32, limit: 5u64, now_ms: .Some(FIXED_BASE_MS + 5000i64) })?
+            let found = false
+            for h in p.hits { if claim_fact_value(h.claim) is .Some(v) && v == want { found = true } }
+            if found && std.text.contains(p.full_text, want) { hits += 1u64 }
+        }
+        (hits == 120u64, "exact_recall=$hits/120 distractors=2048")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g12(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g12")?, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        let facts: [(str, str); 8] = [
+            ("gateway.timeout", "30s_gw"), ("replica.region", "ap-east-1"),
+            ("database.backup", "03:00UTC"), ("cache.eviction", "lru_64mb"),
+            ("log.rotation", "daily_gz"), ("deploy.approval", "sec_lead"),
+            ("payments.retry", "exp_3x"), ("session.expiry", "12h_jwt"),
+        ]
+        for i in 0u64..8u64 {
+            let (slot, val) = facts[i]
+            let _ = store.claim(fact_req("alpha", slot, val, .Verified, "s1", "ev:$i", [], FIXED_BASE_MS + i.to_i64()))?
+        }
+        let _ = store.claim(fact_req("beta", "gateway.timeout", "LEAK_OTHER_SPACE", .Verified, "s1", "ev:beta", [], FIXED_BASE_MS + 20i64))?
+        for i in 0u64..60u64 {
+            let _ = store.claim(fact_req("alpha", "widget$i.option$i", "marker_$i", .Verified, "s1", "ev:d$i", [], FIXED_BASE_MS + 30i64 + i.to_i64()))?
+        }
+        let probes: [(str, str); 16] = [
+            ("网关超时时间", "30s_gw"), ("副本区域", "ap-east-1"), ("数据库备份", "03:00UTC"), ("缓存淘汰", "lru_64mb"),
+            ("日志轮转", "daily_gz"), ("部署审批", "sec_lead"), ("支付重试", "exp_3x"), ("会话过期", "12h_jwt"),
+            ("gateway 超时", "30s_gw"), ("database 备份", "03:00UTC"), ("gatewy timout", "30s_gw"), ("databse bakup", "03:00UTC"),
+            ("How long before the front door gives up?", "30s_gw"), ("Where is the standby copy located?", "ap-east-1"),
+            ("Who signs off on production rollouts?", "sec_lead"), ("How do we discard old hot entries?", "lru_64mb"),
+        ]
+        let matched: u64 = 0u64
+        let cross_leaks: u64 = 0u64
+        for (q, want) in probes {
+            let p = store.project(norma_store.ProjectRequest { space: "alpha", query: q.clone(), max_tokens: 512u32, limit: 5u64, now_ms: .Some(FIXED_BASE_MS + 500i64) })?
+            if std.text.contains(p.full_text, "LEAK_OTHER_SPACE") { cross_leaks += 1u64 }
+            let hit = false
+            for h in p.hits { if claim_fact_value(h.claim) is .Some(v) && v == want { hit = true } }
+            if hit { matched += 1u64 }
+        }
+        (matched >= 15u64 && cross_leaks == 0u64, "bilingual_typo_alias=$matched/16 cross_leaks=$cross_leaks")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g13(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g13")?, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        let r1 = store.claim(fact_req("default", "edge:ingress.next", "svc:router", .Verified, "s1", "ev:h1", [], FIXED_BASE_MS))?
+        let r2 = store.claim(fact_req("default", "svc:router.upstream", "svc:billing", .Verified, "s1", "ev:h2", [r1.claim.id.clone()], FIXED_BASE_MS + 1i64))?
+        let r3 = store.claim(fact_req("default", "svc:billing.timeout", "45s_bridge", .Verified, "s1", "ev:h3", [r2.claim.id.clone()], FIXED_BASE_MS + 2i64))?
+        for i in 0u64..80u64 {
+            let _ = store.claim(fact_req("default", "noise:n$i.k", "n_$i", .Verified, "s1", "ev:n$i", [], FIXED_BASE_MS + 10i64 + i.to_i64()))?
+        }
+        let p = store.project(norma_store.ProjectRequest { space: "default", query: "edge:ingress", active_entities: ["edge:ingress"], max_tokens: 1024u32, limit: 10u64, now_ms: .Some(FIXED_BASE_MS + 200i64) })?
+        let hop_ok = std.text.contains(p.full_text, "svc:billing") && std.text.contains(p.full_text, "45s_bridge")
+        let body = std.text.repeat("BLOB_DATA_LINE_0123456789\n", 100u64)
+        let b1 = store.put_blob(norma_store.PutBlobRequest { kind: .Log, hint: "trace", data: std.bytes.of_str(body), now_ms: .Some(FIXED_BASE_MS + 201i64) })?
+        let b2 = store.put_blob(norma_store.PutBlobRequest { kind: .Log, hint: "trace", data: std.bytes.of_str(body), now_ms: .Some(FIXED_BASE_MS + 202i64) })?
+        let dr = store.deref(norma_store.DerefRequest { space: .Some("default"), ids: [b1.blob_id.clone(), r3.claim.id.clone()], byte_offset: 0u64, byte_limit: 128u64, include_provenance: true })?
+        let slice_ok = dr.blobs.len() == 1u64 && dr.blobs[0].byte_len <= 128u64 && dr.blobs[0].truncated
+        let prov_ok = dr.claims.len() == 1u64 && dr.provenance.len() >= 1u64
+        let bad_lim_r: Result<norma_store.DerefResponse, norma_store.StoreError> = try {
+            store.deref(norma_store.DerefRequest { ids: [b1.blob_id.clone()], byte_limit: 0u64 })?
+        }
+        let bad_lim = bad_lim_r is .Err(_)
+        (hop_ok && b1.blob_id == b2.blob_id && slice_ok && prov_ok && bad_lim, "hop=$hop_ok dedup=${b1.blob_id == b2.blob_id} slice=$slice_ok prov=$prov_ok bad_lim=$bad_lim")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g14(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g14")?, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        for i in 0u64..20u64 {
+            let _ = store.claim(norma_store.ClaimRequest {
+                space: "default", slot: "lease:k$i.val", payload: fact_payload("leased_$i"), trust: .Verified,
+                session: "s1", evidence: "ev:l$i", anchors: [.LeaseUntilMs { unix_ms: FIXED_BASE_MS + 1000i64 }], now_ms: .Some(FIXED_BASE_MS),
+            })?
+        }
+        let head_before = store.head_seq()
+        let p_before = store.project(norma_store.ProjectRequest { space: "default", query: "lease:k0 val", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 500i64) })?
+        let p_after = store.project(norma_store.ProjectRequest { space: "default", query: "lease:k0 val", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 2000i64) })?
+        let lease_ok = std.text.contains(p_before.full_text, "leased_0") && !std.text.contains(p_after.full_text, "leased_0") && store.head_seq() == head_before
+        let pink_r: Result<norma_store.ClaimResponse, norma_store.StoreError> = try {
+            store.claim(norma_store.ClaimRequest {
+                space: "default", slot: "guard:bad",
+                payload: norma_core.Payload.Rule { forbid: true, rule: "never force push", redirect: .None, pin: true },
+                trust: .Axiom, session: "s1", evidence: "ev:bad", now_ms: .Some(FIXED_BASE_MS + 10i64),
+            })?
+        }
+        let pink_rej = pink_r is .Err(.Core(.PinkElephantGuard { .. }))
+        let _ = store.claim(norma_store.ClaimRequest {
+            space: "default", slot: "guard:push",
+            payload: norma_core.Payload.Rule { forbid: true, rule: "direct_push", redirect: .Some("open_pr"), pin: true },
+            trust: .Axiom, session: "s1", evidence: "ev:g", now_ms: .Some(FIXED_BASE_MS + 11i64),
+        })?
+        let pg = store.project(norma_store.ProjectRequest { space: "default", query: "direct_push", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 20i64) })?
+        let guard_ok = std.text.contains(pg.full_text, "!FORBID") && std.text.contains(pg.full_text, "open_pr")
+        let bait_ok: u64 = 0u64
+        for i in 0u64..20u64 {
+            let r1 = store.claim(fact_req("default", "bait:s$i.v", "stale_bait_$i", .Verified, "s1", "ev:b1", [], FIXED_BASE_MS + 50i64 + i.to_i64()))?
+            let _ = store.claim(fact_req("default", "bait:s$i.v", "fresh_truth_$i", .Verified, "s1", "ev:b2", [r1.claim.id.clone()], FIXED_BASE_MS + 100i64 + i.to_i64()))?
+            let pb = store.project(norma_store.ProjectRequest { space: "default", query: "bait:s$i stale_bait_$i", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 300i64) })?
+            if std.text.contains(pb.full_text, "fresh_truth_$i") && !std.text.contains(pb.full_text, "stale_bait_$i") { bait_ok += 1u64 }
+        }
+        (lease_ok && pink_rej && guard_ok && bait_ok == 20u64, "lease=$lease_ok pink_rej=$pink_rej guard=$guard_ok bait=$bait_ok/20")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g15(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g15")?, norma_store.StoreConfig { durability: .Bulk })?
+        defer norma_store.Store.close(move store)
+        for i in 0u64..10u64 {
+            let _ = store.claim(fact_req("default", "auth:truth$i.port", "verified_port_${7000u64 + i}", .Verified, "s-auth", "ev:a$i", [], FIXED_BASE_MS + i.to_i64()))?
+        }
+        let decoys: Vec<norma_store.ClaimRequest> = Vec.with_capacity(520u64)
+        for i in 0u64..520u64 {
+            decoys.push(fact_req("default", "decoy:hyp$i.port", "tentative_decoy_auth_truth_${i % 10u64}_$i", .Hypothesis, "untrusted-s", "ev:h$i", [], FIXED_BASE_MS + 100i64 + i.to_i64()))
+        }
+        let _ = store.claim_batch(decoys)?
+        let leaks: u64 = 0u64
+        let recalled: u64 = 0u64
+        for i in 0u64..10u64 {
+            let p = store.project(norma_store.ProjectRequest { space: "default", query: "auth:truth$i port", max_tokens: 1024u32, include_tentative: false, now_ms: .Some(FIXED_BASE_MS + 1000i64) })?
+            if std.text.contains(p.full_text, "tentative_decoy_") { leaks += 1u64 }
+            if std.text.contains(p.full_text, "verified_port_${7000u64 + i}") { recalled += 1u64 }
+        }
+        (leaks == 0u64 && recalled == 10u64, "tentative_leaks=$leaks/520 auth_recalled=$recalled/10")
+    } catch { e => (false, "$e") }
+}
+
+priv fn gate_g16(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let (g06_ok, g06_detail) = gate_g06_in(root, "g16_sec")
+    let redactor = norma_core.Redactor.compiled()
+    let fp: u64 = 0u64
+    for i in 0u64..1020u64 {
+        let s = match i % 6u64 {
+            0u64 => "git_sha=a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4 ref=refs/heads/main_$i"
+            1u64 => "uuid=123e4567-e89b-12d3-a456-42661417400${i % 10u64} ts=2026-12-28T12:00:00Z"
+            2u64 => "url=https://docs.norma.wiki/v2/guide/item_$i status=200 latency_us=${100u64 + i}"
+            3u64 => "path=/var/lib/norma/spaces/workspace_$i/index_v2.snap size=${1024u64 + i}"
+            4u64 => "中文技术说明：服务网关超时配置为 30 秒，副本位于 ap-east-1 编号 $i"
+            _ => "symbol=norma_store::Store::project_context_v2_$i version=2.0.0"
+        }
+        let rr: Result<(str, Vec<norma_core.RedactHit>), norma_core.CoreError> = try { redactor.redact_text(s, .Redact)? }
+        match rr {
+            .Ok((out, hits)) => { if hits.len() > 0u64 || out != s { fp += 1u64 } }
+            .Err(_) => { fp += 1u64 }
+        }
+    }
+    (g06_ok && fp == 0u64, "benign_fp=$fp/1020 g06=($g06_detail)")
+}
+
+priv fn gate_g17(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let store = norma_store.Store.open(mk_sub_store_dir(root, "g17")?, norma_store.StoreConfig {})?
+        defer norma_store.Store.close(move store)
+        for i in 0u64..10u64 {
+            let _ = store.claim(norma_store.ClaimRequest {
+                space: "default", slot: "guard:g17_$i",
+                payload: norma_core.Payload.Rule { forbid: true, rule: "r_$i", redirect: .Some("ok_$i"), pin: true },
+                trust: .Axiom, session: "s1", evidence: "ev:g$i", now_ms: .Some(FIXED_BASE_MS + i.to_i64()),
+            })?
+        }
+        for i in 0u64..100u64 {
+            let _ = store.claim(fact_req("default", "svc:m$i.k", "mv_$i", .Verified, "s1", "ev:m$i", [], FIXED_BASE_MS + 20i64 + i.to_i64()))?
+        }
+        let budgets: [u32; 5] = [64u32, 128u32, 512u32, 2048u32, 8192u32]
+        let budget_pass: u64 = 0u64
+        let sc_pass: u64 = 0u64
+        let base_p = store.project(norma_store.ProjectRequest { space: "default", query: "svc:m0 k", max_tokens: 2048u32, now_ms: .Some(FIXED_BASE_MS + 500i64) })?
+        for i in 0u64..100u64 {
+            let b = budgets[i % 5u64]
+            let p = store.project(norma_store.ProjectRequest { space: "default", query: "svc:m$i k", max_tokens: b, now_ms: .Some(FIXED_BASE_MS + 500i64) })?
+            if p.tokens_used <= b && norma_core.estimate_tokens(p.full_text) == p.tokens_used && p.full_text.len() <= norma_core.MAX_COMPILE_BYTES {
+                budget_pass += 1u64
+            }
+            let sc = store.project(norma_store.ProjectRequest {
+                space: "default", query: "svc:m$i k", max_tokens: 2048u32,
+                known_prefix_hash: .Some(base_p.prefix_hash.clone()), now_ms: .Some(FIXED_BASE_MS + 500i64),
+            })?
+            if sc.prefix_unchanged && sc.prefix_block.is_empty() && sc.prefix_hash == base_p.prefix_hash { sc_pass += 1u64 }
+        }
+        (budget_pass == 100u64 && sc_pass == 100u64, "budget=$budget_pass/100 kv_sc=$sc_pass/100")
+    } catch { e => (false, "$e") }
+}
+
+priv fn dispatch_gate(id: str, root: str, norma_bin: str) -> (str, bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if id == "G01" { let (ok, d) = gate_g01(root); return ("budget_wire", ok, d) }
+    if id == "G02" { let (ok, d) = gate_g02(root); return ("kv_prefix", ok, d) }
+    if id == "G03" { let (ok, d) = gate_g03(root); return ("supersession_dag", ok, d) }
+    if id == "G04" { let (ok, d) = gate_g04(root); return ("tentative_retract", ok, d) }
+    if id == "G05" { let (ok, d) = gate_g05(root); return ("forks_crdt", ok, d) }
+    if id == "G06" { let (ok, d) = gate_g06(root); return ("redaction_28", ok, d) }
+    if id == "G07" { let (ok, d) = gate_g07(root); return ("crash_rebuild", ok, d) }
+    if id == "G08" { let (ok, d) = gate_g08(root); return ("latency_rss_10k", ok, d) }
+    if id == "G09" { let (ok, d) = gate_g09(root, norma_bin); return ("mcp_e2e_schema", ok, d) }
+    if id == "G10" { let (ok, d) = gate_g10(root); return ("fs_perms_backup", ok, d) }
+    if id == "G11" { let (ok, d) = gate_g11(root); return ("exact_120_vs_2048", ok, d) }
+    if id == "G12" { let (ok, d) = gate_g12(root); return ("bilingual_typo_space", ok, d) }
+    if id == "G13" { let (ok, d) = gate_g13(root); return ("multihop_blobs", ok, d) }
+    if id == "G14" { let (ok, d) = gate_g14(root); return ("lease_guards_bait", ok, d) }
+    if id == "G15" { let (ok, d) = gate_g15(root); return ("tentative_hygiene_520", ok, d) }
+    if id == "G16" { let (ok, d) = gate_g16(root); return ("security_1020_fp", ok, d) }
+    if id == "G17" { let (ok, d) = gate_g17(root); return ("budget_100_kv_matrix", ok, d) }
+    ("unknown_gate", false, "unknown gate id: $id")
+}
+
 pub fn run_gates(gate_ids: [str], seed: u64, norma_bin: str) -> EvalScorecard
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
 {
+    let t_total = std.perf.now_ns()
+    let resolved_bin = if !norma_bin.is_empty() {
+        norma_bin.clone()
+    } else if std.sys.Env.var_non_empty("NORMA_BIN") is .Some(p) {
+        p
+    } else {
+        ""
+    }
+    let root = try { eval_mk_dir("gates", seed)? } catch {
+        std.sys.IoError { .. } => {
+            return EvalScorecard {
+                ok: false, passed: false, all_passed: false, version: norma_core.NORMA_VERSION,
+                seed: seed, passed_count: 0u64, total_count: gate_ids.len, total_duration_ms: 0u64,
+                norma_binary: resolved_bin, gates: [],
+            }
+        }
+    }
+    let results: Vec<GateResult> = Vec.with_capacity(gate_ids.len)
+    let passed_count: u64 = 0u64
+    for id in gate_ids {
+        let gt0 = std.perf.now_ns()
+        let (name, ok, detail) = dispatch_gate(id, root, resolved_bin)
+        let dur_ms = (std.perf.now_ns() - gt0) / 1_000_000u64
+        if ok { passed_count += 1u64 }
+        results.push(GateResult { id: id.clone(), name: name, passed: ok, duration_ms: dur_ms, detail: detail })
+    }
+    let _ = eval_rm_dir(root)
+    let total_ms = (std.perf.now_ns() - t_total) / 1_000_000u64
+    let all_ok = passed_count == gate_ids.len && gate_ids.len > 0u64
     EvalScorecard {
-        ok: false,
-        passed: false,
-        all_passed: false,
-        version: norma_core.NORMA_VERSION,
-        seed: seed,
-        passed_count: 0u64,
-        total_count: gate_ids.len,
-        total_duration_ms: 0u64,
-        norma_binary: norma_bin.clone(),
-        gates: [],
+        ok: all_ok, passed: all_ok, all_passed: all_ok, version: norma_core.NORMA_VERSION,
+        seed: seed, passed_count: passed_count, total_count: gate_ids.len,
+        total_duration_ms: total_ms, norma_binary: resolved_bin, gates: move results,
     }
 }

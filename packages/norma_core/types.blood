@@ -41,35 +41,19 @@ impl std.Show for CoreError {
 
 @derive(Copy, Eq, Ord, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
-pub enum Trust {
-    Hypothesis
-    Corroborated
-    Verified
-    Axiom
-}
-
+pub enum Trust { Hypothesis, Corroborated, Verified, Axiom }
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
 pub enum Cardinality { Single, Set }
-
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
 pub enum ValueType { Text, Int, Bool, Sym, BlobRef }
-
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
-pub enum DerivedStatus {
-    Active
-    Tentative
-    Contested
-    Historical
-    Drifted
-}
-
+pub enum DerivedStatus { Active, Tentative, Contested, Historical, Drifted }
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
 pub enum BlobKind { Json, Diff, Code, Log, Script, Text }
-
 @derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
 pub enum RedactMode { Redact, StrictReject }
@@ -125,70 +109,196 @@ impl std.Show for Claim {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct BlobMeta {
-    pub blob_id: str
-    pub kind: BlobKind
-    pub byte_len: u64
-    pub est_tokens: u32
-    pub hint: str
-    pub created_ms: i64
-}
+pub struct BlobMeta { pub blob_id: str, pub kind: BlobKind, pub byte_len: u64, pub est_tokens: u32, pub hint: str, pub created_ms: i64 }
 
 @derive(Eq, Show, std.Json)
-pub struct RedactHit {
-    pub rule_id: str
-    pub count: u64
-}
+pub struct RedactHit { pub rule_id: str, pub count: u64 }
 
 priv fn opt_str_subsumes(a: Option<str>, b: Option<str>) -> bool {
-    match a {
-        .None => true
-        .Some(av) => match b {
-            .None => false
-            .Some(bv) => av == bv
-        }
-    }
+    match a { .None => true, .Some(av) => match b { .None => false, .Some(bv) => av == bv } }
 }
 
 pub fn Scope.global() -> Scope { Scope {} }
-
 pub fn Scope.subsumes(a: Scope, b: Scope) -> bool {
-    opt_str_subsumes(a.workspace, b.workspace)
-        && opt_str_subsumes(a.repo, b.repo)
-        && opt_str_subsumes(a.task, b.task)
-        && opt_str_subsumes(a.session, b.session)
+    opt_str_subsumes(a.workspace, b.workspace) && opt_str_subsumes(a.repo, b.repo)
+        && opt_str_subsumes(a.task, b.task) && opt_str_subsumes(a.session, b.session)
 }
-
 pub fn Scope.specificity(s: Scope) -> u8 {
     let n: u8 = 0u8
-    if s.workspace.is_some() { n += 1u8 }
-    if s.repo.is_some() { n += 1u8 }
-    if s.task.is_some() { n += 1u8 }
-    if s.session.is_some() { n += 1u8 }
+    if s.workspace.is_some() { n += 1u8 }; if s.repo.is_some() { n += 1u8 }
+    if s.task.is_some() { n += 1u8 }; if s.session.is_some() { n += 1u8 }
     n
 }
-
 pub fn Scope.canonical_str(s: Scope) -> str {
     let out = ""
-    if s.workspace is .Some(v) { out.push("w:$v/") }
-    if s.repo is .Some(v) { out.push("r:$v/") }
-    if s.task is .Some(v) { out.push("t:$v/") }
-    if s.session is .Some(v) { out.push("s:$v/") }
+    if s.workspace is .Some(v) { out.push("w:$v/") }; if s.repo is .Some(v) { out.push("r:$v/") }
+    if s.task is .Some(v) { out.push("t:$v/") }; if s.session is .Some(v) { out.push("s:$v/") }
     if out.is_empty() { "global" } else { out }
 }
+pub fn Claim.short_id(c: Claim) -> str { if c.id.len() >= 11u64 { c.id[0..11].clone() } else { c.id.clone() } }
 
-pub fn Claim.short_id(c: Claim) -> str {
-    if c.id.len() >= 11u64 { c.id[0..11].clone() } else { c.id.clone() }
+priv fn is_invisible_scalar(cp: u32) -> bool {
+    cp <= 0x20u32 || cp == 0x7Fu32 || cp == 0xA0u32 || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Fu32)
+        || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 || cp == 0xFEFFu32
+}
+priv fn has_visible_text(s: str) -> bool {
+    let bs = std.bytes.of_str(s); let i: u64 = 0u64
+    while i < bs.len() {
+        let dec = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => return false }
+        if !is_invisible_scalar(dec.c) { return true }
+        i += dec.len
+    }
+    false
+}
+priv fn require_visible(field: str, val: str) fails { CoreError } {
+    if !has_visible_text(val) { fail CoreError.InvalidClaim { field: field.clone(), reason: "must contain visible text" } }
 }
 
-pub fn validate_payload(slot: str, payload: Payload) fails { CoreError } {}
+pub fn validate_payload(slot: str, payload: Payload) fails { CoreError } {
+    require_visible("slot", slot)?
+    let sb = std.bytes.of_str(slot)
+    if sb.len() > 256u64 { fail CoreError.InvalidClaim { field: "slot", reason: "exceeds 256 bytes" } }
+    for b in sb {
+        if b < 0x20u8 || b == 0x7Fu8 || b == '|' {
+            fail CoreError.InvalidClaim { field: "slot", reason: "contains forbidden control or delimiter character" }
+        }
+    }
+    match payload {
+        .Fact { value, value_type, .. } => {
+            require_visible("value", value)?
+            let trimmed = std.text.trim(value)
+            match value_type {
+                .Int => {
+                    let ok = try { let _ = std.text.parse_i64(trimmed)?; true } catch { std.Malformed => false, std.Overflow => false }
+                    if !ok { fail CoreError.InvalidClaim { field: "value", reason: "expected integer for int value_type" } }
+                }
+                .Bool => {
+                    if !(std.text.eq_ignore_ascii_case(trimmed, "true") || std.text.eq_ignore_ascii_case(trimmed, "false")) {
+                        fail CoreError.InvalidClaim { field: "value", reason: "expected true or false for bool value_type" }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Rule { forbid, rule, redirect, .. } => {
+            require_visible("rule", rule)?
+            if forbid {
+                let ok = match redirect { .Some(r) => has_visible_text(r), .None => false }
+                if !ok { fail CoreError.PinkElephantGuard { slot: slot.clone() } }
+            }
+        }
+        .Procedure { triggers, steps, expect } => {
+            if steps.is_empty() || steps.len() > MAX_PROCEDURE_STEPS {
+                fail CoreError.InvalidClaim { field: "steps", reason: "procedure requires 1..=$MAX_PROCEDURE_STEPS steps" }
+            }
+            for st in steps { require_visible("steps", st)? }
+            for tr in triggers { require_visible("triggers", tr)? }
+            require_visible("expect", expect)?
+        }
+        .Blob { blob_id, hint } => { require_visible("blob_id", blob_id)?; require_visible("hint", hint)? }
+        .Retract { reason } => require_visible("reason", reason)?
+    }
+}
 
-pub fn extract_entities(slot: str, payload: Payload) -> Vec<str> { [] }
+priv fn push_entity(mut out: Vec<str>, mut seen: Set<str>, raw: str) {
+    if out.len() >= 24u64 { return }
+    let norm = std.text.ascii_lower_str(std.text.trim(raw))
+    if norm.len() < 2u64 || norm.len() > 96u64 || norm.starts_with("@secret:") || norm.starts_with("[redacted:") { return }
+    if seen.insert(norm.clone()) { out.push(move norm) }
+}
 
-pub fn parse_trust(raw: str) -> Trust fails { CoreError } { .Verified }
+priv fn scan_entities(text: str, mut out: Vec<str>, mut seen: Set<str>) {
+    let bs = std.bytes.of_str(text)
+    let i: u64 = 0u64
+    while i < bs.len() && out.len() < 24u64 {
+        let b = bs[i]
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == ':' || b == '.' || b == '/' || b == '@') { i += 1u64; continue }
+        let start = i
+        let has_alpha = false
+        let has_struct = false
+        while i < bs.len() {
+            let c = bs[i]
+            if std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == ':' || c == '.' || c == '/' || c == '@' {
+                if std.text.is_ascii_alpha(c) { has_alpha = true }
+                if c == ':' || c == '.' || c == '/' || c == '_' || c == '-' || c == '@' { has_struct = true }
+                i += 1u64
+            } else { break }
+        }
+        let end = i
+        while end > start && (bs[end - 1u64] == '.' || bs[end - 1u64] == ':' || bs[end - 1u64] == '/') { end -= 1u64 }
+        if has_alpha && has_struct && end > start + 2u64 { push_entity(mut out, mut seen, text[start..end].clone()) }
+    }
+}
 
-pub fn parse_cardinality(raw: str) -> Cardinality fails { CoreError } { .Single }
+pub fn extract_entities(slot: str, payload: Payload) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    push_entity(mut out, mut seen, slot)
+    let bs = std.bytes.of_str(slot)
+    let seg: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == '.' || b == ':' || b == '/' {
+            if i > seg { push_entity(mut out, mut seen, slot[seg..i].clone()) }
+            if b == '.' && i > 0u64 { push_entity(mut out, mut seen, slot[0..i].clone()) }
+            seg = i + 1u64
+        }
+    }
+    if bs.len() > seg { push_entity(mut out, mut seen, slot[seg..bs.len()].clone()) }
+    match payload {
+        .Fact { value, .. } => scan_entities(value, mut out, mut seen)
+        .Rule { rule, redirect, .. } => {
+            scan_entities(rule, mut out, mut seen)
+            if redirect is .Some(r) { scan_entities(r, mut out, mut seen) }
+        }
+        .Procedure { triggers, steps, expect } => {
+            for t in triggers { scan_entities(t, mut out, mut seen) }
+            for st in steps { scan_entities(st, mut out, mut seen) }
+            scan_entities(expect, mut out, mut seen)
+        }
+        .Blob { hint, .. } => scan_entities(hint, mut out, mut seen)
+        .Retract { .. } => {}
+    }
+    out
+}
 
-pub fn parse_value_type(raw: str) -> ValueType fails { CoreError } { .Text }
+pub fn parse_trust(raw: str) -> Trust fails { CoreError } {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "hypothesis" | "e0" | "hyp" => .Hypothesis
+        "corroborated" | "e1" | "corr" => .Corroborated
+        "verified" | "e2" | "ver" => .Verified
+        "axiom" | "e3" | "pin" | "pinned" => .Axiom
+        _ => fail CoreError.InvalidClaim { field: "trust", reason: "expected hypothesis|corroborated|verified|axiom" }
+    }
+}
 
-pub fn parse_blob_kind(raw: str) -> BlobKind fails { CoreError } { .Text }
+pub fn parse_cardinality(raw: str) -> Cardinality fails { CoreError } {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "single" | "1" => .Single
+        "set" | "multi" | "many" => .Set
+        _ => fail CoreError.InvalidClaim { field: "cardinality", reason: "expected single|set" }
+    }
+}
+
+pub fn parse_value_type(raw: str) -> ValueType fails { CoreError } {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "text" | "str" | "string" => .Text
+        "int" | "integer" | "i64" => .Int
+        "bool" | "boolean" => .Bool
+        "sym" | "symbol" => .Sym
+        "blob_ref" | "blobref" | "blob" => .BlobRef
+        _ => fail CoreError.InvalidClaim { field: "value_type", reason: "expected text|int|bool|sym|blob_ref" }
+    }
+}
+
+pub fn parse_blob_kind(raw: str) -> BlobKind fails { CoreError } {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "json" => .Json
+        "diff" | "patch" => .Diff
+        "code" | "src" => .Code
+        "log" | "logs" => .Log
+        "script" | "sh" => .Script
+        "text" | "txt" | "md" | "markdown" => .Text
+        _ => fail CoreError.InvalidClaim { field: "blob_kind", reason: "expected json|diff|code|log|script|text" }
+    }
+}

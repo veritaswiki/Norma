@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified tiered verification CLI for Norma (l0 | l1 | l2 | l3)."""
+"""Unified tiered verification CLI for Norma v2 (Blood) (l0 | l1 | l2 | l3)."""
 
 from __future__ import annotations
 
@@ -10,17 +10,17 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TIERS = ("l0", "l1", "l2", "l3")
-# Monotonic decreasing warning ratchet for scripts/check-rust-l1.sh (only tighten, never raise).
-RUST_L1_MAX_WARNINGS = 0
-RUST_L1_SUMMARY_RE = re.compile(r"Rust L1 Security Gate Summary:\s*(\d+)\s+error\(s\),\s*(\d+)\s+warning\(s\)")
+BLOOD_LINT_MAX_WARNINGS = 0
+BLOOD_LINT_FINDINGS_RE = re.compile(r"ok:\s*(\d+)\s+lint\s+findings?")
 SCHEMA_TOOL_CONST_RE = re.compile(
-    r'pub\s+const\s+TOOL_MEM_[A-Z0-9_]+\s*:\s*&str\s*=\s*"(mem_[a-z0-9_]+)"\s*;'
+    r'pub\s+const\s+TOOL_MEM_[A-Z0-9_]+\s*:\s*str\s*=\s*"(mem_[a-z0-9_]+)"'
 )
 DOC_MEM_IDENT_RE = re.compile(r"\bmem_[A-Za-z0-9_]+\b")
 
@@ -32,11 +32,24 @@ class CheckSpec:
     cmd: list[str] = field(default_factory=list)
     fn: Callable[[Path], tuple[bool, str]] | None = None
     needs_norma_bin: bool = False
-    max_warnings: int | None = None
+    check_zero_lint: bool = False
+
+
+def resolve_blood_bin() -> str:
+    env_bin = os.environ.get("NORMA_BLOOD_BIN")
+    if env_bin:
+        return env_bin
+    found = shutil.which("blood")
+    if found:
+        return found
+    home_bin = Path.home() / ".blood" / "bin" / "blood"
+    if home_bin.is_file():
+        return str(home_bin)
+    return "blood"
 
 
 def check_mcp_docs_subset(repo_root: Path) -> tuple[bool, str]:
-    schemas_path = repo_root / "crates" / "norma-server" / "src" / "schemas.rs"
+    schemas_path = repo_root / "packages" / "norma_mcp" / "v2_server.blood"
     mcp_doc_path = repo_root / "docs" / "mcp.md"
     if not schemas_path.is_file():
         return False, f"missing schema SSOT: {schemas_path.relative_to(repo_root)}"
@@ -44,32 +57,35 @@ def check_mcp_docs_subset(repo_root: Path) -> tuple[bool, str]:
         return False, f"missing MCP doc: {mcp_doc_path.relative_to(repo_root)}"
     exported = set(SCHEMA_TOOL_CONST_RE.findall(schemas_path.read_text(encoding="utf-8")))
     if not exported:
-        return False, "no exported TOOL_MEM_* constants found in crates/norma-server/src/schemas.rs"
+        return False, "no exported TOOL_MEM_* constants found in packages/norma_mcp/v2_server.blood"
     documented = set(DOC_MEM_IDENT_RE.findall(mcp_doc_path.read_text(encoding="utf-8")))
     unknown = sorted(documented - exported)
     if unknown:
         return (
             False,
-            f"unknown MCP tool(s) in docs/mcp.md not exported by schemas.rs: {', '.join(unknown)}",
+            f"unknown MCP tool(s) in docs/mcp.md not exported by v2_server.blood: {', '.join(unknown)}",
         )
+    if not documented:
+        return False, "docs/mcp.md documents zero MCP tools"
     return True, f"ok=True, documented={len(documented)}, exported={len(exported)}"
 
 
-def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec]:
+def build_plan(
+    tier: str,
+    repo_root: Path,
+    blood_bin: str,
+    blood_db: str,
+    include_perf: bool,
+) -> list[CheckSpec]:
     tier_idx = TIERS.index(tier)
     norma_bin = str(repo_root / "target" / "release" / "norma")
     eval_bin = str(repo_root / "target" / "release" / "norma-eval")
+    blood_cmd = [blood_bin, "--db", blood_db]
 
     plan: list[CheckSpec] = [
-        CheckSpec("cargo-fmt", "l0", ["cargo", "fmt", "--all", "--", "--check"]),
         CheckSpec("arch-check", "l0", ["bash", "scripts/arch-check.sh"]),
-        CheckSpec(
-            "rust-l1",
-            "l0",
-            ["bash", "scripts/check-rust-l1.sh", "crates"],
-            max_warnings=RUST_L1_MAX_WARNINGS,
-        ),
-        CheckSpec("rust-l1-self-test", "l0", ["bash", "scripts/check-rust-l1.sh", "--self-test"]),
+        CheckSpec("blood-check", "l0", [*blood_cmd, "check", "--frozen"]),
+        CheckSpec("blood-lint", "l0", [*blood_cmd, "lint"], check_zero_lint=True),
         CheckSpec(
             "release-parity",
             "l0",
@@ -100,34 +116,42 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
         plan.extend(
             [
                 CheckSpec(
-                    "cargo-clippy",
+                    "blood-test-prod",
                     "l1",
                     [
-                        "cargo",
-                        "clippy",
-                        "--locked",
-                        "--workspace",
-                        "--all-targets",
-                        "--",
-                        "-D",
-                        "warnings",
+                        *blood_cmd, "test",
+                        "packages/norma_core",
+                        "packages/norma_store",
+                        "packages/norma_mcp",
+                        "packages/norma_cli",
                     ],
                 ),
                 CheckSpec(
-                    "cargo-test-prod",
+                    "blood-test-prop",
                     "l1",
-                    ["cargo", "test", "--locked", "--workspace", "--exclude", "norma-eval"],
+                    [
+                        *blood_cmd, "test",
+                        "packages/norma_core",
+                        "packages/norma_eval",
+                        "--seeds", "0:8",
+                    ],
                 ),
             ]
         )
 
     if tier_idx >= 2:
+        (repo_root / "target" / "release").mkdir(parents=True, exist_ok=True)
         plan.extend(
             [
                 CheckSpec(
-                    "cargo-build-release",
+                    "blood-build-norma",
                     "l2",
-                    ["cargo", "build", "--release", "--locked", "-p", "norma-cli", "-p", "norma-eval"],
+                    [*blood_cmd, "build", "--release", "norma_cli.main", "-o", norma_bin],
+                ),
+                CheckSpec(
+                    "blood-build-eval",
+                    "l2",
+                    [*blood_cmd, "build", "--release", "norma_eval.main", "-o", eval_bin],
                 ),
                 CheckSpec(
                     "eval-truth-decay",
@@ -151,12 +175,8 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
                     "memory-value-verify",
                     "l2",
                     [
-                        sys.executable,
-                        "-B",
-                        "scripts/verify-memory-value.py",
-                        "--bin",
-                        norma_bin,
-                        "--json",
+                        sys.executable, "-B", "scripts/verify-memory-value.py",
+                        "--bin", norma_bin, "--json",
                     ],
                     needs_norma_bin=True,
                 ),
@@ -164,11 +184,7 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
                     "mcp-tool-calling-unit",
                     "l2",
                     [
-                        sys.executable,
-                        "-B",
-                        "-m",
-                        "unittest",
-                        "-v",
+                        sys.executable, "-B", "-m", "unittest", "-v",
                         "scripts/memory_eval/test_eval_mcp_tool_calling.py",
                     ],
                     needs_norma_bin=True,
@@ -177,47 +193,44 @@ def build_plan(tier: str, repo_root: Path, include_perf: bool) -> list[CheckSpec
         )
 
     if tier_idx >= 3:
-        # Keep the G08 worker clear of simultaneous corpus tests. Each gate
-        # still uses its own internal concurrency and original thresholds.
-        eval_test_cmd = [
-            "cargo", "test", "--locked", "--release", "-p", "norma-eval", "--", "--test-threads=1",
-        ]
-        if not include_perf:
-            eval_test_cmd.extend(["--skip", "tests::g11_to_g20_ultra_strict_full_suite_isolated"])
-        plan.append(CheckSpec("cargo-test-eval-release", "l3", eval_test_cmd, needs_norma_bin=True))
-
+        plan.extend(
+            [
+                CheckSpec(
+                    "blood-test-release-seeds",
+                    "l3",
+                    [*blood_cmd, "test", "--release", "--seeds", "0:32"],
+                    needs_norma_bin=True,
+                ),
+                CheckSpec(
+                    "eval-gates-g11-g17",
+                    "l3",
+                    [
+                        eval_bin,
+                        "--gate", "G11",
+                        "--gate", "G12",
+                        "--gate", "G13",
+                        "--gate", "G14",
+                        "--gate", "G15",
+                        "--gate", "G16",
+                        "--gate", "G17",
+                        "--json",
+                    ],
+                    needs_norma_bin=True,
+                ),
+                CheckSpec(
+                    "eval-crash-sweep",
+                    "l3",
+                    [eval_bin, "--crash-sweep", "--json"],
+                    needs_norma_bin=True,
+                ),
+            ]
+        )
         if include_perf:
             plan.append(
                 CheckSpec(
                     "eval-ultra-strict",
                     "l3",
                     [eval_bin, "--ultra-strict", "--json"],
-                    needs_norma_bin=True,
-                )
-            )
-        else:
-            plan.append(
-                CheckSpec(
-                    "eval-gates-g11-g17",
-                    "l3",
-                    [
-                        eval_bin,
-                        "--gate",
-                        "G11",
-                        "--gate",
-                        "G12",
-                        "--gate",
-                        "G13",
-                        "--gate",
-                        "G14",
-                        "--gate",
-                        "G15",
-                        "--gate",
-                        "G16",
-                        "--gate",
-                        "G17",
-                        "--json",
-                    ],
                     needs_norma_bin=True,
                 )
             )
@@ -232,7 +245,7 @@ def summarize_output(stdout: str, stderr: str) -> str:
             parsed = json.loads(stripped)
             if isinstance(parsed, dict):
                 parts: list[str] = []
-                for key in ("ok", "passed", "all_passed", "version", "verdict", "status"):
+                for key in ("ok", "passed", "all_passed", "version", "passed_count", "total_count", "sim_edges", "sim_checks"):
                     if key in parsed:
                         parts.append(f"{key}={parsed[key]}")
                 if "errors" in parsed and isinstance(parsed["errors"], list):
@@ -252,45 +265,27 @@ def summarize_output(stdout: str, stderr: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run Norma's layered verification gates (l0, l1, l2, l3)."
+        description="Run Norma v2 (Blood) layered verification gates (l0, l1, l2, l3)."
     )
     parser.add_argument(
         "--tier",
         choices=TIERS,
         default="l0",
-        help="Verification tier to run: l0 (static), l1 (+clippy/prod tests), l2 (+release/core gates/memory value), l3 (+G11-G17/eval release tests).",
+        help="Verification tier: l0 (static/lint/parity), l1 (+unit/prop tests), l2 (+release/truth-decay/G01-G10/memory-value/MCP), l3 (+release seeds 0:32/G11-G17/SimFs crash-sweep).",
     )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print a single JSON report to stdout.",
-    )
-    parser.add_argument(
-        "--include-perf",
-        action="store_true",
-        help="In l3, include the hardware-sensitive full --ultra-strict suite and full norma-eval release tests.",
-    )
-    parser.add_argument(
-        "--jobs",
-        type=int,
-        default=int(os.environ.get("CARGO_BUILD_JOBS", "4")),
-        help="CARGO_BUILD_JOBS value for Cargo invocations (default: env or 4).",
-    )
-    parser.add_argument(
-        "--keep-going",
-        action="store_true",
-        help="Continue running subsequent checks after a failure.",
-    )
+    parser.add_argument("--json", action="store_true", help="Print a single JSON report to stdout.")
+    parser.add_argument("--include-perf", action="store_true", help="In l3, also run full --ultra-strict (G01-G17) pass.")
+    parser.add_argument("--blood-db", default=os.environ.get("NORMA_BLOOD_DB", "/tmp/blood-db-verify-norma"), help="Blood compiler DB path.")
+    parser.add_argument("--keep-going", action="store_true", help="Continue running subsequent checks after a failure.")
     args = parser.parse_args(argv)
 
-    plan = build_plan(args.tier, REPO_ROOT, args.include_perf)
+    blood_bin = resolve_blood_bin()
+    plan = build_plan(args.tier, REPO_ROOT, blood_bin, args.blood_db, args.include_perf)
     env_base = os.environ.copy()
-    cargo_bin = Path.home() / ".cargo" / "bin"
-    if cargo_bin.is_dir():
-        cur_path = env_base.get("PATH", "")
-        if str(cargo_bin) not in cur_path.split(os.pathsep):
-            env_base["PATH"] = f"{cargo_bin}{os.pathsep}{cur_path}" if cur_path else str(cargo_bin)
-    env_base["CARGO_BUILD_JOBS"] = str(args.jobs)
+    blood_dir = str(Path(blood_bin).resolve().parent) if Path(blood_bin).is_file() else str(Path.home() / ".blood" / "bin")
+    cur_path = env_base.get("PATH", "")
+    if blood_dir not in cur_path.split(os.pathsep):
+        env_base["PATH"] = f"{blood_dir}{os.pathsep}{cur_path}" if cur_path else blood_dir
     norma_bin = str(REPO_ROOT / "target" / "release" / "norma")
 
     t0 = time.monotonic()
@@ -325,23 +320,18 @@ def main(argv: list[str] | None = None) -> int:
         duration_ms = int((time.monotonic() - step_start) * 1000)
         ok = rc == 0
         summary = summarize_output(stdout, stderr)
-        ratchet_error: str | None = None
-        warnings_count: int | None = None
-        if spec.max_warnings is not None and ok:
-            m = RUST_L1_SUMMARY_RE.search(stdout + "\n" + stderr)
+        lint_error: str | None = None
+        if spec.check_zero_lint and ok:
+            m = BLOOD_LINT_FINDINGS_RE.search(stdout + "\n" + stderr)
             if m is None:
                 ok = False
-                ratchet_error = "could not parse warning count from Rust L1 Security Gate Summary"
-            else:
-                warnings_count = int(m.group(2))
-                if warnings_count > spec.max_warnings:
-                    ok = False
-                    ratchet_error = (
-                        f"warnings={warnings_count} exceeds max_warnings ratchet "
-                        f"({spec.max_warnings})"
-                    )
-        if ratchet_error is not None:
-            summary = f"{summary} [RATCHET FAIL: {ratchet_error}]" if summary else ratchet_error
+                lint_error = "could not verify zero lint findings from blood lint output"
+            elif int(m.group(1)) > BLOOD_LINT_MAX_WARNINGS:
+                ok = False
+                lint_error = f"blood lint reported {m.group(1)} findings (limit {BLOOD_LINT_MAX_WARNINGS})"
+        if lint_error is not None:
+            summary = f"{summary} [LINT FAIL: {lint_error}]" if summary else lint_error
+
         entry: dict[str, object] = {
             "name": spec.name,
             "tier": spec.tier,
@@ -350,24 +340,12 @@ def main(argv: list[str] | None = None) -> int:
             "duration_ms": duration_ms,
             "summary": summary,
         }
-        if spec.max_warnings is not None:
-            entry["max_warnings"] = spec.max_warnings
-            if warnings_count is not None:
-                entry["warnings"] = warnings_count
         if not ok:
             overall_ok = False
-            # Cargo reports failing assertions on stdout and progress on
-            # stderr. Keep both tails so a long test list cannot hide a failure.
             tail_lines = stdout.splitlines()[-20:] + stderr.splitlines()[-20:]
-            if ratchet_error is not None:
-                tail_lines.append(f"[RATCHET FAIL] {ratchet_error}")
+            if lint_error is not None:
+                tail_lines.append(f"[LINT FAIL] {lint_error}")
             entry["error_tail"] = "\n".join(tail_lines)
-            if env_base.get("GITHUB_ACTIONS") == "true":
-                # Surface failed checks on the PR without copying user input
-                # or arbitrary subprocess output into workflow commands.
-                failed = re.findall(r"^test ([\w:]+) \.\.\. FAILED$", stdout, re.MULTILINE)
-                detail = f" ({', '.join(failed[:5])})" if failed else ""
-                print(f"::error::{spec.name} failed{detail}", file=sys.stderr)
         results.append(entry)
 
         if not args.json:
@@ -383,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "tier": args.tier,
         "include_perf": args.include_perf,
-        "uring_disabled_by_env": env_base.get("NORMA_DISABLE_URING") == "1",
+        "toolchain": "blood",
         "ok": overall_ok,
         "passed": sum(1 for r in results if r["ok"]),
         "failed": sum(1 for r in results if not r["ok"]),
@@ -397,16 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
     else:
         verdict = "PASS" if overall_ok else "FAIL"
-        print(
-            f"=== verify-norma --tier {args.tier} ({verdict}): "
-            f"{report['passed']}/{report['planned']} passed in {total_ms} ms ==="
-        )
-    if env_base.get("GITHUB_ACTIONS") == "true":
-        print(
-            f"::notice::Norma {args.tier} passed {report['passed']}/{report['planned']}, "
-            f"uring_disabled_by_env={report['uring_disabled_by_env']}, include_perf={args.include_perf}",
-            file=sys.stderr,
-        )
+        print(f"=== verify-norma --tier {args.tier} ({verdict}): {report['passed']}/{report['planned']} passed in {total_ms} ms ===")
     return 0 if overall_ok else 1
 
 

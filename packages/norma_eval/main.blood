@@ -1,20 +1,148 @@
 namespace norma_eval
 
+priv fn parse_seed_arg(raw: str) -> Option<u64> {
+    if std.text.starts_with(raw, "0x") || std.text.starts_with(raw, "0X") {
+        let hex: view str = raw[2..raw.len()]
+        try {
+            .Some(std.num.parse_u64_radix(hex.clone(), 16u8)?)
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+    } else {
+        try {
+            .Some(std.text.parse_u64(raw)?)
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+    }
+}
+
+priv fn write_stdout_line(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+priv fn default_norma_bin() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("NORMA_BIN") is .Some(p) {
+        return p
+    }
+    "target/release/norma"
+}
+
+priv fn core_gate_ids() -> Vec<str> {
+    ["G01", "G02", "G03", "G04", "G05", "G06", "G07", "G08", "G09", "G10"]
+}
+
+priv fn all_17_gate_ids() -> Vec<str> {
+    [
+        "G01", "G02", "G03", "G04", "G05", "G06", "G07", "G08", "G09", "G10",
+        "G11", "G12", "G13", "G14", "G15", "G16", "G17",
+    ]
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() > 0u64 && (args[0] == "-V" || args[0] == "--version") {
-            let ver = "norma-eval ${norma_core.NORMA_VERSION}\n"
-            try {
-                std.sys.Stdio.write_out(std.bytes.of_str(ver))?
-                return 0u8
-            } catch {
-                std.sys.IoError { .. } => return 1u8
+        let run_td = false
+        let run_core = false
+        let run_all17 = false
+        let run_crash = false
+        let json_mode = false
+        let seed = FIXED_SEED
+        let norma_bin = default_norma_bin()
+        let gates: Vec<str> = []
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-V" || a == "--version" {
+                return write_stdout_line("norma-eval ${norma_core.NORMA_VERSION}")
+            } else if a == "-h" || a == "--help" {
+                return write_stdout_line("usage: norma-eval [--truth-decay-bench] [--all-gates] [--ultra-strict] [--gate G01..G17] [--crash-sweep] [--seed N] [--bin PATH] [--json]")
+            } else if a == "--truth-decay-bench" {
+                run_td = true
+            } else if a == "--all-gates" {
+                run_core = true
+            } else if a == "--ultra-strict" || a == "--all-17" {
+                run_all17 = true
+            } else if a == "--crash-sweep" {
+                run_crash = true
+            } else if a == "--json" {
+                json_mode = true
+            } else if a == "--gate" && i + 1u64 < args.len() {
+                i += 1u64
+                gates.push(args[i].clone())
+            } else if a == "--seed" && i + 1u64 < args.len() {
+                i += 1u64
+                let .Some(parsed) = parse_seed_arg(args[i]) else {
+                    let _ = write_stdout_line("invalid --seed value")
+                    return 2u8
+                }
+                seed = parsed
+            } else if a == "--bin" && i + 1u64 < args.len() {
+                i += 1u64
+                norma_bin = args[i].clone()
+            } else {
+                let _ = write_stdout_line("unknown option: $a")
+                return 2u8
             }
+            i += 1u64
         }
-        let _ = run_truth_decay_benchmark(FIXED_SEED)
-        let _ = run_gates([], FIXED_SEED, "")
-        let _ = run_crash_sweep_summary()
-        0u8
+
+        if run_td {
+            let rep = run_truth_decay_benchmark(seed)
+            let out = if json_mode {
+                std.json.encode(rep)
+            } else {
+                "truth-decay ok=${rep.ok} sup=${rep.supersession_ok} forks=${rep.contested_forks_ok} echo=${rep.anti_laundering_ok} drift=${rep.file_anchor_drift_ok} crdt=${rep.crdt_sync_ok} repro=${rep.deterministic_repro_ok} p50=${rep.latency_p50_us}us p99=${rep.latency_p99_us}us"
+            }
+            let rc = write_stdout_line(out)
+            return if rep.ok && rc == 0u8 { 0u8 } else { 1u8 }
+        }
+
+        if run_crash {
+            if json_mode {
+                let rep = provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, NormaCutTarget } {
+                    run_crash_sweep_report()
+                }
+                let rc = write_stdout_line(std.json.encode(rep))
+                return if rep.ok && rc == 0u8 { 0u8 } else { 1u8 }
+            }
+            let ok = provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, NormaCutTarget } {
+                run_crash_sweep_summary()
+            }
+            let rc = write_stdout_line("crash-sweep ok=$ok")
+            return if ok && rc == 0u8 { 0u8 } else { 1u8 }
+        }
+
+        let target_gates: Vec<str> = if run_all17 {
+            all_17_gate_ids()
+        } else if run_core {
+            core_gate_ids()
+        } else if gates.len() > 0u64 {
+            move gates
+        } else {
+            core_gate_ids()
+        }
+
+        let card = run_gates(target_gates, seed, norma_bin)
+        let out = if json_mode {
+            std.json.encode(card)
+        } else {
+            let msg = "norma-eval ok=${card.ok} passed=${card.passed_count}/${card.total_count} duration_ms=${card.total_duration_ms}"
+            for g in card.gates {
+                let tag = if g.passed { "PASS" } else { "FAIL" }
+                msg.push("\n  [$tag] ${g.id} ${g.name} (${g.duration_ms}ms): ${g.detail}")
+            }
+            msg
+        }
+        let rc = write_stdout_line(out)
+        if card.ok && rc == 0u8 { 0u8 } else { 1u8 }
     }
 }

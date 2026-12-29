@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import os
 import math
+import os
 import queue
 import random
 import re
@@ -29,7 +29,7 @@ DISTRACTOR_COUNT = 108
 VERSION_COUNT = 6
 MODES = ("exact", "anchor", "paraphrase", "translated")
 BUDGETS = (256, 1024)
-REQUIRED_TOOLS = ("mem_assert", "mem_compile", "mem_status")
+REQUIRED_TOOLS = ("mem_claim", "mem_project", "mem_deref", "mem_inspect")
 
 
 class ProbeError(Exception):
@@ -45,8 +45,6 @@ def sanitized_env(root):
         "TMPDIR": root,
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
-        "RUST_BACKTRACE": "0",
-        "NORMA_LEXICON_PATH": os.path.join(root, "no-external-lexicon"),
         "NO_COLOR": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
@@ -115,7 +113,7 @@ class McpSession:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "localtest", "version": "1"},
+                    "clientInfo": {"name": "localtest", "version": "2"},
                 },
             )
         except Exception:
@@ -209,35 +207,52 @@ class McpSession:
         return False
 
 
-def mem_assert(session, space, subject, slot, value, extra=None, *, allow_reject=False):
-    args = dict(space_id=space, kind="state", subject=subject, slot=slot, value=value,
-                witness_kind="tool_receipt", evidence_ref="run:check")
-    args.update(extra or {})
-    accepted, payload = session.call_raw("mem_assert", args)
+def mem_claim(session, space, subject, key, value, causes=None, *, allow_reject=False):
+    args = {
+        "space": space,
+        "slot": f"{subject}.{key}",
+        "kind": "fact",
+        "value": value,
+        "trust": "verified",
+        "evidence": "run:check",
+    }
+    if causes:
+        args["causes"] = list(causes)
+    accepted, payload = session.call_raw("mem_claim", args)
     if allow_reject and not accepted:
         return None
-    if not accepted or not isinstance(payload.get("atom"), dict) or not payload["atom"].get("atom_id"):
-        raise ProbeError("assert_payload_invalid")
-    return payload["atom"]["atom_id"]
+    if not accepted or not isinstance(payload.get("claim"), dict) or not payload["claim"].get("id"):
+        raise ProbeError("claim_payload_invalid")
+    return payload["claim"]["id"]
 
 
-def run_recall(binary, data_dir, space, query, env, cwd, timeout):
-    cmd = [binary, "--data-dir", data_dir, "recall", query, "--space", space,
-           "--limit", "5", "--json"]
-    raw = run_cli(cmd, env, cwd, timeout, "recall")
+def run_project_hits(binary, data_dir, space, query, env, cwd, timeout):
+    cmd = [
+        binary, "--data-dir", data_dir, "project",
+        "--space", space, "--query", query, "--limit", "5", "--json",
+    ]
+    raw = run_cli(cmd, env, cwd, timeout, "project")
     try:
         hits = json.loads(raw)["hits"]
-        return [hit["atom"]["kind"]["state"]["value"]["literal"] for hit in hits]
+        out = []
+        for hit in hits:
+            payload = hit["claim"]["payload"]
+            if isinstance(payload, dict) and isinstance(payload.get("fact"), dict):
+                out.append(payload["fact"]["value"])
+        return out
     except (KeyError, TypeError, ValueError):
-        raise ProbeError("recall_payload_invalid")
+        raise ProbeError("project_payload_invalid")
 
 
-def mem_compile(session, space, query, budget):
-    payload = session.call("mem_compile", space_id=space, query=query, max_tokens=budget)
+def mem_project(session, space, query, budget, *, include_evidence=False):
+    args = {"space": space, "query": query, "max_tokens": budget}
+    if include_evidence:
+        args["include_evidence"] = True
+    payload = session.call("mem_project", **args)
     text = payload.get("full_text")
     if not isinstance(text, str):
-        raise ProbeError("compile_payload_invalid")
-    return text
+        raise ProbeError("project_payload_invalid")
+    return payload
 
 
 def make_data_dir(root, name):
@@ -274,8 +289,8 @@ def run_retrieval(binary, root, env, timeout):
         names = [tool.get("name") for tool in tools if isinstance(tool, dict)]
         if any(name not in names for name in REQUIRED_TOOLS):
             raise ProbeError("required_tools_missing")
-        for subject, slot, value in items:
-            mem_assert(session, "qa", subject, slot, value)
+        for subject, key, value in items:
+            mem_claim(session, "qa", subject, key, value)
     try:
         import sqlite3
 
@@ -296,7 +311,7 @@ def run_retrieval(binary, root, env, timeout):
         fts_indices = []
         for i, (subject, key, question, translated, value) in enumerate(targets):
             query = query_for(mode, subject, key, question, translated)
-            hits = run_recall(binary, data_dir, "qa", query, env, root, timeout)
+            hits = run_project_hits(binary, data_dir, "qa", query, env, root, timeout)
             tokens = re.findall(r"\w+", query)
             match = " OR ".join('"' + token + '"' for token in tokens)
             try:
@@ -334,7 +349,7 @@ def run_retrieval(binary, root, env, timeout):
                 all_values = 0
                 for subject, key, question, translated, value in targets:
                     query = query_for(mode, subject, key, question, translated)
-                    text = mem_compile(session, "qa", query, budget)
+                    text = mem_project(session, "qa", query, budget)["full_text"]
                     if value in text:
                         hits += 1
                     all_values += sum(item[2] in text for item in items)
@@ -371,15 +386,15 @@ def run_versions(binary, root, env, timeout):
     accepted = 0
     rejected = 0
     with McpSession(binary, data_dir, env, root, timeout) as session:
-        for i, (subject, slot, _, _) in enumerate(QUESTIONS):
+        for i, (subject, key, _, _) in enumerate(QUESTIONS):
             previous = None
             row = []
             for j in range(VERSION_COUNT):
                 value = "release" + str(100 + 10 * i + j)
                 row.append(value)
-                extra = {"supersedes_id": previous} if previous else None
-                previous = mem_assert(session, "versions", subject, slot, value, extra)
-                if mem_assert(session, "plain", subject, slot, value, allow_reject=True) is None:
+                causes = [previous] if previous else None
+                previous = mem_claim(session, "versions", subject, key, value, causes=causes)
+                if mem_claim(session, "plain", subject, key, value, allow_reject=True) is None:
                     rejected += 1
                 else:
                     accepted += 1
@@ -388,22 +403,27 @@ def run_versions(binary, root, env, timeout):
     modes = {}
     with McpSession(binary, data_dir, env, root, timeout) as session:
         for space in ("versions", "plain"):
-            payload = session.call("mem_status", space_id=space)
-            counts = payload.get("counts_by_status")
+            payload = session.call("mem_inspect", space=space)
+            counts = payload.get("counts")
             if not isinstance(counts, dict):
-                raise ProbeError("status_payload_invalid")
-            status[space] = {key: int(counts[key]) for key in ("active", "contested", "superseded")}
+                raise ProbeError("inspect_payload_invalid")
+            status[space] = {
+                "active": int(counts.get("active", 0)),
+                "contested": int(counts.get("contested", 0)),
+                "historical": int(counts.get("historical", 0)),
+                "superseded": int(counts.get("historical", 0)),
+            }
         try:
             import sqlite3
 
             con = sqlite3.connect(":memory:")
             con.execute("create virtual table docs using fts5(s, k, v)")
             con.execute("create virtual table latest using fts5(s, k, v)")
-            for i, (subject, slot, _, _) in enumerate(QUESTIONS):
+            for i, (subject, key, _, _) in enumerate(QUESTIONS):
                 for value in all_values[i]:
-                    con.execute("insert into docs values(?,?,?)", (subject, slot, value))
-                    con.execute("delete from latest where s=? and k=?", (subject, slot))
-                    con.execute("insert into latest values(?,?,?)", (subject, slot, value))
+                    con.execute("insert into docs values(?,?,?)", (subject, key, value))
+                    con.execute("delete from latest where s=? and k=?", (subject, key))
+                    con.execute("insert into latest values(?,?,?)", (subject, key, value))
         except Exception:
             raise ProbeError("fts5_unavailable")
         mode_specs = (
@@ -434,12 +454,12 @@ def run_versions(binary, root, env, timeout):
                         "contested_values_in_report": 0,
                     }
                 )
-            for i, (subject, slot, _, _) in enumerate(QUESTIONS):
+            for i, (subject, key, _, _) in enumerate(QUESTIONS):
                 row = all_values[i]
                 current = row[-1]
-                query = subject + " " + slot
+                query = subject + " " + key
                 if source == "sqlite":
-                    match = '"' + subject + '" AND "' + slot + '"'
+                    match = '"' + subject + '" AND "' + key + '"'
                     try:
                         rows = con.execute(
                             f"select v from {target} where {target} match ? order by rank,rowid desc limit 5",
@@ -449,22 +469,21 @@ def run_versions(binary, root, env, timeout):
                     except Exception:
                         raise ProbeError("fts5_query_failed")
                 else:
-                    values = run_recall(binary, data_dir, target, query, env, root, timeout)
+                    values = run_project_hits(binary, data_dir, target, query, env, root, timeout)
                 scored = score_recall(values, current, row[:-1])
-                for key, val in scored.items():
-                    record[key] += int(val)
+                for k, val in scored.items():
+                    record[k] += int(val)
                 if source == "cli":
-                    text = mem_compile(session, target, query, 512)
-                    report = session.call(
-                        "mem_compile", space_id=target, query=query, max_tokens=512,
-                        include_evidence_report=True,
-                    ).get("evidence_report")
+                    proj = mem_project(session, target, query, 512, include_evidence=True)
+                    text = proj["full_text"]
+                    report = proj.get("evidence")
                     if not isinstance(report, dict):
                         raise ProbeError("evidence_report_missing")
-                    if any(d.get("kind") == "contested_conflict"
-                           for d in report.get("recommended_derefs", [])):
-                        if (report.get("sufficient") is not False or
-                                report["epistemic_signal"]["contested_count"] != VERSION_COUNT):
+                    arb_slots = report.get("arbitration_slots", [])
+                    if arb_slots:
+                        if report.get("sufficient") is not False or not any(
+                            s.get("tip_count") == VERSION_COUNT for s in arb_slots
+                        ):
                             raise ProbeError("invalid_arbitration_signal")
                         record["arbitration_hints"] += 1
                     if target == "plain":
@@ -479,14 +498,11 @@ def run_versions(binary, root, env, timeout):
                         "CONTEST" in text.upper() or "CONFLICT" in text.upper()
                     )
             modes[mode_name] = record
-        miss = session.call(
-            "mem_compile", space_id="plain", query="absent unmatched", max_tokens=512,
-            include_evidence_report=True,
-        )["evidence_report"]
+        miss = mem_project(
+            session, "plain", "absent unmatched", 512, include_evidence=True
+        ).get("evidence") or {}
     return {
-        "unrelated_conflicts": sum(
-            d.get("kind") == "contested_conflict" for d in miss.get("recommended_derefs", [])
-        ),
+        "unrelated_conflicts": len(miss.get("arbitration_slots", [])),
         "denominator": len(QUESTIONS),
         "versions_per_key": VERSION_COUNT,
         "implicit_writes": {"accepted": accepted, "rejected": rejected},
@@ -517,7 +533,7 @@ def build_result(version, retrieval, versions):
         ),
         "explicit_supersede_counts": (
             status["versions"].get("active") == n
-            and status["versions"].get("superseded") == total_writes - n
+            and status["versions"].get("historical") == total_writes - n
             and status["versions"].get("contested") == 0
         ),
         "uncaused_conflict_preserved": (
@@ -575,11 +591,13 @@ def print_human(result):
         print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
     data = result["exploratory"]
     print(data["note"])
-    print(f"Hits / {data['denominator']}   CLI@5  FTS5@5  compile@256  compile@1024")
+    print(f"Hits / {data['denominator']}   CLI@5  FTS5@5  project@256  project@1024")
     for name, row in data["retrieval"].items():
         scores = [data["compile"][str(budget)][name]["hits"] for budget in BUDGETS]
-        print(f"{name:14} {row['cli']['hits']:5} {row['fts5_or_bm25']['hits']:7}"
-              f" {scores[0]:11} {scores[1]:13}")
+        print(
+            f"{name:14} {row['cli']['hits']:5} {row['fts5_or_bm25']['hits']:7}"
+            f" {scores[0]:11} {scores[1]:13}"
+        )
     for name, row in result["versions"]["modes"].items():
         line = f"{name}: latest only={row['latest_only']}, stale={row['any_stale']}, empty={row['empty_hits']}"
         if "arbitration_hints" in row:
@@ -602,7 +620,7 @@ def fail(code, json_mode):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Verify memory value probes in an isolated temporary store."
+        description="Verify memory value probes in an isolated temporary store (Norma v2)."
     )
     parser.add_argument("--bin", required=True, help="Path to the binary")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")

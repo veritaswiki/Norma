@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Shared deterministic zipapp (.pyz) packager for Norma preview releases.
+"""Shared deterministic zipapp (.pyz) and MCPB packager for Norma v2 (Blood).
 
-Uses only the Python standard library. Builds zipapps for Linux x86-64 and macOS
-Apple Silicon, optional native Linux MCP bundles, and SHA-256 sidecars.
+Uses only the Python standard library. Reads workspace version from
+`workspace.blood` and `packages/*/package.blood` and locks `package.lock`.
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
-import tomllib
 import zipfile
 
 TARGETS: dict[str, dict[str, str]] = {
@@ -20,21 +20,39 @@ TARGETS: dict[str, dict[str, str]] = {
         "system": "Linux",
         "machine": "x86_64",
         "label": "Linux x86-64",
-        "rust_target": "x86_64-unknown-linux-gnu",
+        "blood_target": "x86_64-linux-gnu",
     },
     "darwin-arm64": {
         "system": "Darwin",
         "machine": "arm64",
         "label": "macOS Apple Silicon (arm64)",
-        "rust_target": "aarch64-apple-darwin",
+        "blood_target": "aarch64-macos",
     },
 }
 
+MEMBER_RE = re.compile(r'"(packages/[A-Za-z0-9_]+)"')
+VERSION_RE = re.compile(r'(?m)^\s*version:\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"')
+
 
 def read_workspace_version(repo_root: Path) -> str:
-    cargo_toml = repo_root / "Cargo.toml"
-    data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
-    return str(data["workspace"]["package"]["version"])
+    ws_file = repo_root / "workspace.blood"
+    if not ws_file.is_file():
+        raise FileNotFoundError(f"workspace.blood not found in {repo_root}")
+    members = MEMBER_RE.findall(ws_file.read_text(encoding="utf-8"))
+    if not members:
+        raise ValueError(f"no workspace members declared in {ws_file}")
+    versions: set[str] = set()
+    for rel in members:
+        pkg_file = repo_root / rel / "package.blood"
+        if not pkg_file.is_file():
+            raise FileNotFoundError(f"missing package manifest: {pkg_file}")
+        m = VERSION_RE.search(pkg_file.read_text(encoding="utf-8"))
+        if not m:
+            raise ValueError(f"missing version in {pkg_file}")
+        versions.add(m.group(1))
+    if len(versions) != 1:
+        raise ValueError(f"workspace package versions disagree: {sorted(versions)}")
+    return next(iter(versions))
 
 
 def write_archive(out: Path, entries: dict[str, bytes]) -> tuple[str, Path, Path]:
@@ -60,8 +78,6 @@ def package_preview(
     binary_path: Path,
     output_path: Path | None = None,
     dependencies_path: Path | None = None,
-    rust_doc_path: Path | None = None,
-    require_rust_doc: bool = True,
     include_mcpb: bool = False,
 ) -> tuple[str, Path, Path]:
     if target not in TARGETS:
@@ -81,31 +97,17 @@ def package_preview(
     files: dict[str, Path] = {
         str(p.relative_to(repo_root)): p for p in sorted((repo_root / "licenses").glob("*.txt"))
     }
-    for name in ("LICENSE", "NOTICE", "THIRD_PARTY.md", "Cargo.lock"):
+    for name in ("LICENSE", "NOTICE", "THIRD_PARTY.md", "package.lock"):
         p = repo_root / name
         if not p.is_file():
             raise FileNotFoundError(f"required license/manifest file missing: {p}")
         files[name] = p
 
-    if rust_doc_path is not None and rust_doc_path.is_dir():
-        copyright_html = rust_doc_path / "COPYRIGHT-library.html"
-        if copyright_html.is_file():
-            files["rust/" + str(copyright_html.relative_to(rust_doc_path))] = copyright_html
-        licenses_dir = rust_doc_path / "licenses"
-        if licenses_dir.is_dir():
-            for p in sorted(licenses_dir.glob("*.txt")):
-                files["rust/" + str(p.relative_to(rust_doc_path))] = p
-    elif require_rust_doc:
-        raise FileNotFoundError(
-            f"Rust documentation directory not found: {rust_doc_path} "
-            "(install component 'rust-docs' or pass --allow-missing-rust-doc)"
-        )
-
     if dependencies_path is not None:
         if not dependencies_path.is_file():
             raise FileNotFoundError(f"dependencies file not found: {dependencies_path}")
         if b"\x1b" in dependencies_path.read_bytes():
-            raise ValueError("dependencies.txt contains terminal escapes. Use cargo tree --color never.")
+            raise ValueError("dependencies.txt contains terminal escapes")
         files["dependencies.txt"] = dependencies_path
 
     files["norma"] = binary_path
@@ -136,7 +138,7 @@ def package_preview(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Assemble a deterministic Norma preview .pyz archive and .pyz.sha256 file."
+        description="Assemble a deterministic Norma v2 preview .pyz archive and optional .mcpb bundle."
     )
     parser.add_argument(
         "--repo",
@@ -166,18 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         "--dependencies",
         type=Path,
         default=None,
-        help="Optional path to cargo tree dependencies.txt.",
-    )
-    parser.add_argument(
-        "--rust-doc",
-        type=Path,
-        default=None,
-        help="Path to $(rustc --print sysroot)/share/doc/rust.",
-    )
-    parser.add_argument(
-        "--allow-missing-rust-doc",
-        action="store_true",
-        help="Allow packaging when rust-docs is not installed (e.g., prebuilt binary packaging).",
+        help="Optional path to Blood dependencies.txt.",
     )
     parser.add_argument("--mcpb", action="store_true", help="Also build the native Linux MCP bundle.")
     args = parser.parse_args(argv)
@@ -188,8 +179,6 @@ def main(argv: list[str] | None = None) -> int:
         binary_path=args.binary,
         output_path=args.output,
         dependencies_path=args.dependencies,
-        rust_doc_path=args.rust_doc,
-        require_rust_doc=not args.allow_missing_rust_doc,
         include_mcpb=args.mcpb,
     )
     print(digest, out)

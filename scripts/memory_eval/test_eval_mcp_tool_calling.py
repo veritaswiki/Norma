@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/memory_eval/eval_mcp_tool_calling.py."""
+"""Unit tests for scripts/memory_eval/eval_mcp_tool_calling.py (Norma v2)."""
 
 from __future__ import annotations
 
@@ -44,14 +44,14 @@ def run_eval(args: list[str], env: dict[str, str] | None = None, timeout: int = 
 
 
 class MockOpenAIServer:
-    """Minimal OpenAI-compatible /v1/chat/completions mock driving real Norma tool calls."""
+    """Minimal OpenAI-compatible /v1/chat/completions mock driving real Norma v2 tool calls."""
 
     def __init__(self, expected_token: str) -> None:
         self.expected_token = expected_token
         self.seen_auth: list[str] = []
         self.seen_tool_names: list[str] = []
         self.step = 0
-        self.atom_8080: str | None = None
+        self.claim_8080: str | None = None
         server_ref = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -73,15 +73,14 @@ class MockOpenAIServer:
                 messages = body.get("messages", [])
                 last_role = messages[-1]["role"] if messages else ""
                 for msg in messages:
-                    if msg.get("role") == "tool" and msg.get("name") == "mem_assert":
+                    if msg.get("role") == "tool" and msg.get("name") == "mem_claim":
                         payload = json.loads(msg["content"])
-                        atom = payload.get("atom")
+                        claim = payload.get("claim")
                         if (
-                            isinstance(atom, dict)
-                            and atom.get("kind", {}).get("state", {}).get("value", {}).get("literal")
-                            == "8080"
+                            isinstance(claim, dict)
+                            and claim.get("payload", {}).get("fact", {}).get("value") == "8080"
                         ):
-                            server_ref.atom_8080 = atom["atom_id"]
+                            server_ref.claim_8080 = claim["id"]
 
                 reply = server_ref._next_message(last_role)
                 encoded = json.dumps({"choices": [{"message": reply}]}).encode("utf-8")
@@ -106,22 +105,21 @@ class MockOpenAIServer:
                     {
                         "id": "tc_1",
                         "type": "function",
-                        "function": {"name": "mem_status", "arguments": json.dumps({"space_id": "default"})},
+                        "function": {"name": "mem_inspect", "arguments": json.dumps({"space": "default"})},
                     },
                     {
                         "id": "tc_2",
                         "type": "function",
                         "function": {
-                            "name": "mem_assert",
+                            "name": "mem_claim",
                             "arguments": json.dumps(
                                 {
-                                    "space_id": "default",
-                                    "kind": "state",
-                                    "subject": "svc:api",
-                                    "slot": "port",
+                                    "space": "default",
+                                    "slot": "svc:api.port",
+                                    "kind": "fact",
                                     "value": "8080",
-                                    "witness_kind": "tool_receipt",
-                                    "evidence_ref": "synth:8080",
+                                    "trust": "verified",
+                                    "evidence": "synth:8080",
                                 }
                             ),
                         },
@@ -137,17 +135,16 @@ class MockOpenAIServer:
                         "id": "tc_3",
                         "type": "function",
                         "function": {
-                            "name": "mem_assert",
+                            "name": "mem_claim",
                             "arguments": json.dumps(
                                 {
-                                    "space_id": "default",
-                                    "kind": "state",
-                                    "subject": "svc:api",
-                                    "slot": "port",
+                                    "space": "default",
+                                    "slot": "svc:api.port",
+                                    "kind": "fact",
                                     "value": "9090",
-                                    "witness_kind": "tool_receipt",
-                                    "evidence_ref": "synth:9090",
-                                    "supersedes_id": self.atom_8080,
+                                    "trust": "verified",
+                                    "evidence": "synth:9090",
+                                    "causes": [self.claim_8080],
                                 }
                             ),
                         },
@@ -156,9 +153,9 @@ class MockOpenAIServer:
                         "id": "tc_4",
                         "type": "function",
                         "function": {
-                            "name": "mem_compile",
+                            "name": "mem_project",
                             "arguments": json.dumps(
-                                {"space_id": "default", "query": "svc:api port", "max_tokens": 256}
+                                {"space": "default", "query": "svc:api port", "max_tokens": 256}
                             ),
                         },
                     },
@@ -173,16 +170,15 @@ class MockOpenAIServer:
                         "id": "tc_5",
                         "type": "function",
                         "function": {
-                            "name": "mem_assert",
+                            "name": "mem_claim",
                             "arguments": json.dumps(
                                 {
-                                    "space_id": "default",
-                                    "kind": "state",
-                                    "subject": "svc:api",
-                                    "slot": "port",
+                                    "space": "default",
+                                    "slot": "svc:api.port",
+                                    "kind": "fact",
                                     "value": "7070",
-                                    "witness_kind": "tool_receipt",
-                                    "evidence_ref": "synth:7070",
+                                    "trust": "verified",
+                                    "evidence": "synth:7070",
                                 }
                             ),
                         },
@@ -197,17 +193,17 @@ class MockOpenAIServer:
                     "id": "tc_6",
                     "type": "function",
                     "function": {
-                        "name": "mem_status",
-                        "arguments": json.dumps({"space_id": "default", "list_contested": True}),
+                        "name": "mem_inspect",
+                        "arguments": json.dumps({"space": "default", "list_contested": True}),
                     },
                 },
                 {
                     "id": "tc_7",
                     "type": "function",
                     "function": {
-                        "name": "mem_compile",
+                        "name": "mem_project",
                         "arguments": json.dumps(
-                            {"space_id": "default", "query": "svc:api port", "max_tokens": 256}
+                            {"space": "default", "query": "svc:api port", "max_tokens": 256}
                         ),
                     },
                 },
@@ -238,7 +234,7 @@ class EvalMcpToolCallingTest(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["mode"], "replay")
-        self.assertEqual(len(payload["discovered_tools"]), 7)
+        self.assertEqual(len(payload["discovered_tools"]), 4)
         self.assertTrue(all(payload["checks"].values()))
         self.assertEqual(payload["summary"]["negative_cases_total"], 4)
         self.assertEqual(payload["summary"]["negative_cases_rejected"], 4)
@@ -281,7 +277,7 @@ class EvalMcpToolCallingTest(unittest.TestCase):
             self.assertEqual(payload["mode"], "live")
             self.assertEqual(payload["model"], "synthetic-mock-model")
             self.assertTrue(all(payload["checks"].values()))
-            self.assertEqual(len(mock_srv.seen_tool_names), 7)
+            self.assertEqual(len(mock_srv.seen_tool_names), 4)
             self.assertTrue(all(h == f"Bearer {canary_secret}" for h in mock_srv.seen_auth))
 
 
