@@ -27,9 +27,9 @@ Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl, and sha256sum to veri
 
 **[Native Linux MCP bundle](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · Choose the `.mcpb` file for clients with native bundle support.
 
-## Try the CLI (Norma v2.0.0 from source)
+## Try the CLI
 
-You need Git, Blood `0.0.26`, Clang 16+, Bash, and `jq`.
+To build Norma v2.0.0 from source, you need Git, Blood `0.0.26`, Clang 16+, Bash, and `jq`.
 
 ```bash
 git clone https://github.com/veritaswiki/Norma.git

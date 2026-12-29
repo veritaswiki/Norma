@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       run_perf_gates:
-        description: "Run the full release --ultra-strict suite (G01-G17) in addition to l3"
+        description: "Run the full release --ultra-strict suite (G01-G21) in addition to l3"
         required: false
         type: boolean
         default: false
@@ -89,7 +89,7 @@ jobs:
         if: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true) }}
         run: python3 -B scripts/verify-norma.py --tier l3 --json
 
-      - name: Run unified verification (l3 + full G01-G17 ultra-strict)
+      - name: Run unified verification (l3 + full G01-G21 ultra-strict)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true }}
         run: |
           echo "Host vCPUs: $(nproc)"

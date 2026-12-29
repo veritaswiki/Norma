@@ -20,26 +20,21 @@ Keep pure Causal Merkle-DAG, redaction, concept/trigram, and `NORM/2` projection
 
 From the repository root, install Blood `0.0.26` (`blood --version`), Clang 16+, Python 3.11+ (with SQLite FTS5 for `verify-memory-value.py`), `jq`, and Bash.
 
-Use `scripts/verify-norma.py` as the single deterministic verification entrypoint and choose the highest applicable tier:
+Choose a tier in [the verifier](scripts/verify-norma.py) that covers the change. Each tier includes all lower tiers.
+
+| Tier | Coverage |
+| --- | --- |
+| `l0` | Architecture, frozen dependency check, lint, release and MCP parity, MCP documentation |
+| `l1` | Package tests and seeded property tests |
+| `l2` | Release builds, Truth-Decay, G01–G10, memory-value and MCP tool-calling tests |
+| `l3` | Release property tests, G11–G21 and the simulated power-loss sweep |
 
 ```bash
-# l0: arch-check, blood check --frozen, blood lint (0 findings), release/MCP parity, MCP docs
-python3 -B scripts/verify-norma.py --tier l0 --json
-
-# l1: l0 + production package tests + seeded std.Tape property tests (0:8)
 python3 -B scripts/verify-norma.py --tier l1 --json
-
-# l2: l1 + release builds (norma, norma-eval), Truth-Decay, G01-G10, memory-value & MCP tool-calling tests
-python3 -B scripts/verify-norma.py --tier l2 --json
-
-# l3: l2 + release property tests (--seeds 0:32), G11-G17, and SimFs sim_fs_cut_sweep() crash proof
-python3 -B scripts/verify-norma.py --tier l3 --json
 ```
 
-Pass `--include-perf` with `--tier l3` on an idle host to also run the combined `--ultra-strict` (`G01`–`G17`) gate pass:
+For a combined performance run on an idle machine, use `--tier l3 --include-perf` to run all 21 gates together.
 
-```bash
-python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
-```
+For end-to-end checks, use the [CLI walkthrough](README.md#try-the-cli) for conflict handling, the [MCP examples](docs/mcp.md) for stdio, or the [Linux preview instructions](docs/linux-preview.md) for packaging. The preview scripts are [package-linux.sh](scripts/package-linux.sh) and [test-preview.sh](scripts/test-preview.sh). Check release assets and the static site with `python3 -B scripts/check-release-parity.py --repo . --json`.
 
-When running multiple `blood` invocations in parallel, pass `--db /tmp/blood-db-<worker>` (or `--blood-db` to `verify-norma.py`) so compiler databases do not contend. Never relax gates in `arch-check.sh`, `verify-norma.py`, `check-release-parity.py`, `check-mcp-registry.py`, or `norma_eval`; fix the root cause instead.
+For parallel runs, give each worker its own database path with `blood --db` or `verify-norma.py --blood-db`. Investigate failures before changing acceptance criteria.
