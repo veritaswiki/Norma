@@ -27,5 +27,5 @@ Norma v2 is a local pure-Blood memory engine for AI agents that must know when a
 
 ## Verification Baseline
 
-- Single layered gate entrypoint: `python3 -B scripts/verify-norma.py --tier l0|l1|l2|l3 --json` (see `AGENTS.md`).
+- Single layered gate entrypoint: `python3 -B scripts/verify-norma.py --tier l0|l1|l2|l3 --json` (see [verification tiers](../CONTRIBUTING.md#run-the-checks)).
 - Always run `norma-eval` built with `--release` against disposable temporary stores and synthetic fixtures only.

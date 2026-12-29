@@ -10,9 +10,11 @@ Never post a real store, personal data, private prompts, credentials, or raw log
 
 ## Propose a change
 
+Use synthetic data in disposable stores. Keep private values and paths out of diagnostics. Package capabilities and locked dependencies define the trust boundary. If either changes, review the [product contract](docs/PRODUCT.md) and [security requirements](SECURITY.md).
+
 1. Fork the repository and branch from `main`. Discuss storage formats, public interfaces, capability changes, or new dependencies in an issue before writing a large patch.
 2. Keep each pull request focused. For a bug, add a regression test that fails before the fix and passes afterwards. For documentation, run the examples you touch and keep [README.md](README.md) and [README.zh-CN.md](README.zh-CN.md) in sync.
-3. Run the relevant checks below and report exact exit codes and any skipped checks.
+3. [Choose checks by impact](#run-the-checks) and report exit codes and any skipped checks. For publication, follow the [release checklist](docs/preview-release.md).
 
 Keep pure Causal Merkle-DAG, redaction, concept/trigram, and `NORM/2` projection in `packages/norma_core` (`caps: []`); local 3-file persistence, `ReadOnlyFs`/`FaultFs`, and hybrid recall in `packages/norma_store` (`[.Fs, .Clock]`); 4-tool stdio MCP in `packages/norma_mcp` (`[.Fs, .Clock, .Stdio]`); 5-verb CLI in `packages/norma_cli` (`[.Fs, .Clock, .Env, .Stdio]`, independent of `norma_eval`); and benchmarks/gates in `packages/norma_eval`.
 
