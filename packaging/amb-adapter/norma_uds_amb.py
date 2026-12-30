@@ -276,12 +276,14 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
             self._mcp_proc = proc
             return proc
 
-    def _stop_mcp(self) -> None:
+    def _stop_mcp(self, expected: NormaMcpProcess | None = None) -> None:
         with self._mcp_lock:
+            if expected is not None and self._mcp_proc is not expected:
+                return
             proc = self._mcp_proc
             self._mcp_proc = None
-            if proc is not None:
-                proc.close()
+        if proc is not None:
+            proc.close()
 
     def _send_claim_batch(
         self, proc: NormaMcpProcess, batch_items: list[dict[str, Any]]
@@ -295,7 +297,7 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
             )
         except NormaProcessError as exc:
             if _is_transport_error(proc, exc):
-                self._stop_mcp()
+                self._stop_mcp(expected=proc)
             raise
 
     def ingest(self, documents: list[AmbDocument]) -> None:
@@ -589,7 +591,7 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
                 )
             except NormaProcessError as exc:
                 if _is_transport_error(proc, exc):
-                    self._stop_mcp()
+                    self._stop_mcp(expected=proc)
                 raise
             if resp.get("truncated"):
                 return self._call_norma_project_cli(

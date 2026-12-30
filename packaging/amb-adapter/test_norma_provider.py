@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from unittest import mock
@@ -1241,6 +1242,288 @@ class NormaAmbAdapterTests(unittest.TestCase):
             with mock.patch.object(amb_raw, "_start_mcp", return_value=FakeUdsProc(truncated=False)):
                 amb_raw._call_norma_project(space_id="amb_default", query="alpha", limit=256)
             self.assertEqual(mcp_calls[-1]["arguments"]["max_tokens"], 4096)
+
+    def test_concurrent_stale_proc_error_preserves_healthy_replacement(self) -> None:
+        """A late transport error on stale proc0 does not close newly spawned healthy proc1."""
+        # 1. NormaMemoryProvider (search + add_documents)
+        mem_procs: list[object] = []
+        entered_call = threading.Event()
+        release_call = threading.Event()
+
+        class StaleRaceProc:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.alive = False
+                self.closed = False
+
+            def start(self) -> object:
+                self.alive = True
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return self.alive and not self.closed
+
+            def close(self) -> int:
+                self.alive = False
+                self.closed = True
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                del name, arguments
+                if self.idx == 0:
+                    entered_call.set()
+                    release_call.wait(timeout=5.0)
+                    raise NormaProcessError("mcp eof waiting for mem_project (id=2)")
+                return {"documents": [{"doc_id": f"p{self.idx}", "content": "healthy"}]}
+
+            def call_tools_batch(self, calls: object, **_kw: object) -> list[dict[str, object]]:
+                if self.idx == 0:
+                    raise NormaProcessError("mcp eof waiting for batch")
+                return [{} for _ in calls]  # type: ignore[union-attr]
+
+        def mem_factory(_cmd: object, _wd: object, _to: object) -> StaleRaceProc:
+            p = StaleRaceProc(len(mem_procs))
+            mem_procs.append(p)
+            return p
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-race-mem-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp)),
+                process_factory=mem_factory,  # type: ignore[arg-type]
+            )
+            try:
+                p0 = prov._ensure_started()
+                self.assertIs(p0, mem_procs[0])
+
+                stale_errors: list[BaseException] = []
+
+                def stale_search() -> None:
+                    try:
+                        prov.search("stale")
+                    except BaseException as exc:  # noqa: BLE001
+                        stale_errors.append(exc)
+
+                t = threading.Thread(target=stale_search)
+                t.start()
+                self.assertTrue(entered_call.wait(timeout=5.0))
+
+                # Mark proc0 dead so another caller spawns healthy proc1.
+                mem_procs[0].alive = False  # type: ignore[attr-defined]
+                res1 = prov.search("fresh")
+                self.assertEqual(res1.documents[0].doc_id, "p1")
+                self.assertEqual(len(mem_procs), 2)
+                self.assertFalse(mem_procs[1].closed)  # type: ignore[attr-defined]
+
+                # Release stale proc0 transport error; it must NOT close proc1.
+                release_call.set()
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(len(stale_errors), 1)
+                self.assertIsInstance(stale_errors[0], NormaProcessError)
+                self.assertFalse(mem_procs[1].closed)  # type: ignore[attr-defined]
+                self.assertIs(prov._proc, mem_procs[1])
+
+                # Subsequent search still reuses healthy proc1 (no proc2 spawned).
+                res2 = prov.search("after")
+                self.assertEqual(res2.documents[0].doc_id, "p1")
+                self.assertEqual(len(mem_procs), 2)
+            finally:
+                prov.close()
+
+        # 2. NormaUdsAmbProvider (_call_norma_project + _send_claim_batch)
+        uds_procs: list[StaleRaceProc] = []
+        entered_call.clear()
+        release_call.clear()
+
+        def make_uds_proc(*_args: object, **_kwargs: object) -> StaleRaceProc:
+            p = StaleRaceProc(len(uds_procs))
+            uds_procs.append(p)
+            return p
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-race-uds-") as tmp:
+            fake_bin = Path(tmp) / "norma"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            amb = NormaUdsAmbProvider(norma_bin=fake_bin, recall_mode="mcp")
+            amb.prepare(Path(tmp) / "store", reset=True)
+            try:
+                with mock.patch.object(norma_uds_amb, "NormaMcpProcess", side_effect=make_uds_proc):
+                    p0 = amb._start_mcp()
+                    self.assertIs(p0, uds_procs[0])
+
+                    uds_errors: list[BaseException] = []
+
+                    def stale_project() -> None:
+                        try:
+                            amb._call_norma_project(space_id="s", query="q", limit=8)
+                        except BaseException as exc:  # noqa: BLE001
+                            uds_errors.append(exc)
+
+                    t = threading.Thread(target=stale_project)
+                    t.start()
+                    self.assertTrue(entered_call.wait(timeout=5.0))
+
+                    # proc0 dies; another caller spawns healthy proc1.
+                    uds_procs[0].alive = False
+                    p1 = amb._start_mcp()
+                    self.assertIs(p1, uds_procs[1])
+                    self.assertFalse(uds_procs[1].closed)
+
+                    # Release stale proc0 transport error; proc1 must survive.
+                    release_call.set()
+                    t.join(timeout=5.0)
+                    self.assertFalse(t.is_alive())
+                    self.assertEqual(len(uds_errors), 1)
+                    self.assertIsInstance(uds_errors[0], NormaProcessError)
+                    self.assertFalse(uds_procs[1].closed)
+                    self.assertIs(amb._mcp_proc, uds_procs[1])
+
+                    # Stale proc0 batch transport error also must NOT kill healthy proc1.
+                    with self.assertRaises(NormaProcessError):
+                        amb._send_claim_batch(
+                            p0,
+                            [{"space": "s", "slot": "d:0.amb_00000000", "value": "v"}],
+                        )
+                    self.assertFalse(uds_procs[1].closed)
+                    self.assertIs(amb._mcp_proc, uds_procs[1])
+            finally:
+                amb.cleanup()
+
+    def test_deref_mixed_truncation_refetches_oversized_single_claim_only(self) -> None:
+        """Single returned claim >= 14_000B under truncated=True re-fetches alone; < 14_000B does not."""
+        cid_big = "c3:" + "a" * 64
+        cid_small = "c3:" + "b" * 64
+        big_claim = {
+            "id": cid_big,
+            "slot": "session:s:user.doc_big",
+            "payload": {"fact": {"value": "X" * 14500}},
+        }
+        small_claim = {
+            "id": cid_small,
+            "slot": "session:s:user.doc_small",
+            "payload": {"fact": {"value": "short note"}},
+        }
+        self.assertGreaterEqual(
+            len(json.dumps(big_claim, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+            14_000,
+        )
+        self.assertLess(
+            len(json.dumps(small_claim, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+            14_000,
+        )
+
+        # (b) Oversized single returned claim (>= 14_000 bytes) triggers [cid_big] re-fetch and propagates truncated=True.
+        big_deref_calls: list[list[str]] = []
+
+        class OversizedTruncProc:
+            def start(self) -> object:
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return True
+
+            def close(self) -> int:
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                if name == "mem_project":
+                    return {
+                        "full_text": "",
+                        "hits": [
+                            {"id": cid_big, "slot": "session:s:user.doc_big", "score_milli": 9000},
+                            {"id": cid_small, "slot": "session:s:user.doc_small", "score_milli": 5000},
+                        ],
+                    }
+                if name == "mem_deref":
+                    req_ids = list(arguments["ids"])
+                    big_deref_calls.append(req_ids)
+                    if req_ids == [cid_big, cid_small]:
+                        return {"claims": [big_claim], "not_found": [], "truncated": True}
+                    if req_ids == [cid_big]:
+                        return {"claims": [big_claim], "not_found": [], "truncated": True}
+                    if req_ids == [cid_small]:
+                        return {"claims": [small_claim], "not_found": [], "truncated": False}
+                raise AssertionError(f"unexpected call {name} {arguments}")
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-bigtrunc-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp), max_tokens=16384),
+                process_factory=lambda _cmd, _wd, _to: OversizedTruncProc(),  # type: ignore[arg-type,return-value]
+            )
+            try:
+                res_big = prov.search("q")
+            finally:
+                prov.close()
+
+        self.assertEqual(big_deref_calls, [[cid_big, cid_small], [cid_big], [cid_small]])
+        self.assertTrue(res_big.metadata.get("truncated"))
+        self.assertEqual([d.doc_id for d in res_big.documents], ["big", "small"])
+
+        # (c) Non-shrunk single returned claim (< 14_000 bytes) does NOT re-fetch itself.
+        cid_ok = "c3:" + "c" * 64
+        cid_other = "c3:" + "d" * 64
+        ok_claim = {
+            "id": cid_ok,
+            "slot": "session:s:user.doc_ok",
+            "payload": {"fact": {"value": "normal compact claim"}},
+        }
+        other_claim = {
+            "id": cid_other,
+            "slot": "session:s:user.doc_other",
+            "payload": {"fact": {"value": "second compact claim"}},
+        }
+        small_deref_calls: list[list[str]] = []
+
+        class SmallTruncProc:
+            def start(self) -> object:
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return True
+
+            def close(self) -> int:
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                if name == "mem_project":
+                    return {
+                        "full_text": "",
+                        "hits": [
+                            {"id": cid_ok, "slot": "session:s:user.doc_ok", "score_milli": 9000},
+                            {"id": cid_other, "slot": "session:s:user.doc_other", "score_milli": 5000},
+                        ],
+                    }
+                if name == "mem_deref":
+                    req_ids = list(arguments["ids"])
+                    small_deref_calls.append(req_ids)
+                    if req_ids == [cid_ok, cid_other]:
+                        return {"claims": [ok_claim], "not_found": [], "truncated": True}
+                    if req_ids == [cid_other]:
+                        return {"claims": [other_claim], "not_found": [], "truncated": False}
+                raise AssertionError(f"unexpected call {name} {arguments}")
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-smalltrunc-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp), max_tokens=4096),
+                process_factory=lambda _cmd, _wd, _to: SmallTruncProc(),  # type: ignore[arg-type,return-value]
+            )
+            try:
+                res_small = prov.search("q")
+            finally:
+                prov.close()
+
+        self.assertEqual(small_deref_calls, [[cid_ok, cid_other], [cid_other]])
+        self.assertNotIn("truncated", res_small.metadata)
+        self.assertEqual([d.doc_id for d in res_small.documents], ["ok", "other"])
 
 
 if __name__ == "__main__":

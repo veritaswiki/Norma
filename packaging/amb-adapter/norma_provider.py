@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Sequence
 
@@ -591,39 +592,61 @@ class NormaMemoryProvider:
             ]
         )
         self._process_factory = process_factory
+        self._proc_lock = threading.Lock()
         self._proc: NormaMcpProcess | None = None
         self._initialized = False
 
-    def _reset_proc(self) -> None:
-        proc = self._proc
-        self._proc = None
-        self._initialized = False
+    def _reset_proc(self, expected: NormaMcpProcess | None = None) -> None:
+        with self._proc_lock:
+            if expected is not None and self._proc is not expected:
+                return
+            proc = self._proc
+            self._proc = None
+            self._initialized = False
         if proc is not None:
             proc.close()
 
     def _ensure_started(self) -> NormaMcpProcess:
-        if self._proc is not None and not self._proc.is_alive():
-            self._reset_proc()
-        if self._proc is None:
-            if self._process_factory is not None:
-                self._proc = self._process_factory(
-                    self._command, self._data_dir, self.config.timeout_s
-                )
-            else:
-                self._proc = NormaMcpProcess(
-                    self._command,
-                    work_dir=self._data_dir,
-                    timeout_s=self.config.timeout_s,
-                )
-            self._proc.start()
-        if not self._initialized:
-            try:
-                self._proc.initialize()
-            except Exception:
-                self._reset_proc()
-                raise
-            self._initialized = True
-        return self._proc
+        dead_proc: NormaMcpProcess | None = None
+        try:
+            with self._proc_lock:
+                if self._proc is not None and not self._proc.is_alive():
+                    dead_proc = self._proc
+                    self._proc = None
+                    self._initialized = False
+                if self._proc is None:
+                    if self._process_factory is not None:
+                        proc = self._process_factory(
+                            self._command, self._data_dir, self.config.timeout_s
+                        )
+                    else:
+                        proc = NormaMcpProcess(
+                            self._command,
+                            work_dir=self._data_dir,
+                            timeout_s=self.config.timeout_s,
+                        )
+                    try:
+                        proc.start()
+                        proc.initialize()
+                    except Exception:
+                        proc.close()
+                        raise
+                    self._proc = proc
+                    self._initialized = True
+                elif not self._initialized:
+                    try:
+                        self._proc.initialize()
+                    except Exception:
+                        failed = self._proc
+                        self._proc = None
+                        self._initialized = False
+                        failed.close()
+                        raise
+                    self._initialized = True
+                return self._proc
+        finally:
+            if dead_proc is not None:
+                dead_proc.close()
 
     def add_documents(
         self,
@@ -660,7 +683,7 @@ class NormaMemoryProvider:
             proc.call_tools_batch(calls)
         except NormaProcessError as exc:
             if _is_transport_error(proc, exc):
-                self._reset_proc()
+                self._reset_proc(expected=proc)
             raise
         return len(calls)
 
@@ -709,16 +732,35 @@ class NormaMemoryProvider:
             for nf in resp.get("not_found") or []:
                 if isinstance(nf, str):
                     not_found_ids.add(nf)
+            refetched_id: str | None = None
+            if resp.get("truncated") and len(chunk) > 1 and len(returned_ids) == 1:
+                only_id = next(iter(returned_ids))
+                only_claim = claims_by_id.get(only_id)
+                if only_claim is not None:
+                    compact_len = len(
+                        json.dumps(
+                            only_claim,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    )
+                    if compact_len >= 14_000:
+                        returned_ids.discard(only_id)
+                        claims_by_id.pop(only_id, None)
+                        refetched_id = only_id
+                        _fetch_claim_batch([only_id])
             missing = [
                 cid
                 for cid in chunk
-                if cid not in returned_ids and cid not in not_found_ids
+                if cid not in returned_ids
+                and cid not in not_found_ids
+                and cid != refetched_id
             ]
             if missing and resp.get("truncated") and len(chunk) > 1:
                 step = max(1, min(len(missing), len(chunk) // 2))
                 for i in range(0, len(missing), step):
                     _fetch_claim_batch(missing[i : i + step])
-            elif resp.get("truncated"):
+            elif resp.get("truncated") and refetched_id is None:
                 hydrated_truncated = True
 
         for i in range(0, len(ordered_ids), _DEREF_BATCH_SIZE):
@@ -870,7 +912,7 @@ class NormaMemoryProvider:
                 parsed_docs = _extract_documents_from_project_payload(payload)
         except NormaProcessError as exc:
             if _is_transport_error(proc, exc):
-                self._reset_proc()
+                self._reset_proc(expected=proc)
             raise
         latency_ms = (time.monotonic() - t0) * 1000.0
 
