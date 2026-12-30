@@ -724,6 +724,7 @@ priv fn write_inspect_json(
         }
         w.field_u64("total_claims", resp.total_claims)
         w.field_u64("total_blobs", resp.total_blobs)
+        if resp.space_claims is .Some(sc) { w.field_u64("space_claims", sc) }
         w.field("counts", resp.counts)
         w.field("contested", slice_conflicts_prefix(resp.contested.view_of(), c_lim))
         w.field("tentative", slice_claims_prefix(resp.tentative.view_of(), t_lim))
@@ -801,6 +802,7 @@ priv fn encode_inspect_mcp(
         w.field_array("spaces") { _w => {} }
         w.field_u64("total_claims", resp.total_claims)
         w.field_u64("total_blobs", resp.total_blobs)
+        if resp.space_claims is .Some(sc) { w.field_u64("space_claims", sc) }
         w.field_object("counts") { _w => {} }
         w.field_array("contested") { _w => {} }
         w.field_array("tentative") { _w => {} }

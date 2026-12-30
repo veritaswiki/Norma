@@ -950,6 +950,7 @@ test "P2-5: mem_claim, mem_deref, and mem_inspect use structured bounded encoder
         assert ip.get_view("preview").is_none()
         assert ip.get_view("truncated") == .Some(.Bool { value: true })
         assert ip.get_view("head_seq").is_some()
+        assert ip.get_view("space_claims") == .Some(std.json.Value.from_u64(50u64))
         assert ip.get_view("counts").is_some()
         let .Some(it_arr) = ip.get_view("tentative") else { assert false; return }
         assert it_arr.len() > 0u64 && it_arr.len() < 50u64
@@ -960,6 +961,7 @@ test "P2-5: mem_claim, mem_deref, and mem_inspect use structured bounded encoder
         assert std.json.Value.encode(idp).len() <= MAX_STANDARD_EGRESS_BYTES
         assert idp.get_view("preview").is_none()
         assert idp.get_view("truncated") == .Some(.Bool { value: true })
+        assert idp.get_view("space_claims") == .Some(std.json.Value.from_u64(50u64))
         assert idp.get_view("counts").is_some()
         assert idp.get_view("head_seq").is_some()
         let .Some(doc_v) = idp.get_view("doctor") else { assert false; return }
@@ -1019,8 +1021,80 @@ test "P3-4: duplicate tools/call param keys and non-object ping params fail with
     }
 }
 
-test "same-head_seq store replacement invalidates wire_cache and idemp_cache via reload_generation" {
+priv fn replace_store_files(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for fname in ["norma.log", "norma.snap", "norma.blobs"] {
+        let dst = std.path.join(dst_dir, fname)
+        let src = std.path.join(src_dir, fname)
+        let _ = try std.sys.Fs.remove(dst)
+        if std.sys.Fs.exists(src)? { std.sys.Fs.rename(src, dst)? }
+    }
+}
+
+priv fn mcp_head_seq(mut s: McpSession, space: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.json.Bad }
+{
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"space\":\"$space\"}}}"
+    let .Some(rb) = s.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return 0u64 }
+    let p = assert_tool_ok_payload(assert_valid_json(rb)?)?
+    match p.get_view("head_seq") { .Some(v) => match v.as_u64() { .Some(n) => n, .None => { assert false; 0u64 } }, .None => { assert false; 0u64 } }
+}
+
+test "compaction preserves idemp_cache while replacement, rollback, and divergence invalidate wire_cache and idemp_cache" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // (a) External compact alone (direct retry AND retry after mem_project) preserves idempotency
+        let dir_cmp = "/mcp-cmp-only"
+        {
+            let st0 = norma_store.Store.open(dir_cmp, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move st0)
+        }
+        let st_cmp = norma_store.Store.open(dir_cmp, norma_store.StoreConfig { lazy_lock: true })?
+        let sess_cmp = McpSession.new(move st_cmp, McpConfig {})
+        defer McpSession.close(move sess_cmp)
+        let k_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k\",\"value\":\"kept-val\",\"idempotency_key\":\"ik1\"}}}"
+        let .Some(k1_b) = sess_cmp.handle_line_bytes(k_req) else { assert false; return }
+        let k1_p = assert_tool_ok_payload(assert_valid_json(k1_b)?)?
+        {
+            let ext = norma_store.Store.open(dir_cmp, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move ext)
+            let _ = ext.compact(false)?
+        }
+        // Direct retry with NO prior read
+        let .Some(k1_direct_b) = sess_cmp.handle_line_bytes(k_req) else { assert false; return }
+        assert assert_tool_ok_payload(assert_valid_json(k1_direct_b)?)? == k1_p
+        assert mcp_head_seq(mut sess_cmp, "rep")? == 1u64
+
+        // Second compact + intermediate mem_project + retry
+        {
+            let ext = norma_store.Store.open(dir_cmp, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move ext)
+            let _ = ext.compact(false)?
+        }
+        let pq_cmp = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"rep\",\"query\":\"k\"}}}"
+        let .Some(pc_b) = sess_cmp.handle_line_bytes(pq_cmp) else { assert false; return }
+        assert std.text.contains(std.text.from_utf8_slice(pc_b)?, "kept-val")
+        let .Some(k1_after_b) = sess_cmp.handle_line_bytes(k_req) else { assert false; return }
+        assert assert_tool_ok_payload(assert_valid_json(k1_after_b)?)? == k1_p
+        assert mcp_head_seq(mut sess_cmp, "rep")? == 1u64
+
+        // (b) External peer append on another slot + compact (direct retry AND after mem_project) preserves idempotency
+        {
+            let ext = norma_store.Store.open(dir_cmp, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move ext)
+            let _ = ext.claim(norma_store.ClaimRequest {
+                space: "rep", slot: "peer", payload: .Fact { value: "peer-val", value_type: .Text, cardinality: .Single },
+            })?
+            let _ = ext.compact(false)?
+        }
+        let .Some(k1_peer_direct_b) = sess_cmp.handle_line_bytes(k_req) else { assert false; return }
+        assert assert_tool_ok_payload(assert_valid_json(k1_peer_direct_b)?)? == k1_p
+        assert mcp_head_seq(mut sess_cmp, "rep")? == 2u64
+        let .Some(pc2_b) = sess_cmp.handle_line_bytes(pq_cmp) else { assert false; return }
+        assert std.text.contains(std.text.from_utf8_slice(pc2_b)?, "kept-val")
+        let .Some(k1_peer_after_b) = sess_cmp.handle_line_bytes(k_req) else { assert false; return }
+        assert assert_tool_ok_payload(assert_valid_json(k1_peer_after_b)?)? == k1_p
+        assert mcp_head_seq(mut sess_cmp, "rep")? == 2u64
+
+        // (c) Same-head_seq store replacement invalidates wire_cache and idemp_cache
         let dir_a = "/mcp-repl-a"
         let dir_b = "/mcp-repl-b"
         {
@@ -1050,13 +1124,7 @@ test "same-head_seq store replacement invalidates wire_cache and idemp_cache via
                 space: "rep", slot: "k", payload: .Fact { value: "new-replaced-val", value_type: .Text, cardinality: .Single },
             })?
         }
-        // Replace store files at same head_seq (1)
-        for fname in ["norma.log", "norma.snap", "norma.blobs"] {
-            let dst = std.path.join(dir_a, fname)
-            let src = std.path.join(dir_b, fname)
-            let _ = try std.sys.Fs.remove(dst)
-            if std.sys.Fs.exists(src)? { std.sys.Fs.rename(src, dst)? }
-        }
+        replace_store_files(dir_b, dir_a)?
 
         // mem_project MUST invalidate wire_cache despite identical head_seq == 1
         let .Some(p2_b) = sess.handle_line_bytes(pq) else { assert false; return }
@@ -1073,7 +1141,7 @@ test "same-head_seq store replacement invalidates wire_cache and idemp_cache via
         assert !std.text.contains(c2_s, "old-val")
         assert c2_p.get_view("merged") == .Some(.Bool { value: false })
 
-        // Also verify idemp_cache invalidation directly when mem_claim is the FIRST call after replacement
+        // Direct mem_claim after same-head_seq replacement (no prior read)
         let dir_c = "/mcp-repl-c"
         {
             let st_c = norma_store.Store.open(dir_c, norma_store.StoreConfig {})?
@@ -1082,13 +1150,7 @@ test "same-head_seq store replacement invalidates wire_cache and idemp_cache via
                 space: "rep", slot: "k", payload: .Fact { value: "third-replaced-val", value_type: .Text, cardinality: .Single },
             })?
         }
-        // First write in this state with ik2 -> head_seq == 3, wait: swap in dir_c (head_seq == 1) and immediately replay ik1!
-        for fname in ["norma.log", "norma.snap", "norma.blobs"] {
-            let dst = std.path.join(dir_a, fname)
-            let src = std.path.join(dir_c, fname)
-            let _ = try std.sys.Fs.remove(dst)
-            if std.sys.Fs.exists(src)? { std.sys.Fs.rename(src, dst)? }
-        }
+        replace_store_files(dir_c, dir_a)?
         let c3 = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k3\",\"value\":\"direct-after-replace\",\"idempotency_key\":\"ik1\"}}}"
         let .Some(c3_b) = sess.handle_line_bytes(c3) else { assert false; return }
         let c3_p = assert_tool_ok_payload(assert_valid_json(c3_b)?)?
@@ -1096,5 +1158,51 @@ test "same-head_seq store replacement invalidates wire_cache and idemp_cache via
         assert std.text.contains(c3_s, "direct-after-replace")
         assert !std.text.contains(c3_s, "fresh-after-replace")
         assert c3_p.get_view("merged") == .Some(.Bool { value: false })
+
+        // (d1) Rollback to shorter history (empty store, head_seq == 0) invalidates wire_cache & idemp_cache
+        let dir_empty = "/mcp-repl-empty"
+        {
+            let st_e = norma_store.Store.open(dir_empty, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move st_e)
+        }
+        replace_store_files(dir_empty, dir_a)?
+        let c4 = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k4\",\"value\":\"after-rollback\",\"idempotency_key\":\"ik1\"}}}"
+        let .Some(c4_b) = sess.handle_line_bytes(c4) else { assert false; return }
+        let c4_p = assert_tool_ok_payload(assert_valid_json(c4_b)?)?
+        let c4_s = std.json.Value.encode(c4_p)
+        assert std.text.contains(c4_s, "after-rollback")
+        assert !std.text.contains(c4_s, "direct-after-replace")
+        assert c4_p.get_view("merged") == .Some(.Bool { value: false })
+        assert mcp_head_seq(mut sess, "rep")? == 1u64
+
+        // (d2) Divergent higher-head_seq replacement (head_seq == 4, different prefix) invalidates wire_cache & idemp_cache
+        let .Some(pw_b) = sess.handle_line_bytes(pq) else { assert false; return }
+        assert std.text.contains(std.text.from_utf8_slice(pw_b)?, "after-rollback")
+        let dir_div = "/mcp-repl-div"
+        {
+            let st_d = norma_store.Store.open(dir_div, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move st_d)
+            let prev_causes: Vec<str> = []
+            for i in 0u64..4u64 {
+                let dr = st_d.claim(norma_store.ClaimRequest {
+                    space: "rep", slot: "k", payload: .Fact { value: "divergent-val-$i", value_type: .Text, cardinality: .Single },
+                    causes: prev_causes,
+                })?
+                prev_causes = [dr.claim.id.clone()]
+            }
+        }
+        replace_store_files(dir_div, dir_a)?
+        let .Some(pd_b) = sess.handle_line_bytes(pq) else { assert false; return }
+        let pd_s = std.text.from_utf8_slice(pd_b)?
+        assert std.text.contains(pd_s, "divergent-val-3")
+        assert !std.text.contains(pd_s, "after-rollback")
+        let c5 = b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k5\",\"value\":\"after-divergent\",\"idempotency_key\":\"ik1\"}}}"
+        let .Some(c5_b) = sess.handle_line_bytes(c5) else { assert false; return }
+        let c5_p = assert_tool_ok_payload(assert_valid_json(c5_b)?)?
+        let c5_s = std.json.Value.encode(c5_p)
+        assert std.text.contains(c5_s, "after-divergent")
+        assert !std.text.contains(c5_s, "after-rollback")
+        assert c5_p.get_view("merged") == .Some(.Bool { value: false })
+        assert mcp_head_seq(mut sess, "rep")? == 5u64
     }
 }

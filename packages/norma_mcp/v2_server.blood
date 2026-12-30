@@ -37,7 +37,8 @@ pub linear struct McpSession {
     priv clean_slots: Set<str>
     priv wire_cache: Map<str, WireCacheEntry>
     priv wire_cache_head: u64
-    priv store_gen: u64
+    priv store_reload_gen: u64
+    priv store_history_gen: u64
     priv tools_list_raw: Option<str>
     priv initialized: bool
 }
@@ -46,27 +47,32 @@ priv enum ToolFail { Tool { msg: str }, Rpc { code: i32, msg: str } }
 
 pub fn McpSession.new(move store: norma_store.Store, cfg: McpConfig) -> McpSession {
     let head = store.head_seq()
-    let gen = store.reload_generation()
+    let rgen = store.reload_generation()
+    let hgen = store.history_generation()
     McpSession {
         store: move store, cfg: cfg.clone(), redactor: norma_core.Redactor.compiled(),
         idemp_cache: Map.new(), clean_ids: Set.new(), clean_prefixes: Set.new(), clean_slots: Set.new(),
-        wire_cache: Map.new(), wire_cache_head: head, store_gen: gen, tools_list_raw: .None, initialized: false,
+        wire_cache: Map.new(), wire_cache_head: head, store_reload_gen: rgen, store_history_gen: hgen,
+        tools_list_raw: .None, initialized: false,
     }
 }
 
 priv fn sync_session_caches(mut s: McpSession) {
-    let cur_gen = s.store.reload_generation()
+    let cur_hgen = s.store.history_generation()
+    let cur_rgen = s.store.reload_generation()
     let cur_head = s.store.head_seq()
-    if cur_gen != s.store_gen {
+    if cur_hgen != s.store_history_gen {
         s.wire_cache.clear()
         s.idemp_cache.clear()
         s.clean_ids.clear()
         s.clean_prefixes.clear()
         s.clean_slots.clear()
-        s.store_gen = cur_gen
+        s.store_history_gen = cur_hgen
+        s.store_reload_gen = cur_rgen
         s.wire_cache_head = cur_head
-    } else if cur_head != s.wire_cache_head {
+    } else if cur_rgen != s.store_reload_gen || cur_head != s.wire_cache_head {
         s.wire_cache.clear()
+        s.store_reload_gen = cur_rgen
         s.wire_cache_head = cur_head
     }
 }
@@ -296,7 +302,8 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     sync_session_caches(mut s)
     s.wire_cache.clear()
     s.wire_cache_head = s.store.head_seq()
-    s.store_gen = s.store.reload_generation()
+    s.store_reload_gen = s.store.reload_generation()
+    s.store_history_gen = s.store.history_generation()
     let _ = scrub_claim_cached(mut s.redactor, mut resp.claim, mut s.clean_ids)
     let json_text = encode_claim_mcp(resp, MAX_STANDARD_EGRESS_BYTES)
     if cache_key is .Some(ck) {

@@ -2145,3 +2145,111 @@ test "P3-2 broad_keys entity fallback above 512 postings matches warm and cold d
         assert warm_ids == cold_ids
     }
 }
+
+test "Store.history_generation preserves idempotency across compaction and invalidates on divergence or tamper" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // 1. Standalone external compact(false) bumps reload_generation, keeps history_generation, preserves idempotency_idx
+        let dir1 = "/hgen-compact-alone"
+        let s1 = Store.open(dir1, StoreConfig { lazy_lock: true })?
+        defer Store.close(move s1)
+        let req1 = ClaimRequest {
+            slot: "svc.port", payload: .Fact { value: "8080", value_type: .Text, cardinality: .Single },
+            idempotency_key: .Some("ik-1"), now_ms: .Some(1_000i64),
+        }
+        let r1 = s1.claim(req1)?
+        assert !r1.merged && s1.head_seq() == 1u64
+        let rg0 = s1.reload_generation(); let hg0 = s1.history_generation()
+        {
+            let ext = Store.open(dir1, StoreConfig { lazy_lock: true })?
+            defer Store.close(move ext)
+            let _ = ext.compact(false)?
+        }
+        let r1_retry = s1.claim(ClaimRequest {
+            slot: "svc.port", payload: .Fact { value: "9999", value_type: .Text, cardinality: .Single },
+            idempotency_key: .Some("ik-1"), now_ms: .Some(2_000i64),
+        })?
+        assert r1_retry.merged && r1_retry.claim.id == r1.claim.id && s1.head_seq() == 1u64
+        assert s1.reload_generation() == rg0 + 1u64 && s1.history_generation() == hg0
+
+        // 2. Peer append on another slot + external compact(false) preserves idempotency_idx
+        {
+            let peer = Store.open(dir1, StoreConfig { lazy_lock: true })?
+            defer Store.close(move peer)
+            let _ = peer.claim(fact_req("other.slot", "peer-val"))?
+            let _ = peer.compact(false)?
+        }
+        let r1_retry2 = s1.claim(ClaimRequest {
+            slot: "svc.port", payload: .Fact { value: "7777", value_type: .Text, cardinality: .Single },
+            idempotency_key: .Some("ik-1"), now_ms: .Some(3_000i64),
+        })?
+        assert r1_retry2.merged && r1_retry2.claim.id == r1.claim.id && s1.head_seq() == 2u64
+        assert s1.reload_generation() == rg0 + 2u64 && s1.history_generation() == hg0
+
+        // 3. Same-head_seq replacement with different claim bumps history_generation and clears idempotency_idx
+        {
+            let repl = Store.open("/hgen-repl-same", StoreConfig {})?
+            defer Store.close(move repl)
+            let _ = repl.claim(fact_req("other.a", "va"))?
+            let _ = repl.claim(fact_req("other.b", "vb"))?
+            let _ = repl.compact(false)?
+        }
+        write_atomic_durable(std.path.join(dir1, "norma.snap"), std.sys.Fs.read("/hgen-repl-same/norma.snap")?.view_of(), 0o600u32, .Stable)?
+        write_atomic_durable(std.path.join(dir1, "norma.log"), b"", 0o600u32, .Stable)?
+        let r_same = s1.claim(ClaimRequest {
+            slot: "svc.port", payload: .Fact { value: "fresh-after-same-head", value_type: .Text, cardinality: .Single },
+            idempotency_key: .Some("ik-1"), now_ms: .Some(4_000i64),
+        })?
+        assert !r_same.merged && r_same.claim.id != r1.claim.id && s1.head_seq() == 3u64
+        assert s1.history_generation() == hg0 + 1u64
+
+        // 4. Higher-head_seq replacement with different prefix bumps history_generation and clears idempotency_idx
+        let hg1 = s1.history_generation()
+        {
+            let repl_hi = Store.open("/hgen-repl-hi", StoreConfig {})?
+            defer Store.close(move repl_hi)
+            for k in 0u64..4u64 { let _ = repl_hi.claim(fact_req("div.$k", "dv-$k"))? }
+            let _ = repl_hi.compact(false)?
+        }
+        write_atomic_durable(std.path.join(dir1, "norma.snap"), std.sys.Fs.read("/hgen-repl-hi/norma.snap")?.view_of(), 0o600u32, .Stable)?
+        write_atomic_durable(std.path.join(dir1, "norma.log"), b"", 0o600u32, .Stable)?
+        let r_hi = s1.claim(ClaimRequest {
+            slot: "svc.port", payload: .Fact { value: "fresh-after-hi", value_type: .Text, cardinality: .Single },
+            idempotency_key: .Some("ik-1"), now_ms: .Some(5_000i64),
+        })?
+        assert !r_hi.merged && r_hi.claim.id != r_same.claim.id && s1.head_seq() == 5u64
+        assert s1.history_generation() == hg1 + 1u64
+
+        // 5. Rollback to shorter history bumps history_generation and clears idempotency_idx
+        let hg2 = s1.history_generation()
+        {
+            let repl_short = Store.open("/hgen-repl-short", StoreConfig {})?
+            defer Store.close(move repl_short)
+            let _ = repl_short.claim(fact_req("div.0", "dv-0"))?
+            let _ = repl_short.compact(false)?
+        }
+        write_atomic_durable(std.path.join(dir1, "norma.snap"), std.sys.Fs.read("/hgen-repl-short/norma.snap")?.view_of(), 0o600u32, .Stable)?
+        write_atomic_durable(std.path.join(dir1, "norma.log"), b"", 0o600u32, .Stable)?
+        let r_short = s1.claim(ClaimRequest {
+            slot: "svc.port", payload: .Fact { value: "fresh-after-rollback", value_type: .Text, cardinality: .Single },
+            idempotency_key: .Some("ik-1"), now_ms: .Some(6_000i64),
+        })?
+        assert !r_short.merged && r_short.claim.id != r_hi.claim.id && s1.head_seq() == 2u64
+        assert s1.history_generation() == hg2 + 1u64
+
+        // 6. Tampered non-id field (evidence) at identical id/seq bumps history_generation and clears idempotency_idx
+        let hg3 = s1.history_generation()
+        let cur_claims = s1.all_claims(.None)
+        assert cur_claims.len() == 2u64
+        let tampered = cur_claims.clone()
+        tampered[1].evidence = "tampered-evidence"
+        let tampered_snap = encode_snap_v3(2u64, s1.chain_hash, tampered.view_of())?
+        write_atomic_durable(std.path.join(dir1, "norma.snap"), tampered_snap.view_of(), 0o600u32, .Stable)?
+        write_atomic_durable(std.path.join(dir1, "norma.log"), b"", 0o600u32, .Stable)?
+        let r_tamper = s1.claim(ClaimRequest {
+            slot: "svc.port", payload: .Fact { value: "fresh-after-tamper", value_type: .Text, cardinality: .Single },
+            idempotency_key: .Some("ik-1"), now_ms: .Some(7_000i64),
+        })?
+        assert !r_tamper.merged && r_tamper.claim.id != r_short.claim.id && s1.head_seq() == 3u64
+        assert s1.history_generation() == hg3 + 1u64
+    }
+}
