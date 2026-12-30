@@ -1293,3 +1293,114 @@ test "NEW-P2-1 frontier_cause_ids Retracted excludes Hypothesis, Drifted, and tr
     let fe2 = fold_space("default", [ex1, er1, ex2.clone()], rc)
     assert fe2.frontiers.get_view_str(sk_e) is .Some(.Active { tips }) && tips.len() == 1u64 && tips[0].id == ex2.id
 }
+
+test "NEW-P2-2 & NEW-P3-10 redactor placeholder matching, composite/delimiter slot tokens, and 5-byte prefilter" {
+    let r = Redactor.compiled()
+
+    // Direct helper checks for is_redacted_tag_at / is_full_redacted_placeholder
+    let full_bs = std.bytes.of_str("[REDACTED:GENERIC_SECRET_KV]")
+    assert is_redacted_tag_at(full_bs, 0u64) == .Some(full_bs.len())
+    assert is_full_redacted_placeholder(full_bs, 0u64, full_bs.len())
+    let trail_bs = std.bytes.of_str("[redacted:0]Trailing")
+    assert is_redacted_tag_at(trail_bs, 0u64) == .Some(12u64)
+    assert !is_full_redacted_placeholder(trail_bs, 0u64, trail_bs.len())
+    let empty_tag_bs = std.bytes.of_str("[REDACTED:]")
+    assert is_redacted_tag_at(empty_tag_bs, 0u64).is_none()
+    let unclosed_bs = std.bytes.of_str("[REDACTED:EMAIL")
+    assert is_redacted_tag_at(unclosed_bs, 0u64).is_none()
+
+    // Construct synthetic secret fragments via concatenation
+    let s_my = "MyP4ss"; s_my.push("w0rd99")
+    let s_ab = "Ab12Cd34"; s_ab.push("Ef56Gh78")
+    let s_hi = "Ab12Cd34Ef56"; s_hi.push("Gh78Ij90Kl12Mn34")
+
+    let v_alice = "alice@acme.org:"; v_alice.push(s_my)
+    let v_inv = "reader@example.invalid:"; v_inv.push(s_ab)
+    let v_email_pref = "[REDACTED:EMAIL]"; v_email_pref.push(s_ab)
+    let v_zero_pref = "[redacted:0]"; v_zero_pref.push(s_my)
+    let v_eq = "="; v_eq.push(s_ab)
+    let v_ce = ":="; v_ce.push(s_my)
+    let v_semi = ";"; v_semi.push(s_my)
+    let v_rbr = "]"; v_rbr.push(s_my)
+
+    // NEW-P2-2: secret slots (db_password & api_key) redact & reject composite/prefix/delimiter tokens idempotently
+    for slot in ["db_password", "api_key"] {
+        for raw in [
+            v_alice.clone(), v_inv.clone(), v_email_pref.clone(), v_zero_pref.clone(),
+            v_eq.clone(), v_ce.clone(), v_semi.clone(), v_rbr.clone(),
+        ] {
+            let pl = Payload.Fact { value: raw.clone(), value_type: .Text, cardinality: .Single }
+            let (p1, hits1) = r.redact_claim_payload(slot, pl, .Redact)?
+            assert !hits1.is_empty()
+            assert p1 is .Fact { value, .. } && !value.contains(s_my) && !value.contains(s_ab) && value == "[REDACTED:GENERIC_SECRET_KV]"
+            let (p2, hits2) = r.redact_claim_payload(slot, p1, .Redact)?
+            assert p2 == p1 && hits2.is_empty()
+            let rej: Option<CoreError> = try { let _ = r.redact_claim_payload(slot, pl, .StrictReject)?; .None } catch { e => .Some(e) }
+            assert rej is .Some(.SecretRejected { .. })
+        }
+
+        // Pure redacted placeholders and benign technical values stay untouched in both .Redact and .StrictReject
+        let sha_ok = "sha256:0123456789abcdef0123456789abcdef"
+        sha_ok.push("0123456789abcdef0123456789abcdef")
+        for clean_v in [
+            "[REDACTED:GENERIC_SECRET_KV]",
+            "[REDACTED:EMAIL]:[REDACTED:GENERIC_SECRET_KV]",
+            "placeholder",
+            "/etc/norma/config.yaml",
+            "https://api.example.com/v1",
+            "2026-12-28T23:56:32Z",
+            sha_ok,
+        ] {
+            let pl = Payload.Fact { value: clean_v.clone(), value_type: .Text, cardinality: .Single }
+            let (out_r, h_r) = r.redact_claim_payload(slot, pl, .Redact)?
+            assert out_r == pl && h_r.is_empty()
+            let (out_s, h_s) = r.redact_claim_payload(slot, pl, .StrictReject)?
+            assert out_s == pl && h_s.is_empty()
+        }
+    }
+
+    // NEW-P2-2: non-secret slot prefix bypasses (KV, Cookie, Credential URI, HIGH_ENTROPY) redact/reject & stay idempotent
+    let ns_kv = "api_key=[redacted:0]"; ns_kv.push(s_my)
+    let ns_ck = "Cookie: [REDACTED:0]session_id="; ns_ck.push(s_my)
+    let ns_uri = "https://user:[REDACTED:0]"; ns_uri.push(s_my); ns_uri.push("@db.internal/app")
+    let ns_hi = "[REDACTED:0]"; ns_hi.push(s_hi)
+    for raw in [ns_kv, ns_ck, ns_uri, ns_hi] {
+        let pl = Payload.Fact { value: raw.clone(), value_type: .Text, cardinality: .Single }
+        let (p1, hits1) = r.redact_claim_payload("notes", pl, .Redact)?
+        assert !hits1.is_empty()
+        assert p1 is .Fact { value, .. } && !value.contains(s_my) && !value.contains(s_hi)
+        let (p2, hits2) = r.redact_claim_payload("notes", p1, .Redact)?
+        assert p2 == p1 && hits2.is_empty()
+        let rej: Option<CoreError> = try { let _ = r.redact_claim_payload("notes", pl, .StrictReject)?; .None } catch { e => .Some(e) }
+        assert rej is .Some(.SecretRejected { .. })
+    }
+
+    // Pure redacted inline KV/headers remain untouched in both .Redact and .StrictReject
+    for clean_inline in [
+        "api_key=[REDACTED:GENERIC_SECRET_KV]",
+        "Cookie: [REDACTED:COOKIE_HEADER]",
+        "https://user:[REDACTED:CREDENTIAL_URI]@db.internal/app",
+        "[REDACTED:UNRESOLVED_SECRET_PLACEHOLDER]",
+    ] {
+        let (o1, h1) = r.redact_text(clean_inline, .Redact)?
+        assert o1 == clean_inline && h1.is_empty()
+        let (o2, h2) = r.redact_text(clean_inline, .StrictReject)?
+        assert o2 == clean_inline && h2.is_empty()
+    }
+
+    // NEW-P3-10: standalone 5/6-byte emails redact/reject while short benign values & example.com stay clean
+    for short_em in ["a@b.co", "a@b.c"] {
+        let (em_r, em_h) = r.redact_text(short_em, .Redact)?
+        assert em_r == "[REDACTED:EMAIL]" && !em_h.is_empty()
+        let (em_r2, em_h2) = r.redact_text(em_r, .Redact)?
+        assert em_r2 == em_r && em_h2.is_empty()
+        let em_rej: Option<CoreError> = try { let _ = r.redact_text(short_em, .StrictReject)?; .None } catch { e => .Some(e) }
+        assert em_rej is .Some(.SecretRejected { rule_id }) && rule_id == "EMAIL"
+    }
+    for clean_short in ["8080", "prod", "a@example.com"] {
+        let (c_r, h_r) = r.redact_text(clean_short, .Redact)?
+        assert c_r == clean_short && h_r.is_empty()
+        let (c_s, h_s) = r.redact_text(clean_short, .StrictReject)?
+        assert c_s == clean_short && h_s.is_empty()
+    }
+}
