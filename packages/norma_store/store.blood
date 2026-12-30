@@ -165,8 +165,8 @@ priv fn open_rw_inner(data_dir: str, cfg: StoreConfig, move lock_fd: std.os.Fd) 
     let init_res: Result<(LogReplay, BlobCatalog), StoreError> = try {
         if !log_ex { try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))? } catch { e => fail io_err(e, "log-sync-dir") } }
         let rep = replay_log_bytes(read_opt_file(log_path, "log-read")?.view_of(), snap.head_seq, snap.root_hash)?
-        if rep.had_torn_tail || rep.had_stale_prefix { try { std.sys.Fs.truncate(log_fd, rep.valid_end)?; std.sys.Fs.sync(log_fd, .Stable)? } catch { e => fail io_err(e, "log-recover") } }
         let blobs = load_blobs_catalog(data_dir)?
+        if rep.had_torn_tail || rep.had_stale_prefix { try { std.sys.Fs.truncate(log_fd, rep.valid_end)?; std.sys.Fs.sync(log_fd, .Stable)? } catch { e => fail io_err(e, "log-recover") } }
         if blobs.had_torn_tail {
             let bfd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(data_dir, "norma.blobs")), .ReadWriteNoFollow, 0o600u32)? } catch { e => fail io_err(e, "blobs-open") }
             defer std.sys.Fs.close_quiet(move bfd)

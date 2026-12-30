@@ -1186,13 +1186,18 @@ test "Audit-P0 lazy_lock truncates torn norma.blobs tail before smaller blob wri
             let m = s.put_blob(PutBlobRequest { hint: "big-blob", data: big_data.clone(), now_ms: .Some(1_000i64) })?
             m.blob_id
         }
-        // Append 128 bytes of non-zero torn-tail garbage (larger than the subsequent small blob frame)
+        // Append 128 bytes of realistic truncated blob header (larger than the subsequent
+        // small blob frame, with blen <= MAX_LOG_FRAME_BYTES so it models a torn tail)
         let bpath = std.path.join(dir, "norma.blobs")
         let raw = std.sys.Fs.read(bpath)?
         let torn = std.bytes.Bytes.with_capacity(raw.len() + 128u64)
         torn.push_bytes(raw.view_of())
         torn.push_bytes(BLOB_MAGIC)
-        for _i in 0u64..124u64 { torn.push_byte(0xDEu8) }
+        torn.push_u32_le(160u32)
+        torn.push_u32_le(200u32)
+        torn.push_u32_le(512u32)
+        torn.push_u32_le(0xDEADBEEFu32)
+        for _i in 0u64..108u64 { torn.push_byte(0xDEu8) }
         write_atomic_durable(bpath, torn.view_of(), 0o600u32, .Stable)?
         // Open with lazy_lock: true, verify doctor sees torn tail, then write a smaller blob
         let b2_id = {
@@ -2749,16 +2754,28 @@ test "NEW-P2-5 exact 4 MiB claim frame preflight across import, sync, merge_clai
             assert !(std.sys.Fs.exists("/p25-batch-h8/norma.blobs")?)
         }
 
-        // (d) replay_log_bytes aligns single-claim frame limit to MAX_CLAIM_FRAME_BYTES
+        // (d) replay_log_bytes fails closed on > MAX_LOG_FRAME_BYTES (64 MiB + 1) at pos == 0 and pos > 0
         let fake_hdr = std.bytes.Bytes.with_capacity(LOG_HDR_LEN)
         fake_hdr.push_bytes(LOG_MAGIC); fake_hdr.push_u32_le(STORE_FORMAT_VER); fake_hdr.push_u64_le(1u64)
-        fake_hdr.push_u32_le((MAX_CLAIM_FRAME_BYTES + 1u64).to_u32()); fake_hdr.push_u32_le(0u32)
+        fake_hdr.push_u32_le((MAX_LOG_FRAME_BYTES + 1u64).to_u32()); fake_hdr.push_u32_le(0u32)
         fake_hdr.push_bytes(zero_hash()); fake_hdr.push_bytes(zero_hash())
         let rep_over = match try replay_log_bytes(fake_hdr.view_of(), 0u64, zero_hash()) {
             .Err(StoreError.RebuildRequired { reason }) => reason == "oversized log frame"
             _ => false
         }
         assert rep_over
+        let first_claim = make_claim_with_exact_json_len("p25.d.ok", 512u64, 6_000i64, [])
+        let (f0_bytes, f0_hash) = encode_log_frame(first_claim, zero_hash())?
+        let mid_buf = std.bytes.Bytes.with_capacity(f0_bytes.len() + LOG_HDR_LEN)
+        mid_buf.push_bytes(f0_bytes.view_of())
+        mid_buf.push_bytes(LOG_MAGIC); mid_buf.push_u32_le(STORE_FORMAT_VER); mid_buf.push_u64_le(2u64)
+        mid_buf.push_u32_le((MAX_LOG_FRAME_BYTES + 1u64).to_u32()); mid_buf.push_u32_le(0u32)
+        mid_buf.push_bytes(f0_hash); mid_buf.push_bytes(zero_hash())
+        let rep_mid_over = match try replay_log_bytes(mid_buf.view_of(), 0u64, zero_hash()) {
+            .Err(StoreError.RebuildRequired { reason }) => reason == "oversized log frame"
+            _ => false
+        }
+        assert rep_mid_over
     }
 }
 
@@ -2878,5 +2895,356 @@ test "NEW-P3-5 sync_from_dir propagates RebuildRequired on genuine corrupt blob 
             _ => false
         }
         assert err_ok && dst.head_seq() == 0u64
+    }
+}
+
+priv fn encode_legacy_log_frame(claim: norma_core.Claim, prev: [u8; 32]) -> (Vec<u8>, [u8; 32]) {
+    let payload = std.bytes.of_str(std.json.encode(claim))
+    let plen = payload.len().to_u32()
+    let crc = std.hash.crc32c(payload)
+    let fhash = compute_log_hash(claim.seq, plen, crc, prev, payload)
+    let b = std.bytes.Bytes.with_capacity(LOG_HDR_LEN + payload.len())
+    b.push_bytes(LOG_MAGIC); b.push_u32_le(STORE_FORMAT_VER); b.push_u64_le(claim.seq)
+    b.push_u32_le(plen); b.push_u32_le(crc); b.push_bytes(prev); b.push_bytes(fhash); b.push_bytes(payload)
+    (b.into_vec(), fhash)
+}
+
+priv fn make_legacy_claim(slot: str, seq: u64, evidence: str, ts_ms: i64) -> norma_core.Claim {
+    let payload = norma_core.Payload.Fact { value: "legacy-ok", value_type: .Text, cardinality: .Single }
+    let ph = norma_core.compute_payload_hash(payload)
+    let sc = norma_core.Scope {}
+    let id = norma_core.compute_claim_id("default", sc, slot, ph, .Verified, "default", [], [], ts_ms)
+    norma_core.Claim {
+        id: id, seq: seq, space: "default", scope: sc, slot: slot.clone(),
+        payload: payload, payload_hash: ph, trust: .Verified, session: "default",
+        evidence: evidence.clone(), causes: [], anchors: [], blobs: [], created_ms: ts_ms,
+    }
+}
+
+priv fn expect_open_rebuild(move res: Result<Store, StoreError>) -> bool needs { std.sys.Fs } {
+    match res {
+        .Ok(s) => { Store.close(move s); false }
+        .Err(StoreError.RebuildRequired { .. }) => true
+        .Err(_) => false
+    }
+}
+
+priv fn patch_u32_le(src: [u8], off: u64, val: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src[0..off])
+    b.push_u32_le(val)
+    b.push_bytes(src[(off + 4u64)..src.len()])
+    b.into_vec()
+}
+
+priv fn parse_log_offsets(raw: [u8]) -> Vec<u64> {
+    let offs: Vec<u64> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        offs.push(pos)
+        let plen = std.bytes.load_u32_le(raw, pos + 16u64).to_u64()
+        pos = pos + LOG_HDR_LEN + plen
+    }
+    offs
+}
+
+priv fn parse_blob_offsets(raw: [u8]) -> Vec<u64> {
+    let offs: Vec<u64> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        offs.push(pos)
+        let mlen = std.bytes.load_u32_le(raw, pos + 4u64).to_u64()
+        let zlen = std.bytes.load_u32_le(raw, pos + 8u64).to_u64()
+        pos = pos + BLOB_HDR_LEN + mlen + zlen
+    }
+    offs
+}
+
+test "Rework-P1 legacy NLOG2 4..64 MiB frames replay and upgrade while >4 MiB writes stay rejected" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cases: [(str, u64, bool)] = [
+            ("/leg-p0-p1", MAX_CLAIM_FRAME_BYTES + 1u64, true),
+            ("/leg-p0-4k", MAX_CLAIM_FRAME_BYTES + 4096u64, true),
+            ("/leg-mid-p1", MAX_CLAIM_FRAME_BYTES + 1u64, false),
+            ("/leg-mid-4k", MAX_CLAIM_FRAME_BYTES + 4096u64, false),
+        ]
+        for (dir, target_len, at_pos0) in cases {
+            std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+            let log_path = std.path.join(dir, "norma.log")
+            let expected_ids: Vec<str> = Vec.new()
+            let expected_ev_lens: Vec<u64> = Vec.new()
+            let prev = zero_hash()
+            let buf = std.bytes.Bytes.new()
+            let next_seq: u64 = 1u64
+            if !at_pos0 {
+                let c0 = make_legacy_claim("leg.lead", next_seq, "lead-ev", 1_000i64)
+                expected_ids.push(c0.id.clone()); expected_ev_lens.push(c0.evidence.len())
+                let (f0, h0) = encode_legacy_log_frame(c0, prev)
+                buf.push_bytes(f0.view_of()); prev = h0; next_seq += 1u64
+            }
+            let base_big = make_legacy_claim("leg.big", next_seq, "", 2_000i64)
+            let base_len = std.bytes.of_str(std.json.encode(base_big)).len()
+            assert target_len > base_len
+            let big = make_legacy_claim("leg.big", next_seq, std.text.repeat("e", target_len - base_len), 2_000i64)
+            assert std.bytes.of_str(std.json.encode(big)).len() == target_len
+            expected_ids.push(big.id.clone()); expected_ev_lens.push(big.evidence.len())
+            let (fb, hb) = encode_legacy_log_frame(big, prev)
+            buf.push_bytes(fb.view_of()); prev = hb; next_seq += 1u64
+
+            let tail = make_legacy_claim("leg.tail", next_seq, "tail-ev", 3_000i64)
+            expected_ids.push(tail.id.clone()); expected_ev_lens.push(tail.evidence.len())
+            let (ft, _ht) = encode_legacy_log_frame(tail, prev)
+            buf.push_bytes(ft.view_of())
+            write_atomic_durable(log_path, buf.view_of(), 0o600u32, .Stable)?
+
+            // Verify RO sees all frames intact
+            {
+                let ro = Store.open_ro(dir)?
+                defer Store.close(move ro)
+                let doc = ro.doctor()
+                assert doc.healthy && !doc.had_torn_tail && ro.head_seq() == next_seq
+                let claims = ro.all_claims(.None)
+                assert claims.len() == expected_ids.len()
+                for i in 0u64..expected_ids.len() {
+                    assert claims[i].id == expected_ids[i]
+                    assert claims[i].evidence.len() == expected_ev_lens[i]
+                }
+            }
+            // RW append succeeds; >4 MiB new write is still rejected
+            let appended_id = {
+                let s = Store.open(dir, StoreConfig {})?
+                defer Store.close(move s)
+                let over_ev = std.text.repeat("x", MAX_CLAIM_FRAME_BYTES + 1u64)
+                assert (try s.claim(ClaimRequest {
+                    slot: "leg.over",
+                    payload: .Fact { value: "no", value_type: .Text, cardinality: .Single },
+                    evidence: over_ev,
+                    now_ms: .Some(3_500i64),
+                })) is .Err(StoreError.InvalidInput { field: "claim", .. })
+                let r = s.claim(ClaimRequest {
+                    slot: "leg.new",
+                    payload: .Fact { value: "ok", value_type: .Text, cardinality: .Single },
+                    evidence: "new-ev",
+                    now_ms: .Some(4_000i64),
+                })?
+                assert r.claim.seq == next_seq + 1u64
+                r.claim.id
+            }
+            expected_ids.push(appended_id); expected_ev_lens.push(6u64)
+            // Fresh RO & RW reopen preserve the entire prefix + appended claim
+            for reopen_rw in [false, true] {
+                let s = if reopen_rw { Store.open(dir, StoreConfig {})? } else { Store.open_ro(dir)? }
+                defer Store.close(move s)
+                let doc = s.doctor()
+                assert doc.healthy && !doc.had_torn_tail && s.head_seq() == next_seq + 1u64
+                let claims = s.all_claims(.None)
+                assert claims.len() == expected_ids.len()
+                for i in 0u64..expected_ids.len() {
+                    assert claims[i].id == expected_ids[i]
+                    assert claims[i].evidence.len() == expected_ev_lens[i]
+                }
+            }
+        }
+    }
+}
+
+test "Rework-P1 damaged first and middle frame lengths in log and blobs fail closed without truncating" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let base_dir = "/rw-dmg-base"
+        {
+            let s = Store.open(base_dir, StoreConfig {})?
+            defer Store.close(move s)
+            for i in 0u64..3u64 {
+                let body = "blob-payload-body-number-$i-0123456789abcdef"
+                let body_b = std.bytes.Bytes.new()
+                body_b.push_bytes(std.bytes.of_str(body))
+                let _ = s.claim(ClaimRequest {
+                    slot: "dmg.slot$i",
+                    payload: .Blob { blob_id: "", hint: "hint-$i" },
+                    inline_blob: .Some((.Text, body_b.into_vec())),
+                    now_ms: .Some(1_000i64 + (i * 100u64).to_i64()),
+                })?
+            }
+        }
+        let orig_log = std.sys.Fs.read(std.path.join(base_dir, "norma.log"))?
+        let orig_blobs = std.sys.Fs.read(std.path.join(base_dir, "norma.blobs"))?
+        let log_offs = parse_log_offsets(orig_log.view_of())
+        let blob_offs = parse_blob_offsets(orig_blobs.view_of())
+        assert log_offs.len() == 3u64 && blob_offs.len() == 3u64
+
+        let case_id: u64 = 0u64
+        // Mutate norma.log plen & crc at frames 0 and 1
+        for fi in [0u64, 1u64] {
+            let off = log_offs[fi]
+            let rem = orig_log.len() - off - LOG_HDR_LEN
+            let muts: [(u64, u32)] = [
+                (off + 16u64, (rem + 1u64).to_u32()),
+                (off + 16u64, rem.to_u32()),
+                (off + 16u64, (MAX_CLAIM_FRAME_BYTES + 1u64).to_u32()),
+                (off + 16u64, (MAX_LOG_FRAME_BYTES + 1u64).to_u32()),
+                (off + 20u64, std.bytes.load_u32_le(orig_log.view_of(), off + 20u64) ^ 0xFFu32),
+            ]
+            for (moff, mval) in muts {
+                let d = "/rw-dmg-l-$case_id"; case_id += 1u64
+                std.sys.Fs.create_dir_mode(d, 0o700u32)?
+                let bad_log = patch_u32_le(orig_log.view_of(), moff, mval)
+                let lp = std.path.join(d, "norma.log"); let bp = std.path.join(d, "norma.blobs")
+                write_atomic_durable(lp, bad_log.view_of(), 0o600u32, .Stable)?
+                write_atomic_durable(bp, orig_blobs.view_of(), 0o600u32, .Stable)?
+                assert expect_open_rebuild(try Store.open_ro(d))
+                for ll in [false, true] {
+                    assert expect_open_rebuild(try Store.open(d, StoreConfig { lazy_lock: ll }))
+                }
+                assert std.sys.Fs.read(lp)?.view_of() == bad_log.view_of()
+                assert std.sys.Fs.read(bp)?.view_of() == orig_blobs.view_of()
+            }
+        }
+        // Mutate norma.blobs mlen, zlen, and crc at frames 0 and 1
+        for fi in [0u64, 1u64] {
+            let off = blob_offs[fi]
+            let mlen_orig = std.bytes.load_u32_le(orig_blobs.view_of(), off + 4u64).to_u64()
+            let zlen_orig = std.bytes.load_u32_le(orig_blobs.view_of(), off + 8u64).to_u64()
+            let rem_m = orig_blobs.len() - off - BLOB_HDR_LEN - zlen_orig
+            let rem_z = orig_blobs.len() - off - BLOB_HDR_LEN - mlen_orig
+            let muts: [(u64, u32)] = [
+                (off + 4u64, (rem_m + 1u64).to_u32()),
+                (off + 4u64, rem_m.to_u32()),
+                (off + 4u64, (MAX_CLAIM_FRAME_BYTES + 1u64).to_u32()),
+                (off + 4u64, (MAX_LOG_FRAME_BYTES + 1u64).to_u32()),
+                (off + 8u64, (rem_z + 1u64).to_u32()),
+                (off + 8u64, rem_z.to_u32()),
+                (off + 8u64, (MAX_CLAIM_FRAME_BYTES + 1u64).to_u32()),
+                (off + 8u64, (MAX_LOG_FRAME_BYTES + 1u64).to_u32()),
+                (off + 16u64, std.bytes.load_u32_le(orig_blobs.view_of(), off + 16u64) ^ 0xFFu32),
+            ]
+            for (moff, mval) in muts {
+                let d = "/rw-dmg-b-$case_id"; case_id += 1u64
+                std.sys.Fs.create_dir_mode(d, 0o700u32)?
+                let bad_blobs = patch_u32_le(orig_blobs.view_of(), moff, mval)
+                let lp = std.path.join(d, "norma.log"); let bp = std.path.join(d, "norma.blobs")
+                write_atomic_durable(lp, orig_log.view_of(), 0o600u32, .Stable)?
+                write_atomic_durable(bp, bad_blobs.view_of(), 0o600u32, .Stable)?
+                assert expect_open_rebuild(try Store.open_ro(d))
+                for ll in [false, true] {
+                    assert expect_open_rebuild(try Store.open(d, StoreConfig { lazy_lock: ll }))
+                }
+                assert std.sys.Fs.read(lp)?.view_of() == orig_log.view_of()
+                assert std.sys.Fs.read(bp)?.view_of() == bad_blobs.view_of()
+            }
+        }
+    }
+}
+
+test "Rework-P1 literal NLOG/BLB1 truncated tails, stale-prefix damage, and open_rw_inner ordering" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // (1) Truncated final log frame whose JSON payload contains literal "NLOG" * 1000
+        let d_nlog = "/rw-lit-nlog"
+        let keep_id = {
+            let s = Store.open(d_nlog, StoreConfig {})?
+            defer Store.close(move s)
+            s.claim(fact_req("lit.keep", "ok"))?.claim.id
+        }
+        let lp = std.path.join(d_nlog, "norma.log")
+        let base_log = std.sys.Fs.read(lp)?
+        let lit_claim = make_legacy_claim("lit.torn", 2u64, std.text.repeat("NLOG", 1000u64), 2_000i64)
+        let prev_h: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { prev_h[i] = base_log[56u64 + i] }
+        let (lit_frame, _lh) = encode_legacy_log_frame(lit_claim, prev_h)
+        let torn_nlog = std.bytes.Bytes.with_capacity(base_log.len() + lit_frame.len() - 40u64)
+        torn_nlog.push_bytes(base_log.view_of())
+        torn_nlog.push_bytes(lit_frame.view_of()[0..(lit_frame.len() - 40u64)])
+        write_atomic_durable(lp, torn_nlog.view_of(), 0o600u32, .Stable)?
+        {
+            let ro = Store.open_ro(d_nlog)?
+            defer Store.close(move ro)
+            assert ro.doctor().had_torn_tail && ro.head_seq() == 1u64
+        }
+        {
+            let rw = Store.open(d_nlog, StoreConfig {})?
+            defer Store.close(move rw)
+            let r2 = rw.claim(fact_req("lit.after", "ok"))?
+            assert r2.claim.seq == 2u64 && rw.all_claims(.None)[0].id == keep_id
+        }
+
+        // (2) Truncated final blob frame whose hint contains literal "BLB1" * 200
+        let d_blb = "/rw-lit-blb"
+        let good_bid = {
+            let s = Store.open(d_blb, StoreConfig {})?
+            defer Store.close(move s)
+            s.put_blob(PutBlobRequest { hint: "good", data: b"kept-blob".to_vec(), now_ms: .Some(1_000i64) })?.blob_id
+        }
+        let bp = std.path.join(d_blb, "norma.blobs")
+        let base_blobs = std.sys.Fs.read(bp)?
+        let lit_hint = std.text.repeat("BLB1", 200u64)
+        let fake_meta = "{\"blob_id\":\"b3:0000\",\"kind\":\"text\",\"byte_len\":8,\"est_tokens\":2,\"hint\":\"$lit_hint\",\"created_ms\":2000}"
+        let fake_meta_b = std.bytes.of_str(fake_meta)
+        let torn_blb = std.bytes.Bytes.with_capacity(base_blobs.len() + BLOB_HDR_LEN + fake_meta_b.len())
+        torn_blb.push_bytes(base_blobs.view_of())
+        torn_blb.push_bytes(BLOB_MAGIC)
+        torn_blb.push_u32_le(fake_meta_b.len().to_u32())
+        torn_blb.push_u32_le(64u32)
+        torn_blb.push_u32_le(8u32)
+        torn_blb.push_u32_le(0x11223344u32)
+        torn_blb.push_bytes(fake_meta_b)
+        write_atomic_durable(bp, torn_blb.view_of(), 0o600u32, .Stable)?
+        {
+            let ro = Store.open_ro(d_blb)?
+            defer Store.close(move ro)
+            assert ro.doctor().had_torn_tail && ro.doctor().total_blobs == 1u64
+        }
+        {
+            let rw = Store.open(d_blb, StoreConfig {})?
+            defer Store.close(move rw)
+            let b2 = rw.put_blob(PutBlobRequest { hint: "after", data: b"ok2".to_vec(), now_ms: .Some(2_000i64) })?.blob_id
+            let dr = rw.deref(DerefRequest { ids: [good_bid, b2] })?
+            assert dr.blobs.len() == 2u64 && dr.blobs[0].text_utf8 == .Some("kept-blob")
+        }
+
+        // (3) Final log frame with CRC mismatch at EOF (no valid frame after) recovers as torn tail
+        let d_eof_crc = "/rw-eof-crc"
+        {
+            let s = Store.open(d_eof_crc, StoreConfig {})?
+            defer Store.close(move s)
+            let _ = s.claim(fact_req("c.one", "v1"))?
+            let _ = s.claim(fact_req("c.two", "v2"))?
+        }
+        let eof_raw = std.sys.Fs.read(std.path.join(d_eof_crc, "norma.log"))?
+        let eof_offs = parse_log_offsets(eof_raw.view_of())
+        let bad_eof = patch_u32_le(eof_raw.view_of(), eof_offs[1] + 20u64, std.bytes.load_u32_le(eof_raw.view_of(), eof_offs[1] + 20u64) ^ 0xFFu32)
+        let rep_eof = replay_log_bytes(bad_eof.view_of(), 0u64, zero_hash())?
+        assert rep_eof.had_torn_tail && rep_eof.claims.len() == 1u64
+
+        // (4) Stale-prefix frame 0 (seq=1, base_seq=1) with at_end/past_end hiding valid seq=2 fails closed
+        let st_rem = eof_raw.len() - LOG_HDR_LEN
+        for bad_len in [st_rem.to_u32(), (st_rem + 1u64).to_u32()] {
+            let bad_st = patch_u32_le(eof_raw.view_of(), 16u64, bad_len)
+            assert (try replay_log_bytes(bad_st.view_of(), 1u64, zero_hash())) is .Err(StoreError.RebuildRequired { .. })
+        }
+
+        // (5) open_rw_inner with torn norma.log tail + corrupt norma.blobs leaves norma.log untouched
+        let d_ord = "/rw-open-order"
+        {
+            let s = Store.open(d_ord, StoreConfig {})?
+            defer Store.close(move s)
+            let _ = s.claim(ClaimRequest {
+                slot: "ord.b",
+                payload: .Blob { blob_id: "", hint: "h" },
+                inline_blob: .Some((.Text, b"ord-blob-body".to_vec())),
+                now_ms: .Some(1_000i64),
+            })?
+        }
+        let ord_lp = std.path.join(d_ord, "norma.log")
+        let ord_bp = std.path.join(d_ord, "norma.blobs")
+        let ord_log = std.sys.Fs.read(ord_lp)?
+        let torn_ord_log = std.bytes.Bytes.with_capacity(ord_log.len() + 8u64)
+        torn_ord_log.push_bytes(ord_log.view_of())
+        torn_ord_log.push_bytes(b"HALF")
+        torn_ord_log.push_bytes(b"TAIL")
+        write_atomic_durable(ord_lp, torn_ord_log.view_of(), 0o600u32, .Stable)?
+        let ord_blobs = std.sys.Fs.read(ord_bp)?
+        let bad_ord_blobs = patch_u32_le(ord_blobs.view_of(), 4u64, (MAX_LOG_FRAME_BYTES + 1u64).to_u32())
+        write_atomic_durable(ord_bp, bad_ord_blobs.view_of(), 0o600u32, .Stable)?
+        assert expect_open_rebuild(try Store.open(d_ord, StoreConfig { lazy_lock: false }))
+        assert std.sys.Fs.read(ord_lp)?.view_of() == torn_ord_log.view_of()
     }
 }

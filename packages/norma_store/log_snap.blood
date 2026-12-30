@@ -337,6 +337,66 @@ priv fn has_magic_after(raw: [u8], from: u64) -> bool {
     for i in from..=(raw.len() - 4u64) { if magic_eq4(raw, i, LOG_MAGIC) { return true } }; false
 }
 
+priv fn is_valid_log_frame_at(raw: [u8], off: u64, min_seq: u64) -> bool {
+    if raw.len() < LOG_HDR_LEN || off > raw.len() - LOG_HDR_LEN { return false }
+    if !magic_eq4(raw, off, LOG_MAGIC) { return false }
+    if std.bytes.load_u32_le(raw, off + 4u64) != STORE_FORMAT_VER { return false }
+    let seq = std.bytes.load_u64_le(raw, off + 8u64)
+    if seq <= min_seq { return false }
+    let plen = std.bytes.load_u32_le(raw, off + 16u64)
+    let plen_u64 = plen.to_u64()
+    if plen_u64 < 2u64 || plen_u64 > MAX_LOG_FRAME_BYTES { return false }
+    let pstart = off + LOG_HDR_LEN
+    if plen_u64 > raw.len() - pstart { return false }
+    let fend = pstart + plen_u64
+    if raw[pstart] != '{' || raw[fend - 1u64] != '}' { return false }
+    let crc = std.bytes.load_u32_le(raw, off + 20u64)
+    let prev_h = read_hash32(raw, off + 24u64)
+    let frame_h = read_hash32(raw, off + 56u64)
+    let payload = raw[pstart..fend]
+    std.hash.crc32c(payload) == crc && hash_eq(compute_log_hash(seq, plen, crc, prev_h, payload), frame_h)
+}
+
+priv fn has_valid_log_frame_after(raw: [u8], from: u64, min_seq: u64) -> bool {
+    if raw.len() < LOG_HDR_LEN || from > raw.len() - LOG_HDR_LEN { return false }
+    for i in from..=(raw.len() - LOG_HDR_LEN) {
+        if raw[i] == 0x4Eu8 && is_valid_log_frame_at(raw, i, min_seq) { return true }
+    }
+    false
+}
+
+priv fn is_valid_blob_frame_at(s: [u8], off: u64) -> bool {
+    if s.len() < BLOB_HDR_LEN || off > s.len() - BLOB_HDR_LEN { return false }
+    if !magic_eq4(s, off, BLOB_MAGIC) { return false }
+    let mlen = std.bytes.load_u32_le(s, off + 4u64).to_u64()
+    let zlen = std.bytes.load_u32_le(s, off + 8u64).to_u64()
+    let rlen = std.bytes.load_u32_le(s, off + 12u64).to_u64()
+    let crc = std.bytes.load_u32_le(s, off + 16u64)
+    if mlen < 2u64 || zlen < 4u64 || rlen > MAX_LOG_FRAME_BYTES { return false }
+    let blen = mlen + zlen
+    if blen > MAX_LOG_FRAME_BYTES { return false }
+    let mstart = off + BLOB_HDR_LEN
+    if blen > s.len() - mstart { return false }
+    let mend = mstart + mlen
+    let fend = mstart + blen
+    if s[mstart] != '{' || s[mend - 1u64] != '}' { return false }
+    let body = s[mstart..fend]
+    if std.hash.crc32c(body) != crc { return false }
+    let meta = match try std.json.decode_bytes<norma_core.BlobMeta>(body[0..mlen]) {
+        .Ok(m) => move m
+        .Err(_) => return false
+    }
+    (try decode_blob_data(meta, body[mlen..blen], rlen)) is .Ok(_)
+}
+
+priv fn has_valid_blob_frame_after(s: [u8], from: u64) -> bool {
+    if s.len() < BLOB_HDR_LEN || from > s.len() - BLOB_HDR_LEN { return false }
+    for i in from..=(s.len() - BLOB_HDR_LEN) {
+        if s[i] == 0x42u8 && is_valid_blob_frame_at(s, i) { return true }
+    }
+    false
+}
+
 priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogReplay fails { StoreError } {
     if raw.len() == 0u64 { return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: false } }
     if raw.len() >= 4u64 && !magic_eq4(raw, 0u64, LOG_MAGIC) && !is_all_zero(raw[0..raw.len()]) { fail StoreError.RebuildRequired { reason: "invalid log magic" } }
@@ -347,9 +407,19 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
             let p: u64 = 0u64
             while p + LOG_HDR_LEN <= raw.len() && magic_eq4(raw, p, LOG_MAGIC) {
                 if std.bytes.load_u32_le(raw, p + 4u64) != STORE_FORMAT_VER { fail StoreError.RebuildRequired { reason: "unsupported log version" } }
-                let sq = std.bytes.load_u64_le(raw, p + 8u64); let fend = p + LOG_HDR_LEN + std.bytes.load_u32_le(raw, p + 16u64).to_u64()
-                if fend > raw.len() { break }
+                let sq = std.bytes.load_u64_le(raw, p + 8u64)
+                let plen = std.bytes.load_u32_le(raw, p + 16u64)
+                let crc = std.bytes.load_u32_le(raw, p + 20u64)
+                if plen.to_u64() > MAX_LOG_FRAME_BYTES { fail StoreError.RebuildRequired { reason: "oversized log frame" } }
+                let fend = p + LOG_HDR_LEN + plen.to_u64()
+                if fend > raw.len() {
+                    if has_valid_log_frame_after(raw, p + 4u64, base_seq) { fail StoreError.RebuildRequired { reason: "stale log exceeded snapshot" } }
+                    break
+                }
                 if sq > base_seq { fail StoreError.RebuildRequired { reason: "stale log exceeded snapshot" } }
+                if std.hash.crc32c(raw[(p + LOG_HDR_LEN)..fend]) != crc && has_valid_log_frame_after(raw, p + 4u64, base_seq) {
+                    fail StoreError.RebuildRequired { reason: "stale log exceeded snapshot" }
+                }
                 p = fend
             }
             return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: true }
@@ -373,11 +443,16 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
         }
         if std.bytes.load_u32_le(raw, pos + 4u64) != STORE_FORMAT_VER { fail StoreError.RebuildRequired { reason: "unsupported log version" } }
         let seq = std.bytes.load_u64_le(raw, pos + 8u64); let plen = std.bytes.load_u32_le(raw, pos + 16u64); let crc = std.bytes.load_u32_le(raw, pos + 20u64)
-        if plen.to_u64() > MAX_CLAIM_FRAME_BYTES { if pos == 0u64 { fail StoreError.RebuildRequired { reason: "oversized log frame" } }; torn = true; break }
-        let fend = pos + LOG_HDR_LEN + plen.to_u64(); if fend > raw.len() { torn = true; break }
+        if plen.to_u64() > MAX_LOG_FRAME_BYTES { fail StoreError.RebuildRequired { reason: "oversized log frame" } }
+        let fend = pos + LOG_HDR_LEN + plen.to_u64()
+        if fend > raw.len() {
+            if has_valid_log_frame_after(raw, pos + 4u64, cur_seq) { fail StoreError.RebuildRequired { reason: "corrupt log frame length" } }
+            torn = true; break
+        }
         let prev_h = read_hash32(raw, pos + 24u64); let frame_h = read_hash32(raw, pos + 56u64); let payload = raw[(pos + LOG_HDR_LEN)..fend]
         if std.hash.crc32c(payload) != crc || !hash_eq(compute_log_hash(seq, plen, crc, prev_h, payload), frame_h) {
-            if fend < raw.len() { fail StoreError.RebuildRequired { reason: "mid-log hash mismatch" } }; torn = true; break
+            if fend < raw.len() || has_valid_log_frame_after(raw, pos + 4u64, cur_seq) { fail StoreError.RebuildRequired { reason: "mid-log hash mismatch" } }
+            torn = true; break
         }
         if !hash_eq(prev_h, cur_hash) { fail StoreError.RebuildRequired { reason: "log prev_hash chain mismatch" } }
         if seq != cur_seq + 1u64 { fail StoreError.RebuildRequired { reason: "log sequence mismatch" } }
@@ -407,13 +482,22 @@ priv fn parse_blobs_catalog(s: [u8], verify_data: bool) -> BlobCatalog fails { S
         }
         if !magic_eq4(s, pos, BLOB_MAGIC) { if is_all_zero(s[pos..s.len()]) { torn = true; break }; fail StoreError.RebuildRequired { reason: "corrupt blobs frame magic" } }
         let mlen = std.bytes.load_u32_le(s, pos + 4u64); let zlen = std.bytes.load_u32_le(s, pos + 8u64); let rlen = std.bytes.load_u32_le(s, pos + 12u64); let crc = std.bytes.load_u32_le(s, pos + 16u64)
-        let blen = mlen.to_u64() + zlen.to_u64(); if blen > MAX_LOG_FRAME_BYTES || pos + BLOB_HDR_LEN + blen > s.len() { torn = true; break }
-        let body = s[(pos + BLOB_HDR_LEN)..(pos + BLOB_HDR_LEN + blen)]
-        if std.hash.crc32c(body) != crc { if pos + BLOB_HDR_LEN + blen < s.len() { fail StoreError.RebuildRequired { reason: "corrupt blobs checksum" } }; torn = true; break }
+        let blen = mlen.to_u64() + zlen.to_u64()
+        if blen > MAX_LOG_FRAME_BYTES { fail StoreError.RebuildRequired { reason: "oversized blob frame" } }
+        let fend = pos + BLOB_HDR_LEN + blen
+        if fend > s.len() {
+            if has_valid_blob_frame_after(s, pos + 4u64) { fail StoreError.RebuildRequired { reason: "corrupt blob frame length" } }
+            torn = true; break
+        }
+        let body = s[(pos + BLOB_HDR_LEN)..fend]
+        if std.hash.crc32c(body) != crc {
+            if fend < s.len() || has_valid_blob_frame_after(s, pos + 4u64) { fail StoreError.RebuildRequired { reason: "corrupt blobs checksum" } }
+            torn = true; break
+        }
         let meta = try { std.json.decode_bytes<norma_core.BlobMeta>(body[0..mlen.to_u64()])? } catch { std.json.Bad { .. } => fail StoreError.RebuildRequired { reason: "corrupt blob metadata" } }
         if verify_data { let _ = decode_blob_data(meta, body[mlen.to_u64()..blen], rlen.to_u64())? }
         let id = meta.blob_id.clone(); metas.insert(id.clone(), move meta)
-        locs.insert(move id, BlobLoc { offset: pos, meta_len: mlen, zstd_len: zlen, raw_len: rlen, crc32c: crc }); pos += BLOB_HDR_LEN + blen
+        locs.insert(move id, BlobLoc { offset: pos, meta_len: mlen, zstd_len: zlen, raw_len: rlen, crc32c: crc }); pos = fend
     }
     BlobCatalog { metas: move metas, locs: move locs, file_len: pos, had_torn_tail: torn }
 }
