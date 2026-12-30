@@ -288,7 +288,7 @@ pub fn validate_anchors(anchors: [Anchor]) fails { CoreError } {
     }
 }
 
-pub fn validate_payload(slot: str, payload: Payload) fails { CoreError } {
+pub fn validate_slot(slot: str) fails { CoreError } {
     require_visible("slot", slot)?
     let sb = std.bytes.of_str(slot)
     if sb.len() > 256u64 { fail CoreError.InvalidClaim { field: "slot", reason: "exceeds 256 bytes" } }
@@ -297,6 +297,10 @@ pub fn validate_payload(slot: str, payload: Payload) fails { CoreError } {
             fail CoreError.InvalidClaim { field: "slot", reason: "contains forbidden control or delimiter character" }
         }
     }
+}
+
+pub fn validate_payload(slot: str, payload: Payload) fails { CoreError } {
+    validate_slot(slot)?
     match payload {
         .Fact { value, value_type, .. } => {
             require_visible("value", value)?

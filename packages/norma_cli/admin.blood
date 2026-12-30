@@ -18,6 +18,38 @@ priv fn reject_cli_export_inside_store(data_dir: str, out_path: str) needs { std
     }
 }
 
+priv fn preflight_input_path(path: str, allow_dir: bool, label: str) -> bool needs { std.sys.Fs } fails { CliError } {
+    if path.is_empty() || std.text.contains(path, "\x00") {
+        fail CliError.InvalidArgument { msg: "$label path must not be empty" }
+    }
+    let is_abs = std.path.is_abs(path)
+    let cur = if is_abs { "/" } else { "" }
+    for part in std.text.split(path, "/") {
+        if part == ".." { fail CliError.InvalidArgument { msg: "$label path traversal '..' not permitted" } }
+        if part.is_empty() || part == "." { continue }
+        cur = if cur.is_empty() { part.clone() } else { std.path.join(cur, part) }
+        let st = try { std.sys.Fs.stat(cur)? } catch {
+            e => fail CliError.Io { msg: "$label path unavailable: ${e.kind}" }
+        }
+        if st.kind == .Symlink && !(std.os.macos() && (cur == "/tmp" || cur == "/var" || cur == "/etc")) {
+            fail CliError.InvalidArgument { msg: "$label symlink not permitted" }
+        }
+    }
+    let target = if cur.is_empty() { if is_abs { "/" } else { "." } } else { cur }
+    let st = try { std.sys.Fs.stat(target)? } catch {
+        e => fail CliError.Io { msg: "$label path unavailable: ${e.kind}" }
+    }
+    if st.kind == .Symlink && !(std.os.macos() && (target == "/tmp" || target == "/var" || target == "/etc")) {
+        fail CliError.InvalidArgument { msg: "$label symlink not permitted" }
+    }
+    if st.kind == .Dir {
+        if !allow_dir { fail CliError.InvalidArgument { msg: "$label path must be a regular file" } }
+        return true
+    }
+    if st.kind != .File { fail CliError.InvalidArgument { msg: "$label path must be a regular file" } }
+    false
+}
+
 priv fn make_disposable_bench_dir() -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { CliError }
 {
@@ -58,6 +90,9 @@ priv fn cmd_admin_export(args: [str], mut g: GlobalOpts)
     let .Some(out) = out_path else { fail CliError.InvalidArgument { msg: "admin export requires --out <path>" } }
     let data_dir = resolve_data_dir(g.data_dir)
     let f = std.text.ascii_lower_str(std.text.trim(fmt))
+    if f != "jsonl" && f != "backup" && f != "snapshot" && f != "markdown" && f != "md" {
+        fail CliError.InvalidArgument { msg: "invalid --format (expected jsonl|backup|markdown)" }
+    }
     if out == "-" {
         if f == "jsonl" {
             let raw: Vec<u8> = provide { norma_store.ReadOnlyFs } {
@@ -202,6 +237,7 @@ priv fn cmd_admin(args: [str], mut g: GlobalOpts)
         }
         if g.help { write_stdout_line(usage_for("admin_import"))?; return }
         let .Some(path) = in_path else { fail CliError.InvalidArgument { msg: "admin import requires <path>" } }
+        let _ = preflight_input_path(path, false, "import")?
         let data_dir = resolve_data_dir(g.data_dir)
         let rep = if mode != .Apply {
             provide { norma_store.ReadOnlyFs } {
@@ -226,7 +262,7 @@ priv fn cmd_admin(args: [str], mut g: GlobalOpts)
         }
         if g.help { write_stdout_line(usage_for("admin_sync"))?; return }
         let .Some(path) = remote_path else { fail CliError.InvalidArgument { msg: "admin sync requires <path>" } }
-        let is_dir = try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+        let is_dir = preflight_input_path(path, true, "sync")?
         let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig { lazy_lock: is_dir })?
         defer norma_store.Store.close(move store)
         let rep = if is_dir { store.sync_from_dir(path, g.space)? } else { store.sync_from_jsonl_in_space(path, g.space)? }

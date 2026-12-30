@@ -200,7 +200,17 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
     if g.help { write_stdout_line(usage_for("claim"))?; return }
     if req.slot.is_empty() { fail CliError.InvalidArgument { msg: "claim requires --slot" } }
     req.space = opt_space_or(g, "default")
+    if std.text.trim_view(req.space).is_empty() { fail CliError.InvalidArgument { msg: "--space must not be empty" } }
+    if std.text.trim_view(req.session).is_empty() { fail CliError.InvalidArgument { msg: "--session must not be empty" } }
+    map_core(move (try norma_core.validate_slot(req.slot)))?
     req.trust = map_core(move (try norma_core.parse_trust(trust_raw)))?
+    if region_start is .Some(rs) && std.text.trim_view(rs).is_empty() {
+        fail CliError.InvalidArgument { msg: "--region-start must not be empty" }
+    }
+    let kind_l = std.text.ascii_lower_str(std.text.trim(kind))
+    if kind_l != "blob" && (blob_data.is_some() || blob_file.is_some()) {
+        fail CliError.InvalidArgument { msg: "--blob-data/--blob-file requires --kind blob" }
+    }
     let eff_ws = norma_store.confine_workspace_dir(.None, workspace_dir, false)?
     let rs_str = match region_start { .Some(v) => v, .None => "" }
     if region_end.is_some() && rs_str.is_empty() { fail CliError.InvalidArgument { msg: "--region-end requires --region-start" } }
@@ -209,6 +219,10 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
         let explicit_d: Option<str> = match anchor_digest {
             .Some(d) => if !std.text.trim_view(d).is_empty() { .Some(norma_core.normalize_b3_hex(d)) } else { .None }
             .None => .None
+        }
+        if explicit_d.is_some() {
+            if eff_ws.is_some() { norma_store.check_supplied_anchor_path(path, eff_ws)? }
+            else { norma_store.check_supplied_anchor_path_unconfined(path)? }
         }
         if !rs_str.is_empty() {
             let re_end = match region_end { .Some(v) => v, .None => "" }
@@ -227,7 +241,7 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
     }
 
     let redact_mode: norma_core.RedactMode = if strict_secrets { .StrictReject } else { .Redact }
-    req.payload = match std.text.ascii_lower_str(std.text.trim(kind)) {
+    req.payload = match kind_l {
         "fact" => {
             let .Some(v) = value else { fail CliError.InvalidArgument { msg: "fact claim requires --value" } }
             let vt = match value_type { .Some(s) => map_core(move (try norma_core.parse_value_type(s)))?, .None => norma_core.ValueType.Text }
@@ -243,6 +257,13 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
         }
         "procedure" => .Procedure { triggers: triggers, steps: steps, expect: expect_text }
         "blob" => {
+            let sources: u64 = 0u64
+            if blob_file.is_some() { sources += 1u64 }
+            if blob_data.is_some() { sources += 1u64 }
+            if value.is_some() { sources += 1u64 }
+            if sources > 1u64 {
+                fail CliError.InvalidArgument { msg: "blob claim accepts only one of --blob-file, --blob-data, or --value" }
+            }
             let bkind = map_core(move (try norma_core.parse_blob_kind(blob_kind)))?
             let eff_hint = std.text.trim(hint)
             if eff_hint.is_empty() && blob_file is .Some(bf) && std.path.file_name_view(bf) is .Some(name) && !name.is_empty() {
@@ -261,7 +282,13 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
     }
 
     // Parsing a malformed command must not create or recover a store.
-    if req.inline_blob.is_none() { map_core(move (try norma_core.validate_payload(req.slot, req.payload)))? }
+    if req.inline_blob is .Some(pair) {
+        if pair.1.len() > norma_store.MAX_LOG_FRAME_BYTES {
+            fail CliError.InvalidArgument { msg: "blob payload exceeds maximum size" }
+        }
+    } else {
+        map_core(move (try norma_core.validate_payload(req.slot, req.payload)))?
+    }
     map_core(move (try norma_core.validate_anchors(req.anchors.view_of())))?
     let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig { redact_mode: redact_mode })?
     defer norma_store.Store.close(move store)

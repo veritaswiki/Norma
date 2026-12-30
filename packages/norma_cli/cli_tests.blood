@@ -554,11 +554,169 @@ test "CLI export backup/markdown fails closed on pre-existing 0755 directory (Sy
         let wide_md = std.path.join(tmp.path(), "wide-md")
         let _ = assert_cli_ok_json(["--data-dir", db.clone(), "--json", "claim", "--slot", "k", "--value", "v"])?
         std.sys.Fs.create_dir_mode(wide_bak, 0o755u32)?
+        {
+            let bak_fd = std.sys.Fs.open(wide_bak, .Read)?
+            defer std.sys.Fs.close_quiet(move bak_fd)
+            std.sys.set_file_mode(bak_fd, 0o755u32)?
+        }
         std.sys.Fs.create_dir_mode(wide_md, 0o755u32)?
+        {
+            let md_fd = std.sys.Fs.open(wide_md, .Read)?
+            defer std.sys.Fs.close_quiet(move md_fd)
+            std.sys.set_file_mode(md_fd, 0o755u32)?
+        }
         assert (std.sys.Fs.stat(wide_bak)?.mode & 0o077u16) != 0u16
         assert (std.sys.Fs.stat(wide_md)?.mode & 0o077u16) != 0u16
         std.sys.Stdio.Capture.clear_stderr()
         assert run_cli_args(["--data-dir", db.clone(), "admin", "export", "--format", "backup", "--out", wide_bak]) == EXIT_ERROR
         assert run_cli_args(["--data-dir", db, "admin", "export", "--format", "markdown", "--out", wide_md]) == EXIT_ERROR
+    }
+}
+
+test "NEW-P2-6 CLI explicit --anchor-digest enforces workspace confinement, trailing slash, and symlink/.. checks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        std.sys.Fs.make_dir_all("/ws/nested")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/ws/nested/source.md", b"src")?
+        std.sys.Fs.write("/outside/other.md", b"out")?
+        std.sys.Fs.symlink("/outside/other.md", "/ws/link.md")?
+        std.sys.Fs.symlink("/outside", "/ws/sublink")?
+        std.sys.Fs.make_dir_all("relws/nested")?
+        std.sys.Fs.write("relws/nested/source.md", b"rel")?
+
+        // Trailing-slash --workspace-dir with escaping relative, external abs, symlink file, symlink dir -> rejected with zero writes
+        let bad_cases: Vec<Vec<str>> = [
+            ["--data-dir", "/anc-bad-1", "claim", "--slot", "a.1", "--value", "v", "--workspace-dir", "/ws/", "--anchor-file", "../other.md", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/anc-bad-2", "claim", "--slot", "a.2", "--value", "v", "--workspace-dir", "/ws/", "--anchor-file", "/outside/other.md", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/anc-bad-3", "claim", "--slot", "a.3", "--value", "v", "--workspace-dir", "/ws/", "--anchor-file", "link.md", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/anc-bad-4", "claim", "--slot", "a.4", "--value", "v", "--workspace-dir", "/ws/", "--anchor-file", "sublink/missing.md", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/anc-bad-5", "claim", "--slot", "a.5", "--value", "v", "--anchor-file", "../escape.md", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/anc-bad-6", "claim", "--slot", "a.6", "--value", "v", "--anchor-file", "/ws/link.md", "--anchor-digest", digest.clone()],
+        ]
+        for k in 0u64..bad_cases.len() {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(bad_cases[k].clone()) != EXIT_OK
+            let idx = k + 1u64
+            assert !std.sys.Fs.exists("/anc-bad-$idx")?
+        }
+
+        // Valid cases: nested/source.md, <ws>/nested/source.md, nested/absent.md, relative ws/, unconfined absent file
+        let _ = assert_cli_ok_json(["--data-dir", "/anc-ok", "--json", "claim", "--slot", "ok.1", "--value", "v", "--workspace-dir", "/ws/", "--anchor-file", "nested/source.md", "--anchor-digest", digest.clone()])?
+        let _ = assert_cli_ok_json(["--data-dir", "/anc-ok", "--json", "claim", "--slot", "ok.2", "--value", "v", "--workspace-dir", "/ws/", "--anchor-file", "/ws/nested/source.md", "--anchor-digest", digest.clone()])?
+        let _ = assert_cli_ok_json(["--data-dir", "/anc-ok", "--json", "claim", "--slot", "ok.3", "--value", "v", "--workspace-dir", "/ws/", "--anchor-file", "nested/absent.md", "--anchor-digest", digest.clone()])?
+        let _ = assert_cli_ok_json(["--data-dir", "/anc-ok", "--json", "claim", "--slot", "ok.4", "--value", "v", "--workspace-dir", "relws/", "--anchor-file", "nested/source.md", "--anchor-digest", digest.clone()])?
+        let _ = assert_cli_ok_json(["--data-dir", "/anc-ok", "--json", "claim", "--slot", "ok.5", "--value", "v", "--anchor-file", "/ws/nested/absent.md", "--anchor-digest", digest])?
+    }
+}
+
+test "NEW-P2-3 CLI rejects --blob-data/--blob-file on non-blob kinds with zero writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/sample.bin", b"hello-file")?
+
+        let rejected: Vec<Vec<str>> = [
+            ["--data-dir", "/nb-err-1", "claim", "--slot", "f.1", "--value", "v", "--blob-data", "x"],
+            ["--data-dir", "/nb-err-2", "claim", "--slot", "f.2", "--value", "v", "--blob-file", "/sample.bin"],
+            ["--data-dir", "/nb-err-3", "claim", "--kind", "fact", "--slot", "f.3", "--value", "v", "--blob-data", "x"],
+            ["--data-dir", "/nb-err-4", "claim", "--kind", "fact", "--slot", "f.4", "--value", "v", "--blob-file", "/sample.bin"],
+            ["--data-dir", "/nb-err-5", "claim", "--kind", "rule", "--slot", "r.1", "--rule", "no force", "--blob-data", "x"],
+            ["--data-dir", "/nb-err-6", "claim", "--kind", "rule", "--slot", "r.2", "--value", "no force", "--blob-file", "/sample.bin"],
+            ["--data-dir", "/nb-err-7", "claim", "--kind", "procedure", "--slot", "p.1", "--steps", "a,b", "--expect", "ok", "--blob-data", "x"],
+            ["--data-dir", "/nb-err-8", "claim", "--kind", "procedure", "--slot", "p.2", "--steps", "a,b", "--expect", "ok", "--blob-file", "/sample.bin"],
+            ["--data-dir", "/nb-err-9", "claim", "--kind", "retract", "--slot", "x.1", "--value", "gone", "--blob-data", "x"],
+            ["--data-dir", "/nb-err-10", "claim", "--kind", "retract", "--slot", "x.2", "--reason", "gone", "--blob-file", "/sample.bin"],
+        ]
+        for k in 0u64..rejected.len() {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(rejected[k].clone()) == EXIT_INVALID_ARG
+            let idx = k + 1u64
+            assert !std.sys.Fs.exists("/nb-err-$idx")?
+        }
+
+        // Controls without blob flags succeed (rule --value, retract --value)
+        let _ = assert_cli_ok_json(["--data-dir", "/nb-ok", "--json", "claim", "--kind", "rule", "--slot", "ctrl.r", "--value", "use review"])?
+        let _ = assert_cli_ok_json(["--data-dir", "/nb-ok", "--json", "claim", "--kind", "retract", "--slot", "ctrl.x", "--value", "obsolete"])?
+        let _ = assert_cli_ok_json(["--data-dir", "/nb-ok", "--json", "claim", "--kind", "fact", "--slot", "ctrl.f", "--value", "ok"])?
+        let _ = assert_cli_ok_json(["--data-dir", "/nb-ok", "--json", "claim", "--kind", "procedure", "--slot", "ctrl.p", "--steps", "build", "--expect", "green"])?
+    }
+}
+
+test "NEW-P3-1 CLI validates claim slot/space/session and admin export/import/sync inputs before opening store" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/pre-1", "claim", "--kind", "blob", "--slot", "bad|slot", "--blob-data", "x"]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/pre-1")?
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/pre-2", "--space", "   ", "claim", "--slot", "s.1", "--value", "v"]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/pre-2")?
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/pre-3", "claim", "--slot", "s.1", "--session", "   ", "--value", "v"]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/pre-3")?
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/pre-4", "admin", "export", "--format", "bogus", "--out", "/tmp/out"]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/pre-4")?
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/pre-5", "admin", "import", "/missing.jsonl"]) != EXIT_OK
+        assert !std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "/missing.jsonl")
+        assert !std.sys.Fs.exists("/pre-5")?
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/pre-6", "admin", "sync", "/missing"]) != EXIT_OK
+        assert !std.text.contains(std.sys.Stdio.Capture.stderr_text()?, "/missing")
+        assert !std.sys.Fs.exists("/pre-6")?
+
+        // Symlink input rejected before store creation
+        std.sys.Fs.write("/real.jsonl", b"")?
+        std.sys.Fs.symlink("/real.jsonl", "/sym.jsonl")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/pre-7", "admin", "import", "/sym.jsonl"]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/pre-7")?
+        assert run_cli_args(["--data-dir", "/pre-8", "admin", "sync", "/sym.jsonl"]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/pre-8")?
+    }
+}
+
+test "NEW-P3-9 CLI rejects empty --region-start and multi-source blob while preserving blob --value literal and value_type=blob_ref" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/bsrc.txt", b"file-body")?
+
+        // Empty / whitespace --region-start rejected before store creation
+        assert run_cli_args(["--data-dir", "/p39-err", "claim", "--slot", "r.1", "--value", "v", "--region-start", ""]) == EXIT_INVALID_ARG
+        assert run_cli_args(["--data-dir", "/p39-err", "claim", "--slot", "r.2", "--value", "v", "--region-start", "   "]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/p39-err")?
+
+        // Multi-source blob rejected before store creation
+        assert run_cli_args(["--data-dir", "/p39-err2", "claim", "--kind", "blob", "--slot", "b.1", "--blob-data", "a", "--value", "b"]) == EXIT_INVALID_ARG
+        assert run_cli_args(["--data-dir", "/p39-err2", "claim", "--kind", "blob", "--slot", "b.2", "--blob-file", "/bsrc.txt", "--blob-data", "a"]) == EXIT_INVALID_ARG
+        assert run_cli_args(["--data-dir", "/p39-err2", "claim", "--kind", "blob", "--slot", "b.3", "--blob-file", "/bsrc.txt", "--value", "b"]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/p39-err2")?
+
+        // Preserve --kind blob --value <literal> UTF-8 upload even when starting with "b3:"
+        let lit = "b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let b1 = assert_cli_ok_json([
+            "--data-dir", "/p39-ok", "--json", "claim", "--kind", "blob",
+            "--slot", "b.lit", "--value", lit.clone(), "--hint", "lit",
+        ])?
+        let .Some(b1_c) = b1.get_view("claim") else { assert false; return }
+        let .Some(b1_blobs) = b1_c.get_view("blobs") else { assert false; return }
+        assert b1_blobs.len() == 1u64
+        let .Some(bid_v) = b1_blobs.at_view(0u64) else { assert false; return }
+        let .Some(bid) = bid_v.as_str() else { assert false; return }
+        assert bid != lit
+        let dr = assert_cli_ok_json(["--data-dir", "/p39-ok", "--json", "deref", bid])?
+        assert std.text.contains(std.json.Value.encode(dr), lit)
+
+        // Preserve fact value_type=blob_ref as label-only semantics (blobs=[])
+        let fref = assert_cli_ok_json([
+            "--data-dir", "/p39-ok", "--json", "claim", "--kind", "fact",
+            "--slot", "f.ref", "--value-type", "blob_ref", "--value", lit,
+        ])?
+        let .Some(f_c) = fref.get_view("claim") else { assert false; return }
+        let .Some(f_blobs) = f_c.get_view("blobs") else { assert false; return }
+        assert f_blobs.len() == 0u64
     }
 }
