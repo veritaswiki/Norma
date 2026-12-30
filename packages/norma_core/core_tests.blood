@@ -1206,3 +1206,90 @@ test "P3-2 & P3-3 Projector overflow dedup, since_seq with known_prefix_hash, an
     assert scope_is_winner(sparse_winners, "present.slot", ws)
     assert !scope_is_winner(sparse_winners, "present.slot", Scope.global())
 }
+
+priv fn mk_retract_claim(
+    seq: u64, slot: str, reason: str, trust: Trust, session: str,
+    causes: Vec<str>, created_ms: i64,
+) -> Claim {
+    let p = Payload.Retract { reason: reason.clone() }
+    let ph = compute_payload_hash(p)
+    let id = compute_claim_id("default", Scope.global(), slot, ph, trust, session, causes.view_of(), [], created_ms)
+    Claim {
+        id: move id, seq: seq, space: "default", scope: Scope.global(), slot: slot.clone(),
+        payload: move p, payload_hash: move ph, trust: trust, session: session.clone(),
+        evidence: "test", causes: causes.clone(), anchors: [], created_ms: created_ms,
+    }
+}
+
+test "NEW-P2-1 frontier_cause_ids Retracted excludes Hypothesis, Drifted, and transitively dominated nodes" {
+    let rc = RealityCheck { now_ms: 1_000i64 }
+
+    // (a) X1 -> R1(retract) + H1(Hypothesis) => [R1]; Corroborated followup citing [R1] is Active
+    let slot_a = "ret.a"
+    let sk_a = slot_key(Scope.global(), slot_a)
+    let ax1 = mk_fact_claim(1u64, slot_a, "v1", .Verified, "s1", [], [], 100i64)
+    let ar1 = mk_retract_claim(2u64, slot_a, "removed", .Verified, "s1", [ax1.id.clone()], 200i64)
+    let ah1 = mk_fact_claim(3u64, slot_a, "guess", .Hypothesis, "s2", [], [], 300i64)
+    let fa = fold_space("default", [ax1.clone(), ar1.clone(), ah1.clone()], rc)
+    assert fa.frontiers.get_view_str(sk_a) is .Some(.Retracted)
+    let cids_a = frontier_cause_ids(fa, sk_a)
+    assert cids_a == [ar1.id.clone()]
+    let cor = mk_fact_claim(4u64, slot_a, "v2", .Corroborated, "s3", cids_a, [], 400i64)
+    check_stale_resurrection(fa, Scope.global(), slot_a, cor.payload_hash, cor.causes.view_of(), false)?
+    let fa2 = fold_space("default", [ax1.clone(), ar1.clone(), ah1.clone(), cor.clone()], rc)
+    assert fa2.status_by_id.get_view_str(cor.id) == .Some(.Active)
+    assert fa2.frontiers.get_view_str(sk_a) is .Some(.Active { tips }) && tips.len() == 1u64 && tips[0].id == cor.id
+    let cor_bad = mk_fact_claim(5u64, slot_a, "v2_bad", .Corroborated, "s3", [ar1.id.clone(), ah1.id.clone()], [], 401i64)
+    let fa_bad = fold_space("default", [ax1, ar1, ah1, cor_bad.clone()], rc)
+    assert fa_bad.status_by_id.get_view_str(cor_bad.id) == .Some(.Tentative)
+
+    // (b) X1 -> B(other slot) -> R1(retract) => explicit causes=[X1] fails StaleResurrectionBlocked
+    let slot_b = "ret.b"
+    let sk_b = slot_key(Scope.global(), slot_b)
+    let bx1 = mk_fact_claim(1u64, slot_b, "old", .Verified, "s1", [], [], 100i64)
+    let bridge = mk_fact_claim(2u64, "other.bridge", "link", .Verified, "s1", [bx1.id.clone()], [], 200i64)
+    let br1 = mk_retract_claim(3u64, slot_b, "retired", .Verified, "s1", [bridge.id.clone()], 300i64)
+    let fb = fold_space("default", [bx1.clone(), bridge, br1.clone()], rc)
+    assert fb.frontiers.get_view_str(sk_b) is .Some(.Retracted)
+    assert frontier_cause_ids(fb, sk_b) == [br1.id.clone()]
+    let fresh_ph = compute_payload_hash(Payload.Fact { value: "fresh_val", value_type: .Text, cardinality: .Single })
+    let stale_err: Option<CoreError> = try {
+        check_stale_resurrection(fb, Scope.global(), slot_b, fresh_ph, [bx1.id], false)?; .None
+    } catch { e => .Some(e) }
+    assert stale_err is .Some(.StaleResurrectionBlocked { slot }) && slot == slot_b
+
+    // (c) R1 -> D1(Drifted) + concurrent R2(retract) => [R2]
+    let slot_c = "ret.c"
+    let sk_c = slot_key(Scope.global(), slot_c)
+    let cr1 = mk_retract_claim(1u64, slot_c, "ret1", .Verified, "s1", [], 100i64)
+    let cd1 = mk_fact_claim(2u64, slot_c, "exp", .Verified, "s1", [cr1.id.clone()], [.LeaseUntilMs { unix_ms: 500i64 }], 200i64)
+    let cr2 = mk_retract_claim(3u64, slot_c, "ret2", .Verified, "s2", [], 300i64)
+    let fc = fold_space("default", [cr1, cd1.clone(), cr2.clone()], rc)
+    assert fc.frontiers.get_view_str(sk_c) is .Some(.Retracted)
+    assert fc.status_by_id.get_view_str(cd1.id) == .Some(.Drifted)
+    assert frontier_cause_ids(fc, sk_c) == [cr2.id]
+
+    // (d) H_ret(Hypothesis retract) + R1(Verified retract) => [R1]
+    let slot_d = "ret.d"
+    let sk_d = slot_key(Scope.global(), slot_d)
+    let dh = mk_retract_claim(1u64, slot_d, "hyp_ret", .Hypothesis, "s1", [], 100i64)
+    let dr1 = mk_retract_claim(2u64, slot_d, "ver_ret", .Verified, "s2", [], 200i64)
+    let fd = fold_space("default", [dh.clone(), dr1.clone()], rc)
+    assert fd.frontiers.get_view_str(sk_d) is .Some(.Retracted)
+    assert fd.status_by_id.get_view_str(dh.id) == .Some(.Tentative)
+    assert frontier_cause_ids(fd, sk_d) == [dr1.id]
+
+    // (e) X1 -> R1(retract) valid followup => causes == [R1]
+    let slot_e = "ret.e"
+    let sk_e = slot_key(Scope.global(), slot_e)
+    let ex1 = mk_fact_claim(1u64, slot_e, "v1", .Verified, "s1", [], [], 100i64)
+    let er1 = mk_retract_claim(2u64, slot_e, "gone", .Verified, "s1", [ex1.id.clone()], 200i64)
+    let fe = fold_space("default", [ex1.clone(), er1.clone()], rc)
+    assert fe.frontiers.get_view_str(sk_e) is .Some(.Retracted)
+    let cids_e = frontier_cause_ids(fe, sk_e)
+    assert cids_e == [er1.id.clone()]
+    let ex2 = mk_fact_claim(3u64, slot_e, "v2", .Verified, "s1", cids_e, [], 300i64)
+    check_stale_resurrection(fe, Scope.global(), slot_e, ex2.payload_hash, ex2.causes.view_of(), false)?
+    let fe2 = fold_space("default", [ex1, er1, ex2.clone()], rc)
+    assert fe2.frontiers.get_view_str(sk_e) is .Some(.Active { tips }) && tips.len() == 1u64 && tips[0].id == ex2.id
+}

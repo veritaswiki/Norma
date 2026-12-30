@@ -427,7 +427,7 @@ priv fn compute_frontier_deltas(
             pre_fl.frontiers.get_cloned_str(sk)
         } else {
             if post_fr is .Drifted { tips } {
-                if !tips.is_empty() { deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(tips[0].clone()) }) }
+                for tip in tips { deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(tip.clone()) }) }
                 continue
             }
             let min_exp: Option<i64> = .None
@@ -457,11 +457,12 @@ priv fn compute_frontier_deltas(
                 if is_claim_set_fact(tips[0]) {
                     let pre_tip_ids: Set<str> = Set.new()
                     if pre_opt is .Some(.Active { tips: ptips }) {
-                        for pt in ptips {
-                            let _ = pre_tip_ids.insert(pt.id.clone())
-                            if !has_new_seq && post_fl.drifted_ids.contains_str(pt.id) {
-                                deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(pt.clone()) })
-                            }
+                        for pt in ptips { let _ = pre_tip_ids.insert(pt.id.clone()) }
+                    }
+                    let emitted_drifted: Set<str> = Set.new()
+                    for c in post_slice {
+                        if c.scope == scope && c.slot == slot && post_fl.drifted_ids.contains_str(c.id) && emitted_drifted.insert(c.id.clone()) {
+                            deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(c.clone()) })
                         }
                     }
                     for tip in tips {
@@ -478,12 +479,21 @@ priv fn compute_frontier_deltas(
                 }
             }
             .Contested { conflict_id, tips } => if !tips.is_empty() { deltas.push(norma_core.FrontierDelta { kind: .Contested, slot: slot.clone(), conflict: .Some(norma_core.ContestedNotice { slot: slot.clone(), conflict_id: conflict_id.clone(), count: tips.len(), tips: tips.clone() }) }) }
-            .Drifted { tips } => if !tips.is_empty() { deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(tips[0].clone()) }) }
+            .Drifted { tips } => for tip in tips { deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(tip.clone()) }) }
             .Retracted => { let ret_c: Option<norma_core.Claim> = .None; for c in post_slice { if c.slot == slot && c.scope == scope && c.payload is .Retract { .. } { ret_c = .Some(c.clone()) } }; deltas.push(norma_core.FrontierDelta { kind: .Retracted, slot: slot.clone(), claim: move ret_c }) }
             .Tentative { .. } => ()
         }
     }
     deltas
+}
+
+priv const I64_MIN_VAL: i64 = -9_223_372_036_854_775_807i64 - 1i64
+priv const I64_MAX_VAL: i64 = 9_223_372_036_854_775_807i64
+
+priv fn add_sat_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > I64_MAX_VAL - b { I64_MAX_VAL }
+    else if b < 0i64 && a < I64_MIN_VAL - b { I64_MIN_VAL }
+    else { a + b }
 }
 
 priv fn frame_hit_valid(fr: CachedFrame, head: u64, asig: str, now_ms: i64, recency_q: bool) -> bool {
@@ -589,7 +599,7 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
         handles_block: move proj.handles_block, delta_block: move proj.delta_block, hits: move rec_out.hits, conflicts: move rec_out.conflicts,
         emitted_blobs: move proj.emitted_blobs, overflow_handles: move proj.overflow_handles, evidence: move evidence, explanation: move rec_out.explanation,
     }
-    s.cache.with_mutex { mut c => if c.frames.len() >= 32u64 { c.frames.clear() }; c.frames.insert(move fkey, CachedFrame { expires_ms: now_ms + FRAME_TTL_MS, head_seq: s.head, anchors_sig: move asig, built_now_ms: now_ms, valid_from_ms: vf_ms, valid_until_ms: vu_ms, response: resp.clone() }) }
+    s.cache.with_mutex { mut c => if c.frames.len() >= 32u64 { c.frames.clear() }; c.frames.insert(move fkey, CachedFrame { expires_ms: add_sat_i64(now_ms, FRAME_TTL_MS), head_seq: s.head, anchors_sig: move asig, built_now_ms: now_ms, valid_from_ms: vf_ms, valid_until_ms: vu_ms, response: resp.clone() }) }
     (move resp, vu_ms)
 }
 

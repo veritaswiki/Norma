@@ -2253,3 +2253,174 @@ test "Store.history_generation preserves idempotency across compaction and inval
         assert s1.history_generation() == hg3 + 1u64
     }
 }
+
+priv fn count_substr(hay: str, needle: str) -> u64 {
+    if needle.is_empty() || hay.len() < needle.len() { return 0u64 }
+    let hb = std.bytes.of_str(hay); let nb = std.bytes.of_str(needle)
+    let count: u64 = 0u64; let i: u64 = 0u64
+    while i + nb.len() <= hb.len() {
+        let eq = for j in 0u64..nb.len() { if hb[i + j] != nb[j] { break false } } else { true }
+        if eq { count += 1u64; i += nb.len() } else { i += 1u64 }
+    }
+    count
+}
+
+priv fn hit_summary(resp: ProjectResponse) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    for h in resp.hits { out.push((h.claim.slot.clone(), h.channels.clone())) }
+    out
+}
+
+priv fn has_graph_grand(resp: ProjectResponse) -> bool {
+    for h in resp.hits {
+        if h.claim.slot == "zzz.grand" {
+            for ch in h.channels { if ch == "graph" { return true } }
+        }
+    }
+    false
+}
+
+test "NEW-P2-7 cross-space late grandparent invalidates other cached spaces for Retract and Drifted writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Case 1: followed by Retract on another slot in alpha
+        let dir1 = "/newp27-retract"
+        let (warm1, grand1) = {
+            let s = Store.open(dir1, StoreConfig {})?
+            defer Store.close(move s)
+            let g = s.claim(ClaimRequest {
+                space: "alpha", slot: "zzz.grand",
+                payload: .Fact { value: "grand_beacon_unique", value_type: .Text, cardinality: .Single },
+                session: "s1", now_ms: .Some(1_000i64),
+            })?
+            let p_payload = norma_core.Payload.Fact { value: "bridge_only_beta", value_type: .Text, cardinality: .Single }
+            let p_ph = norma_core.compute_payload_hash(p_payload)
+            let p_id = norma_core.compute_claim_id("beta", norma_core.Scope.global(), "mmm.bridge", p_ph, .Verified, "s1", [g.claim.id.clone()], [], 1_500i64)
+            let _ = s.claim(ClaimRequest {
+                space: "alpha", slot: "aaa.child",
+                payload: .Fact { value: "child_anchor_unique", value_type: .Text, cardinality: .Single },
+                session: "s1", causes: [p_id.clone()], now_ms: .Some(2_000i64),
+            })?
+            // Warm alpha before P arrives: only aaa.child is reachable
+            let p_pre = s.project(ProjectRequest { space: "alpha", query: "aaa.child", now_ms: .Some(3_000i64) })?
+            assert !has_graph_grand(p_pre)
+            // Late P arrives in space beta bridging C -> P -> G
+            let p_res = s.claim(ClaimRequest {
+                space: "beta", slot: "mmm.bridge", payload: p_payload,
+                trust: .Verified, session: "s1", causes: [g.claim.id.clone()], now_ms: .Some(1_500i64),
+            })?
+            assert p_res.claim.id == p_id
+            // Write Retract on another slot in alpha
+            let _ = s.claim(ClaimRequest {
+                space: "alpha", slot: "tmp.retract",
+                payload: .Retract { reason: "cleanup" },
+                session: "s1", now_ms: .Some(3_100i64),
+            })?
+            let pw = s.project(ProjectRequest { space: "alpha", query: "aaa.child", now_ms: .Some(3_200i64) })?
+            (hit_summary(pw), has_graph_grand(pw))
+        }
+        assert grand1
+        let ro1 = Store.open_ro(dir1)?
+        defer Store.close(move ro1)
+        let pc1 = ro1.project(ProjectRequest { space: "alpha", query: "aaa.child", now_ms: .Some(3_200i64) })?
+        assert warm1 == hit_summary(pc1)
+
+        // Case 2: followed by expired Drifted write on another slot in alpha
+        let dir2 = "/newp27-drifted"
+        let (warm2, grand2) = {
+            let s = Store.open(dir2, StoreConfig {})?
+            defer Store.close(move s)
+            let g = s.claim(ClaimRequest {
+                space: "alpha", slot: "zzz.grand",
+                payload: .Fact { value: "grand_beacon_unique", value_type: .Text, cardinality: .Single },
+                session: "s1", now_ms: .Some(1_000i64),
+            })?
+            let p_payload = norma_core.Payload.Fact { value: "bridge_only_beta", value_type: .Text, cardinality: .Single }
+            let p_ph = norma_core.compute_payload_hash(p_payload)
+            let p_id = norma_core.compute_claim_id("beta", norma_core.Scope.global(), "mmm.bridge", p_ph, .Verified, "s1", [g.claim.id.clone()], [], 1_500i64)
+            let _ = s.claim(ClaimRequest {
+                space: "alpha", slot: "aaa.child",
+                payload: .Fact { value: "child_anchor_unique", value_type: .Text, cardinality: .Single },
+                session: "s1", causes: [p_id.clone()], now_ms: .Some(2_000i64),
+            })?
+            let p_pre = s.project(ProjectRequest { space: "alpha", query: "aaa.child", now_ms: .Some(3_000i64) })?
+            assert !has_graph_grand(p_pre)
+            let p_res = s.claim(ClaimRequest {
+                space: "beta", slot: "mmm.bridge", payload: p_payload,
+                trust: .Verified, session: "s1", causes: [g.claim.id.clone()], now_ms: .Some(1_500i64),
+            })?
+            assert p_res.claim.id == p_id
+            // Write already-expired Drifted claim on another slot in alpha
+            let _ = s.claim(ClaimRequest {
+                space: "alpha", slot: "tmp.drifted",
+                payload: .Fact { value: "stale_lease", value_type: .Text, cardinality: .Single },
+                anchors: [.LeaseUntilMs { unix_ms: 500i64 }],
+                session: "s1", now_ms: .Some(3_100i64),
+            })?
+            let pw = s.project(ProjectRequest { space: "alpha", query: "aaa.child", now_ms: .Some(3_200i64) })?
+            (hit_summary(pw), has_graph_grand(pw))
+        }
+        assert grand2
+        let ro2 = Store.open_ro(dir2)?
+        defer Store.close(move ro2)
+        let pc2 = ro2.project(ProjectRequest { space: "alpha", query: "aaa.child", now_ms: .Some(3_200i64) })?
+        assert warm2 == hit_summary(pc2)
+    }
+}
+
+test "NEW-P3-7 multi-tip drifted Set deltas, co-occurring drifted+added Set deltas, and saturating expires_ms" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Direct add_sat_i64 boundary checks
+        assert add_sat_i64(9_223_372_036_854_775_800i64, FRAME_TTL_MS) == I64_MAX_VAL
+        assert add_sat_i64(I64_MAX_VAL, 1i64) == I64_MAX_VAL
+        assert add_sat_i64(I64_MIN_VAL, -1i64) == I64_MIN_VAL
+        assert add_sat_i64(I64_MIN_VAL, 0i64) == I64_MIN_VAL
+        assert add_sat_i64(10_000i64, FRAME_TTL_MS) == 10_000i64 + FRAME_TTL_MS
+
+        let s = Store.open("/newp37-db", StoreConfig {})?
+        defer Store.close(move s)
+
+        // (a) 2 expired Set tips at since_seq == head emit 2 ^ DRIFTED lines
+        let d1 = s.claim(ClaimRequest {
+            space: "set_sp", slot: "tags",
+            payload: .Fact { value: "tag_old_1", value_type: .Text, cardinality: .Set },
+            anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }],
+            now_ms: .Some(1_000i64),
+        })?
+        let d2 = s.claim(ClaimRequest {
+            space: "set_sp", slot: "tags",
+            payload: .Fact { value: "tag_old_2", value_type: .Text, cardinality: .Set },
+            anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }],
+            now_ms: .Some(1_000i64),
+        })?
+        let base_seq = s.head_seq()
+        let p_a = s.project(ProjectRequest { space: "set_sp", since_seq: .Some(base_seq), now_ms: .Some(2_500i64) })?
+        assert count_substr(p_a.delta_since_block, "^ DRIFTED") == 2u64
+        assert std.text.contains(p_a.delta_since_block, d1.claim.short_id())
+        assert std.text.contains(p_a.delta_since_block, d2.claim.short_id())
+
+        // (b) 2 expired Set tips + 1 new live Set tip added after base_seq emit 2 ^ DRIFTED lines AND new live tip +
+        let live = s.claim(ClaimRequest {
+            space: "set_sp", slot: "tags",
+            payload: .Fact { value: "tag_live_new", value_type: .Text, cardinality: .Set },
+            now_ms: .Some(2_400i64),
+        })?
+        let p_b = s.project(ProjectRequest { space: "set_sp", since_seq: .Some(base_seq), now_ms: .Some(2_500i64) })?
+        assert count_substr(p_b.delta_since_block, "^ DRIFTED") == 2u64
+        assert count_substr(p_b.delta_since_block, d1.claim.short_id()) == 1u64
+        assert count_substr(p_b.delta_since_block, d2.claim.short_id()) == 1u64
+        assert std.text.contains(p_b.delta_since_block, "+ ") && std.text.contains(p_b.delta_since_block, "tag_live_new")
+        assert std.text.contains(p_b.delta_since_block, live.claim.short_id())
+
+        // Also check !has_new_seq mixed Set slot (2 expired + 1 already-live at since_seq == head)
+        let head_b = s.head_seq()
+        let p_b_same = s.project(ProjectRequest { space: "set_sp", since_seq: .Some(head_b), now_ms: .Some(2_500i64) })?
+        assert count_substr(p_b_same.delta_since_block, "^ DRIFTED") == 2u64
+        assert count_substr(p_b_same.delta_since_block, d1.claim.short_id()) == 1u64
+        assert count_substr(p_b_same.delta_since_block, d2.claim.short_id()) == 1u64
+        assert !std.text.contains(p_b_same.delta_since_block, "+ ")
+
+        // (c) project with now_ms near i64::MAX must not overflow or panic
+        let p_max = s.project(ProjectRequest { space: "set_sp", now_ms: .Some(9_223_372_036_854_775_800i64) })?
+        assert p_max.head_seq == head_b
+    }
+}

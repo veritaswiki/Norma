@@ -413,11 +413,24 @@ pub fn frontier_cause_ids(folded: FoldedSpace, sk: str) -> Vec<str> {
                 for t in tips { ids.push(t.id.clone()) }
             }
             .Retracted => if folded.history_by_slot.get_view_str(sk) is .Some(hist) {
-                let cited: Set<str> = Set.new()
+                let slot_set: Set<str> = Set.with_capacity(hist.len())
+                let actors: Set<str> = Set.with_capacity(hist.len())
                 for id in hist {
-                    if folded.claims_by_id.get_view_str(id) is .Some(c) { for p in c.causes { let _ = cited.insert(p.clone()) } }
+                    let _ = slot_set.insert(id.clone())
+                    if folded.status_by_id.get_view_str(id) is .Some(st) && (st == .Historical || st == .Drifted) {
+                        let _ = actors.insert(id.clone())
+                    }
                 }
-                for id in hist { if !cited.contains_str(id) { ids.push(id.clone()) } }
+                let dom = dominated_in_slot(actors, slot_set, folded.claims_by_id)
+                for id in hist {
+                    if actors.contains_str(id)
+                        && !dom.contains_str(id)
+                        && folded.status_by_id.get_view_str(id) is .Some(.Historical)
+                        && folded.claims_by_id.get_view_str(id) is .Some(c)
+                        && is_retract(c) {
+                        ids.push(id.clone())
+                    }
+                }
             }
         }
     }

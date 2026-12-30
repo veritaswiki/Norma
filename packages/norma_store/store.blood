@@ -608,9 +608,16 @@ priv fn ingest_claim_in_mem(mut s: Store, move claim: norma_core.Claim) {
     s.cache.with_mutex { mut c =>
         // Cached responses carry the store-wide head even for other spaces.
         c.frames.clear()
-        if touches_any_anc || late_parent { let _ = c.active_anchors.remove(sp.clone()) }
-        if c.spaces.remove(sp.clone()) is .Some(cs) {
-            if !late_parent && patch_cached_space_incremental(s, mut cs, claim, new_cidx.to_u32(), touches_file_anc) { c.spaces.insert(sp.clone(), move cs) }
+        if late_parent {
+            // A late ancestor can bridge dominance, corroboration, or graph
+            // edges into other cached spaces as well as its own space.
+            c.active_anchors.clear()
+            c.spaces.clear()
+        } else {
+            if touches_any_anc { let _ = c.active_anchors.remove(sp.clone()) }
+            if c.spaces.remove(sp.clone()) is .Some(cs) {
+                if patch_cached_space_incremental(s, mut cs, claim, new_cidx.to_u32(), touches_file_anc) { c.spaces.insert(sp.clone(), move cs) }
+            }
         }
     }
 }
