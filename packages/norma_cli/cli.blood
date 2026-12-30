@@ -103,7 +103,7 @@ priv fn apply_scope_spec(mut scope: norma_core.Scope, raw: str) fails { CliError
         else if k == "repo" || k == "r" { scope.repo = .Some(v) }
         else if k == "task" || k == "t" { scope.task = .Some(v) }
         else if k == "session" || k == "s" { scope.session = .Some(v) }
-        else { fail CliError.InvalidArgument { msg: "unknown --scope key '$k'" } }
+        else { fail CliError.InvalidArgument { msg: "unknown --scope key (expected workspace|repo|task|session)" } }
     }
 }
 
@@ -194,7 +194,7 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
         else if flag == "--override-stale" { no_inline(flag, inline)?; req.override_stale = true }
         else if flag == "--strict-secrets" { no_inline(flag, inline)?; strict_secrets = true }
         else if flag == "--idempotency-key" { req.idempotency_key = .Some(take_val(args, mut i, flag, inline)?) }
-        else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for claim (see 'norma claim --help')" } }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for claim (see 'norma claim --help')" } }
         i += 1u64
     }
     if g.help { write_stdout_line(usage_for("claim"))?; return }
@@ -302,7 +302,7 @@ priv fn cmd_project(args: [str], mut g: GlobalOpts)
             else if flag == "--check-anchors" { no_inline(flag, inline)?; req.check_anchors = true }
             else if flag == "--workspace-dir" { req.workspace_dir = .Some(take_val(args, mut i, flag, inline)?) }
             else if flag == "--reveal-contested" { no_inline(flag, inline)?; req.reveal_contested = true }
-            else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for project (see 'norma project --help')" } }
+            else { fail CliError.InvalidArgument { msg: "unknown flag for project (see 'norma project --help')" } }
         } else if req.query.is_empty() { req.query = args[i].clone() }
         else { req.query.push(" "); req.query.push(args[i]) }
         i += 1u64
@@ -335,7 +335,7 @@ priv fn cmd_deref(args: [str], mut g: GlobalOpts)
             else if flag == "--byte-offset" { req.byte_offset = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
             else if flag == "--byte-limit" { req.byte_limit = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
             else if flag == "--provenance" || flag == "--include-provenance" { no_inline(flag, inline)?; req.include_provenance = true }
-            else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for deref (see 'norma deref --help')" } }
+            else { fail CliError.InvalidArgument { msg: "unknown flag for deref (see 'norma deref --help')" } }
         } else { req.ids.push(args[i].clone()) }
         i += 1u64
     }
@@ -374,7 +374,7 @@ priv fn cmd_inspect(args: [str], mut g: GlobalOpts)
             req.as_of_ms = .Some(ts)
             req.now_ms = .Some(ts)
         }
-        else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for inspect (see 'norma inspect --help')" } }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for inspect (see 'norma inspect --help')" } }
         i += 1u64
     }
     if g.help { write_stdout_line(usage_for("inspect"))?; return }
@@ -417,7 +417,7 @@ priv fn cmd_mcp(args: [str], mut g: GlobalOpts)
                 _ => fail CliError.InvalidArgument { msg: "invalid --durability (expected normal|full|bulk)" }
             }
         }
-        else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for mcp (see 'norma mcp --help')" } }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for mcp (see 'norma mcp --help')" } }
         i += 1u64
     }
     if g.help { write_stdout_line(usage_for("mcp"))?; return }
@@ -449,7 +449,7 @@ priv fn run_cli_inner(args: Vec<str>)
         if !std.text.starts_with(args[i], "-") { break }
         let (flag, inline) = split_flag(args[i])
         if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
-        fail CliError.InvalidArgument { msg: "unknown global flag '$flag' (see 'norma --help')" }
+        fail CliError.InvalidArgument { msg: "unknown global flag (see 'norma --help')" }
     }
     if g.version { write_stdout_line("norma ${norma_core.NORMA_VERSION}")?; return }
     if g.help || i >= args.len() { write_stdout_line(usage_text())?; return }
@@ -461,7 +461,7 @@ priv fn run_cli_inner(args: Vec<str>)
     else if verb == "inspect" { cmd_inspect(rest, mut g)? }
     else if verb == "admin" { cmd_admin(rest, mut g)? }
     else if verb == "mcp" { cmd_mcp(rest, mut g)? }
-    else { fail CliError.InvalidArgument { msg: "unknown command '$verb' (expected claim|project|deref|inspect|admin|mcp)" } }
+    else { fail CliError.InvalidArgument { msg: "unknown command (expected claim|project|deref|inspect|admin|mcp)" } }
 }
 
 pub fn run_cli_args(args: Vec<str>) -> u8

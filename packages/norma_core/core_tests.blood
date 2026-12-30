@@ -92,6 +92,17 @@ test "v2 Claim JSON roundtrip, redacted Show, and CoreError formatting" {
     assert e1.contains("stale resurrection blocked")
     let e2 = std.text.show(CoreError.InvalidClaim { field: "slot", reason: "empty" })
     assert e2 == "invalid slot: empty"
+    let prefix = "AKIA"; let example = "${prefix}IOSFODNN7EXAMPLE"
+    for label in ["/synthetic/private/path", "demo\nextra", example] {
+        let other = c.clone()
+        other.slot = label.clone()
+        assert !std.text.show(other).contains(label)
+        assert !std.text.show(CoreError.StaleResurrectionBlocked { slot: label.clone() }).contains(label)
+        assert !std.text.show(CoreError.PinkElephantGuard { slot: label.clone() }).contains(label)
+    }
+    let malformed = c.clone()
+    malformed.id = "/synthetic/private/path"
+    assert !std.text.show(malformed).contains("synthetic")
 }
 
 test "v2 Scope lattice, payload validation, entity extraction, and parsers" {

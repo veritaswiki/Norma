@@ -51,7 +51,7 @@ priv fn cmd_admin_export(args: [str], mut g: GlobalOpts)
         if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
         if flag == "--format" { fmt = take_val(args, mut i, flag, inline)? }
         else if flag == "--out" { out_path = .Some(take_val(args, mut i, flag, inline)?) }
-        else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for admin export (see 'norma admin export --help')" } }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for admin export (see 'norma admin export --help')" } }
         i += 1u64
     }
     if g.help { write_stdout_line(usage_for("admin_export"))?; return }
@@ -111,7 +111,7 @@ priv fn cmd_admin_bench(args: [str], mut g: GlobalOpts)
         let (flag, inline) = split_flag(args[i])
         if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
         if flag == "--count" { count = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
-        else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for admin bench (see 'norma admin bench --help')" } }
+        else { fail CliError.InvalidArgument { msg: "unknown flag for admin bench (see 'norma admin bench --help')" } }
         i += 1u64
     }
     if g.help { write_stdout_line(usage_for("admin_bench"))?; return }
@@ -171,7 +171,7 @@ priv fn cmd_admin(args: [str], mut g: GlobalOpts)
             let (flag, inline) = split_flag(rest[i])
             if try_parse_global(rest, mut i, flag, inline, mut g)? { i += 1u64; continue }
             if flag == "--dry-run" { no_inline(flag, inline)?; dry_run = true }
-            else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for admin compact (see 'norma admin compact --help')" } }
+            else { fail CliError.InvalidArgument { msg: "unknown flag for admin compact (see 'norma admin compact --help')" } }
             i += 1u64
         }
         if g.help { write_stdout_line(usage_for("admin_compact"))?; return }
@@ -197,7 +197,7 @@ priv fn cmd_admin(args: [str], mut g: GlobalOpts)
             else if flag == "--dry-run" { no_inline(flag, inline)?; if mode != .VerifyOnly { mode = .DryRun } }
             else if flag == "--in" { in_path = .Some(take_val(rest, mut i, flag, inline)?) }
             else if !std.text.starts_with(rest[i], "-") && in_path.is_none() { in_path = .Some(rest[i].clone()) }
-            else { fail CliError.InvalidArgument { msg: "unknown argument '${rest[i]}' for admin import (see 'norma admin import --help')" } }
+            else { fail CliError.InvalidArgument { msg: "unknown argument for admin import (see 'norma admin import --help')" } }
             i += 1u64
         }
         if g.help { write_stdout_line(usage_for("admin_import"))?; return }
@@ -221,7 +221,7 @@ priv fn cmd_admin(args: [str], mut g: GlobalOpts)
             let (flag, inline) = split_flag(rest[i])
             if try_parse_global(rest, mut i, flag, inline, mut g)? { i += 1u64; continue }
             if !std.text.starts_with(rest[i], "-") && remote_path.is_none() { remote_path = .Some(rest[i].clone()) }
-            else { fail CliError.InvalidArgument { msg: "unknown argument '${rest[i]}' for admin sync (see 'norma admin sync --help')" } }
+            else { fail CliError.InvalidArgument { msg: "unknown argument for admin sync (see 'norma admin sync --help')" } }
             i += 1u64
         }
         if g.help { write_stdout_line(usage_for("admin_sync"))?; return }
@@ -233,5 +233,5 @@ priv fn cmd_admin(args: [str], mut g: GlobalOpts)
         emit_out(g.json, rep, "sync local_before=${rep.local_before} remote_seen=${rep.remote_seen} added=${rep.merged_added} blobs_synced=${rep.blobs_synced} head_seq=${rep.head_seq} contested=${rep.contested_slots}")?
         return
     }
-    fail CliError.InvalidArgument { msg: "unknown admin subcommand '$sub' (expected compact|export|import|sync|bench)" }
+    fail CliError.InvalidArgument { msg: "unknown admin subcommand (expected compact|export|import|sync|bench)" }
 }

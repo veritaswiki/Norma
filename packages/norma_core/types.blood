@@ -24,10 +24,10 @@ impl std.Show for CoreError {
     fn show(x: CoreError, mut s: str) {
         match x {
             .InvalidClaim { field, reason } => s.push("invalid $field: $reason")
-            .PinkElephantGuard { slot } => s.push("forbid rule on '$slot' requires a non-empty redirect (pass --redirect <alternative>)")
+            .PinkElephantGuard { .. } => s.push("forbid rule requires a non-empty redirect (pass --redirect <alternative>)")
             .BudgetOutOfRange { tokens } => s.push("budget $tokens out of range ($MIN_BUDGET_TOKENS..=$MAX_BUDGET_TOKENS)")
             .SecretRejected { rule_id } => s.push("secret rejected by rule $rule_id")
-            .StaleResurrectionBlocked { slot } => s.push("stale resurrection blocked for slot $slot (pass --causes <tip_id>, --read-cut-seq <seq>, or --override-stale)")
+            .StaleResurrectionBlocked { .. } => s.push("stale resurrection blocked (pass --causes <tip_id>, --read-cut-seq <seq>, or --override-stale)")
             .InvalidDate { reason } => s.push("invalid date: $reason")
         }
     }
@@ -96,10 +96,21 @@ pub struct Claim {
     pub created_ms: i64
 }
 
+// Keep ordinary diagnostic labels useful without echoing paths, control
+// characters or recognizable credentials from an untrusted claim.
+priv fn diagnostic_slot(slot: str) -> str {
+    if slot.len() > 96u64 { return "<redacted>" }
+    for b in std.bytes.of_str(slot) {
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' && b != ':' { return "<redacted>" }
+    }
+    let r = Redactor.compiled()
+    match try r.redact_text(slot, .StrictReject) { .Ok(_) => slot.clone(), .Err(_) => "<redacted>" }
+}
+
 impl std.Show for Claim {
     fn show(c: Claim, mut s: str) {
-        let short = c.short_id()
-        s.push("Claim(id=$short, slot=${c.slot}, trust=${c.trust})")
+        let short = if is_safe_handle_token("@claim:${c.id}") { c.short_id() } else { "<invalid>" }
+        s.push("Claim(id=$short, slot=${diagnostic_slot(c.slot)}, trust=${c.trust})")
     }
 }
 

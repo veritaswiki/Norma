@@ -33,10 +33,31 @@ test "v2 CLI --version, --help, exit codes, and redacted stderr logs" {
         let err_compact = std.sys.Stdio.Capture.stderr_text()?
         assert std.text.starts_with(err_compact, "error: ")
 
+        // Parser diagnostics must never echo unknown tokens or a claim label.
+        let path = "/synthetic/private/path"
+        let cases: Vec<Vec<str>> = [[path.clone()], ["--$path"], ["claim", path.clone()], ["admin", path.clone()],
+                     ["admin", "sync", "/source", path.clone()], ["claim", "--scope", "private=x"],
+                     ["claim", "--slot", path.clone(), "--kind", "rule", "--rule", "deny", "--forbid"]]
+        for args in cases {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(args.clone()) != EXIT_OK
+            let message = std.sys.Stdio.Capture.stderr_text()?
+            assert !message.is_empty() && !std.text.contains(message, "private")
+        }
+        let missing = norma_store.StoreError.NotFound { kind: "blob", id: path.clone() }
+        let stale = norma_store.StoreError.StaleResurrectionBlocked { slot: path.clone() }
+        assert !std.text.contains(std.text.show(missing), path)
+        assert !std.text.contains(std.text.show(stale), path)
+
         // JSON log mode + secret redaction on stderr
         let aws = "AKIA"
         aws.push("IOSFODNN7EXAMPLE")
         std.sys.Env.Test.set("NORMA_LOG_FORMAT", "json")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["admin", path.clone()]) == EXIT_INVALID_ARG
+        let unknown = std.sys.Stdio.Capture.stderr_text()?
+        assert !std.text.contains(unknown, path) && std.text.contains(unknown, "unknown admin subcommand")
+        let _ = std.json.Value.parse(std.text.trim(unknown))?
         std.sys.Stdio.Capture.clear_stderr()
         emit_redacted_err(.InvalidArgument { msg: "leaked $aws" }, true)
         let err_json = std.sys.Stdio.Capture.stderr_text()?

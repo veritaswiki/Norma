@@ -43,8 +43,8 @@ impl std.Show for StoreError {
             .PermissionDenied { reason } => s.push("permission denied: $reason")
             .Io { kind, label } => s.push("io error ($label): $kind")
             .InvalidInput { field, reason } => s.push("invalid $field: $reason")
-            .NotFound { kind, id } => s.push("$kind not found: $id (use 'norma project' or 'norma inspect' to list active handles)")
-            .StaleResurrectionBlocked { slot } => s.push("stale resurrection blocked for slot $slot (cite current frontier tips in causes or pass override_stale=true)")
+            .NotFound { kind, .. } => s.push("$kind not found (use 'norma project' or 'norma inspect' to list active handles)")
+            .StaleResurrectionBlocked { .. } => s.push("stale resurrection blocked (cite current frontier tips in causes or pass override_stale=true)")
             .SecretRejected { rule_id } => s.push("secret rejected by rule $rule_id (remove raw secret before storing)")
             .ReadOnlyStore => s.push("store opened read-only (drop --read-only to permit writes)")
         }
