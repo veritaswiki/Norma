@@ -264,16 +264,18 @@ priv fn verify_blobs_strict(s: Store, bundle: TransferBundle) needs { std.sys.Fs
     let by_id: Map<str, u64> = Map.new()
     for i in 0u64..bundle.blobs.len() {
         let pair = bundle.blobs[i]
-        by_id.insert(pair.0.blob_id.clone(), i)
+        // restore_missing_blobs keeps the first frame for an ID.
+        if !by_id.contains_str(pair.0.blob_id) { by_id.insert(pair.0.blob_id.clone(), i) }
         verify_blob_field(s.cache, "", pair.0, pair.1.view_of())?
     }
     // Content-addressed transfers cannot rewrite a secret without changing
     // its ID. Reject the entire batch before appending even the first blob.
     for c in bundle.claims {
-        if c.payload is .Blob { blob_id, .. } {
+        for blob_id in claim_blob_ids(c.payload, c.blobs.view_of()) {
             if by_id.get_view_str(blob_id) is .Some(idx) {
                 verify_blob_field(s.cache, c.slot, bundle.blobs[idx].0, bundle.blobs[idx].1.view_of())?
-            } else {
+            }
+            if s.blobs.metas.contains_str(blob_id) {
                 verify_stored_blob_field(s, c.slot, blob_id)?
             }
         }
@@ -329,11 +331,13 @@ pub fn Store.merge_claims(mut s: Store, remote_claims: Vec<norma_core.Claim>) ->
     let acq = acquire_tx_if_lazy(mut s)?
     let res: Result<SyncReport, StoreError> = try {
         let local_before = s.claims.len(); let remote_seen = remote_claims.len(); let added: u64 = 0u64
-        if s.cfg.redact_mode == .StrictReject {
-            for rc in remote_claims {
-                if claim_idx_of(s, rc.id) is .Some(_) { continue }
-                verify_claim_strict_cached(s.cache, rc)?
-                if rc.payload is .Blob { blob_id, .. } { verify_stored_blob_field(s, rc.slot, blob_id)? }
+        let strict = s.cfg.redact_mode == .StrictReject
+        for rc in remote_claims {
+            if claim_idx_of(s, rc.id) is .Some(_) { continue }
+            if strict { verify_claim_strict_cached(s.cache, rc)? }
+            for bid in claim_blob_ids(rc.payload, rc.blobs.view_of()) {
+                if !s.blobs.metas.contains_str(bid) { fail StoreError.NotFound { kind: "blob", id: bid.clone() } }
+                if strict { verify_stored_blob_field(s, rc.slot, bid)? }
             }
         }
         for c in move norma_core.merge_claim_logs(s.claims.view_of(), remote_claims.view_of()) {

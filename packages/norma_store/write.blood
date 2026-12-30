@@ -107,6 +107,19 @@ priv fn verify_stored_blob_field(s: Store, slot: str, blob_id: str) needs { std.
     verify_blob_field(s.cache, slot, meta, raw.view_of())?
 }
 
+// The primary blob normally also appears in the attachment list. Check
+// each distinct reference against the slot once, including non-blob claims.
+priv fn claim_blob_ids(payload: norma_core.Payload, attachments: [str]) -> Vec<str> {
+    if attachments.is_empty() {
+        if payload is .Blob { blob_id, .. } { return [blob_id.clone()] }
+        return []
+    }
+    let ids: Vec<str> = []; let seen: Set<str> = Set.new()
+    if payload is .Blob { blob_id, .. } { let _ = seen.insert(blob_id.clone()); ids.push(blob_id.clone()) }
+    for bid in attachments { if seen.insert(bid.clone()) { ids.push(bid.clone()) } }
+    ids
+}
+
 pub fn derive_blob_hint(slot: str, preview: str) -> str {
     let clean = std.text.trim(preview)
     if clean.is_empty() { return "$slot: blob" }
@@ -174,8 +187,9 @@ priv fn claim_one(mut s: Store, req: ClaimRequest, sync_now: bool) -> ClaimRespo
         norma_core.validate_payload(clean_slot, payload)?
         norma_core.validate_anchors(clean_anchors.view_of())?
     } catch { e => fail core_err(e) }
-    if pending.is_none() && payload is .Blob { blob_id, .. } {
-        verify_stored_blob_field(s, clean_slot, blob_id)?
+    for bid in claim_blob_ids(payload, blobs_vec.view_of()) {
+        if pending is .Some(blob) && bid == blob.meta.blob_id && !s.blobs.metas.contains_str(bid) { continue }
+        verify_stored_blob_field(s, clean_slot, bid)?
     }
     let causes_raw = if ing.causes.is_empty() && req.read_cut_seq is .Some(cs) { resolve_read_cut_causes(s, clean_space, clean_scope, clean_slot, cs) } else { move ing.causes }
     let cset: Set<str> = Set.new(); let causes: Vec<str> = []

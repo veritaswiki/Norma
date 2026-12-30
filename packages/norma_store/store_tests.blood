@@ -1404,6 +1404,29 @@ test "fast space anchor verification: multi-anchor same file, nested/symlink con
 }
 
 
+test "a missing secondary attachment cannot enter through a direct claim or merge" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/secondary", StoreConfig {})?
+        defer Store.close(move s)
+        let req = fact_req("demo", "one")
+        req.blobs.push("b3:missing")
+        assert (try s.claim(req)) is .Err(StoreError.NotFound { .. })
+        assert s.head_seq() == 0u64
+
+        let peer = Store.open("/peer", StoreConfig {})?
+        defer Store.close(move peer)
+        let body = peer.put_blob(PutBlobRequest { hint: "build", data: b"sample".to_vec() })?
+        req.blobs = [body.blob_id.clone()]
+        let first = peer.claim(fact_req("intro", "hello"))?.claim
+        let attached = peer.claim(req)?.claim
+        assert (try s.merge_claims([first, attached.clone()])) is .Err(StoreError.NotFound { .. })
+        assert s.head_seq() == 0u64
+        let _ = s.put_blob(PutBlobRequest { hint: "build", data: b"sample".to_vec() })?
+        let _ = s.merge_claims([attached])?
+        assert s.head_seq() == 1u64 && s.doctor().healthy
+    }
+}
+
 test "slot checks cover inline blobs, stored references and strict transfer before append" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let prefix = "Ab12Cd34"; let value = "${prefix}Ef56Gh78"
@@ -1432,6 +1455,18 @@ test "slot checks cover inline blobs, stored references and strict transfer befo
             hint: "build", created_ms: 1_000i64,
         }
         let br = JsonlBlobRecord { _norma_blob: true, meta: meta, data_b64: std.enc.base64_str(std.bytes.of_str(value), .Standard) }
+        // A secondary attachment on a fact has the same slot policy as a
+        // primary blob. Verify the selected body before mutating the store.
+        let side = c.clone()
+        side.payload = fact_req("api_key", "x").payload
+        side.payload_hash = norma_core.compute_payload_hash(side.payload)
+        side.id = norma_core.compute_claim_id(side.space, side.scope, side.slot, side.payload_hash, .Verified, "test", [], [], 1_000i64)
+        std.sys.Fs.write("/secondary.jsonl", std.bytes.of_str("${std.json.encode(side)}\n${std.json.encode(br)}\n"))?
+        for mode in [ImportMode.VerifyOnly, ImportMode.DryRun, ImportMode.Apply] {
+            assert (try s.import_jsonl("/secondary.jsonl", mode)) is .Err(StoreError.SecretRejected { .. })
+        }
+        assert (try s.sync_from_jsonl("/secondary.jsonl")) is .Err(StoreError.SecretRejected { .. })
+        assert s.head_seq() == 0u64 && !(std.sys.Fs.exists("/strict-attachments/norma.blobs")?)
         let line = "${std.json.encode(c)}\n"
         std.sys.Fs.write("/with-body.jsonl", std.bytes.of_str("$line${std.json.encode(br)}\n"))?
         for mode in [ImportMode.VerifyOnly, ImportMode.DryRun, ImportMode.Apply] {
@@ -1442,6 +1477,10 @@ test "slot checks cover inline blobs, stored references and strict transfer befo
 
         let saved = s.put_blob(PutBlobRequest { hint: "build", data: std.bytes.of_str(value) })?
         assert saved.blob_id == bid
+        let with_side = fact_req("api_key", "x")
+        with_side.blobs.push(bid.clone())
+        assert (try s.claim(with_side)) is .Err(StoreError.SecretRejected { .. })
+        assert (try s.merge_claims([side])) is .Err(StoreError.SecretRejected { .. })
         std.sys.Fs.write("/ref-only.jsonl", std.bytes.of_str(line))?
         assert (try s.import_jsonl("/ref-only.jsonl", .Apply)) is .Err(StoreError.SecretRejected { .. })
         assert (try s.merge_claims([c])) is .Err(StoreError.SecretRejected { .. })
