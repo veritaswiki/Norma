@@ -28,7 +28,11 @@ pub fn emit_redacted_err(err: CliError, json_logs: bool) needs { std.sys.Stdio }
 priv fn write_stdout_line(text: str) needs { std.sys.Stdio } fails { CliError } {
     let out = text.clone()
     out.push("\n")
-    try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(out))? } catch {
+    write_stdout_bytes(std.bytes.of_str(out))?
+}
+
+priv fn write_stdout_bytes(data: [u8]) needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out_no_sigpipe(data)? } catch {
         std.sys.IoError { kind, .. } => {
             if kind != .BrokenPipe { fail CliError.Io { msg: "stdout write failed" } }
         }
@@ -134,8 +138,8 @@ Subcommands:
   bench     Run a synthetic claim/project/deref benchmark against --data-dir
 """
         "admin_compact" => "Usage: norma admin compact [--dry-run] [--data-dir PATH] [--json]"
-        "admin_export" => "Usage: norma admin export --out PATH|- [--format jsonl|backup|markdown] [--space SPACE] [--json]"
-        "admin_import" => "Usage: norma admin import <PATH> [--in PATH] [--verify-only] [--dry-run] [--json]"
+        "admin_export" => "Usage: norma admin export --out PATH|- [--format jsonl|markdown] [--space SPACE] [--json]\n       norma admin export --out NEW_DIR --format backup [--json]"
+        "admin_import" => "Usage: norma admin import <PATH> [--in PATH] [--space SPACE] [--verify-only] [--dry-run] [--json]"
         "admin_sync" => "Usage: norma admin sync <REMOTE_DIR|REMOTE_JSONL> [--space SPACE] [--json]"
         "admin_bench" => "Usage: norma admin bench [--count N] [--space SPACE] [--data-dir PATH] [--json]"
         "mcp" => """

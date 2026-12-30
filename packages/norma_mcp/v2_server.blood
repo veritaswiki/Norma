@@ -110,6 +110,7 @@ pub struct McpConfig {
 
 priv struct WireCacheEntry {
     head_seq: u64
+    created_ms: i64
     expires_ms: i64
     outcome_raw: str
 }
@@ -167,7 +168,7 @@ priv fn prop_desc(k: str) -> str {
         "session" => "Caller session ID"
         "evidence" => "Source citation or proof"
         "causes" => "Parent claim IDs to supersede/merge"
-        "read_cut_seq" => "Causal read-cut head seq"
+        "read_cut_seq" => "Observed head_seq from this store, at most its current head"
         "anchor_file" => "File path to anchor (needs workspace_dir)"
         "anchor_digest" => "Explicit BLAKE3 hex digest"
         "workspace_dir" => "Confined workspace root for anchors"
@@ -179,7 +180,7 @@ priv fn prop_desc(k: str) -> str {
         "repo" => "Scope repo filter"
         "task" => "Scope task filter"
         "scope_session" => "Scope session filter"
-        "idempotency_key" => "Dedup key for retries"
+        "idempotency_key" => "Retry key scoped to this space and server session"
         "query" => "Hybrid recall query"
         "active_entities" => "Boosted entity tokens"
         "max_tokens" => "Context token budget (64..16384)"
@@ -407,47 +408,15 @@ priv fn opt_str_or(opt: Option<str>) -> str {
     match opt { .Some(v) => v.clone(), .None => "" }
 }
 
-priv fn push_opt_field(mut b: std.text.Builder, opt: Option<str>) {
-    b.push_byte('\0')
-    if opt is .Some(v) { b.push_byte('\x01'); b.push_str(v) }
-}
-
-priv fn project_wire_key(a: MemProjectArgs, eff_session: str) -> str {
-    let b = std.text.Builder.with_capacity(128u64)
-    b.push_str(a.space); b.push_byte('\0'); b.push_str(eff_session); b.push_byte('\0')
-    b.push_str(a.query)
-    for e in a.active_entities { b.push_byte('\x01'); b.push_str(e) }
-    push_opt_field(mut b, a.workspace)
-    push_opt_field(mut b, a.repo)
-    push_opt_field(mut b, a.task)
-    push_opt_field(mut b, a.session)
-    push_opt_field(mut b, a.known_prefix_hash)
-    b.push_byte('\0'); b.push_str("${a.max_tokens}|${a.limit}|")
-    if a.since_seq is .Some(sq) { b.push_str("$sq") }
-    b.push_byte('|')
-    if a.as_of_ms is .Some(am) { b.push_str("$am") }
-    b.push_byte('|')
-    b.push_byte(if a.verbose { '1' } else { '0' })
-    b.push_byte(if a.include_tentative { '1' } else { '0' })
-    b.push_byte(if a.reveal_contested { '1' } else { '0' })
-    b.push_byte(if a.include_evidence { '1' } else { '0' })
-    b.push_byte(if a.explain { '1' } else { '0' })
-    b.finish()
-}
-
 priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { ToolFail, norma_store.StoreError }
 {
-    let cache_key: Option<str> = if args.idempotency_key is .Some(k) {
-        if !k.is_empty() {
-            let full = "$TOOL_MEM_CLAIM\0${args.space}\0$k"
-            if s.idemp_cache.get_view(full) is .Some(cached) { return cached.to_owned() }
-            .Some(full)
-        } else { .None }
-    } else { .None }
+    let cache_key = norma_store.scoped_idempotency_key(args.space, args.idempotency_key)
+    if cache_key is .Some(ck) && s.idemp_cache.get_view_str(ck) is .Some(cached) { return cached.to_owned() }
 
     let trust = match args.trust { .Some(raw) => core_ok(move (try norma_core.parse_trust(raw)))?, .None => norma_core.Trust.Verified }
     let blobs: Vec<str> = []
+    let inline_blob: Option<(norma_core.BlobKind, Vec<u8>)> = .None
     let payload: norma_core.Payload = match std.text.ascii_lower_str(std.text.trim(args.kind)) {
         "fact" => {
             let (val_str, inferred_vt) = match args.value {
@@ -473,9 +442,8 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
             let bhint = opt_str_or(args.hint)
             if args.blob_data is .Some(raw) {
                 let bkind = match args.blob_kind { .Some(k) => core_ok(move (try norma_core.parse_blob_kind(k)))?, .None => norma_core.BlobKind.Text }
-                let meta = s.store.put_blob(norma_store.PutBlobRequest { kind: bkind, hint: bhint.clone(), data: std.bytes.of_str(raw) })?
-                blobs.push(meta.blob_id.clone())
-                .Blob { blob_id: meta.blob_id, hint: bhint }
+                inline_blob = .Some((bkind, std.bytes.of_str(raw)))
+                .Blob { blob_id: "", hint: bhint }
             } else if args.value is .Some(.Str { value }) {
                 if !std.text.starts_with(value, "b3:") { fail ToolFail.Tool { msg: "invalid blob_data: provide blob_data or b3: blob_id" } }
                 blobs.push(value.clone())
@@ -525,7 +493,7 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
         space: args.space, scope: norma_core.Scope { workspace: args.workspace, repo: args.repo, task: args.task, session: args.scope_session },
         slot: args.slot, payload: payload, trust: trust, session: resolve_session(args.session, s.cfg.session),
         evidence: args.evidence, causes: args.causes, read_cut_seq: args.read_cut_seq, anchors: anchors,
-        blobs: blobs, override_stale: args.override_stale, idempotency_key: args.idempotency_key,
+        blobs: blobs, inline_blob: move inline_blob, override_stale: args.override_stale, idempotency_key: args.idempotency_key,
     })?
     s.wire_cache.clear()
     s.wire_cache_head = s.store.head_seq()
@@ -555,29 +523,37 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
         let eff_sess = resolve_session(a.session, s.cfg.session)
         let can_cache = !a.check_anchors && a.as_of_ms.is_none()
         let now_ms = if can_cache { std.time.wall_ns() / 1_000_000i64 } else { 0i64 }
-        let wkey = if can_cache { project_wire_key(a, eff_sess) } else { "" }
+        // A session owns this cache. Encode the typed request to preserve field
+        // boundaries even for arbitrary control characters and entity lists.
+        let wkey = if can_cache { std.json.encode(a) } else { "" }
         if can_cache && !wkey.is_empty() {
             if s.wire_cache.get_view_str(wkey) is .Some(ent) {
-                if ent.head_seq == cur_head && now_ms < ent.expires_ms { return .Result { raw: ent.outcome_raw.clone() } }
+                if ent.head_seq == cur_head && now_ms >= ent.created_ms && now_ms < ent.expires_ms { return .Result { raw: ent.outcome_raw.clone() } }
             }
         }
         let verbose = a.verbose; let reveal = a.reveal_contested
-        let resp = provide { norma_store.ReadOnlyFs } {
-            s.store.project(norma_store.ProjectRequest {
+        let (resp, lease_expiry) = provide { norma_store.ReadOnlyFs } {
+            s.store.project_with_expiry(norma_store.ProjectRequest {
                 space: a.space, session: eff_sess,
                 target_scope: norma_core.Scope { workspace: a.workspace, repo: a.repo, task: a.task, session: a.session },
                 query: a.query, active_entities: a.active_entities, max_tokens: a.max_tokens, limit: a.limit,
-                known_prefix_hash: a.known_prefix_hash, since_seq: a.since_seq, as_of_ms: a.as_of_ms, now_ms: a.as_of_ms,
+                known_prefix_hash: a.known_prefix_hash, since_seq: a.since_seq, as_of_ms: a.as_of_ms,
+                now_ms: if can_cache { .Some(now_ms) } else { a.as_of_ms },
                 include_tentative: a.include_tentative, check_anchors: a.check_anchors,
                 workspace_dir: eff_ws, reveal_contested: reveal, include_evidence: a.include_evidence, explain: a.explain,
             })?
         }
         scrub_project_resp(mut s.redactor, mut resp, mut s.clean_ids, mut s.clean_prefixes, mut s.clean_slots, reveal)
         let json_text = encode_project_mcp(resp, verbose, MAX_PROJECT_EGRESS_BYTES)
+        if json_text.len() > MAX_PROJECT_EGRESS_BYTES {
+            fail ToolFail.Tool { msg: "project metadata exceeds response limit, use a shorter space name" }
+        }
         let raw = tool_result_raw(json_text, false)
         if can_cache && !wkey.is_empty() {
             if s.wire_cache.len() >= MAX_WIRE_CACHE_ENTRIES { s.wire_cache = Map.new() }
-            s.wire_cache.insert(wkey, WireCacheEntry { head_seq: cur_head, expires_ms: now_ms + WIRE_CACHE_TTL_MS, outcome_raw: raw.clone() })
+            let ttl_expiry = now_ms + WIRE_CACHE_TTL_MS
+            let expires = if lease_expiry < ttl_expiry { lease_expiry } else { ttl_expiry }
+            s.wire_cache.insert(wkey, WireCacheEntry { head_seq: cur_head, created_ms: now_ms, expires_ms: expires, outcome_raw: raw.clone() })
         }
         return .Result { raw: raw }
     }

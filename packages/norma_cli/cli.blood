@@ -255,9 +255,8 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
             } else if blob_data is .Some(bd) { std.bytes.of_str(bd) }
             else if value is .Some(v) { std.bytes.of_str(v) }
             else { fail CliError.InvalidArgument { msg: "blob claim requires --blob-file, --blob-data, or --value" } }
-            let meta = store.put_blob(norma_store.PutBlobRequest { kind: bkind, hint: hint.clone(), data: bytes })?
-            req.blobs.push(meta.blob_id.clone())
-            .Blob { blob_id: meta.blob_id, hint: hint }
+            req.inline_blob = .Some((bkind, move bytes))
+            .Blob { blob_id: "", hint: hint }
         }
         "retract" => .Retract { reason: match reason { .Some(r) => r, .None => match value { .Some(v) => v, .None => "retracted" } } }
         _ => fail CliError.InvalidArgument { msg: "invalid --kind (expected fact|rule|procedure|blob|retract)" }
@@ -419,17 +418,18 @@ priv fn cmd_admin_export(args: [str], mut g: GlobalOpts)
     let .Some(out) = out_path else { fail CliError.InvalidArgument { msg: "admin export requires --out <path>" } }
     let data_dir = resolve_data_dir(g.data_dir)
     let f = std.text.ascii_lower_str(std.text.trim(fmt))
-    if out == "-" && f == "jsonl" {
-        let lines: Vec<str> = provide { norma_store.ReadOnlyFs } {
+    if out == "-" {
+        if f != "jsonl" { fail CliError.InvalidArgument { msg: "--out - requires --format jsonl" } }
+        let bundle = provide { norma_store.ReadOnlyFs } {
             let store = norma_store.Store.open_ro(data_dir)?
             defer norma_store.Store.close(move store)
-            let claims = store.all_claims(g.space)
-            let acc: Vec<str> = Vec.with_capacity(claims.len())
-            for c in claims { acc.push(std.json.encode(c)) }
-            acc
+            store.encode_jsonl(g.space)?
         }
-        for line in lines { write_stdout_line(line)? }
+        write_stdout_bytes(bundle.data.view_of())?
         return
+    }
+    if (f == "backup" || f == "snapshot") && g.space.is_some() {
+        fail CliError.InvalidArgument { msg: "backup covers all spaces, use --format jsonl with --space" }
     }
     if std.path.normalize(out) == std.path.normalize(data_dir) {
         fail CliError.InvalidArgument { msg: "--out must not equal store data directory" }
@@ -538,11 +538,11 @@ priv fn cmd_admin(args: [str], mut g: GlobalOpts)
         let rep = if mode != .Apply {
             provide { norma_store.ReadOnlyFs } {
                 let store = norma_store.Store.open_ro(data_dir)?; defer norma_store.Store.close(move store)
-                store.import_jsonl(path, mode)?
+                store.import_jsonl_in_space(path, mode, g.space)?
             }
         } else {
             let store = norma_store.Store.open(data_dir, norma_store.StoreConfig {})?; defer norma_store.Store.close(move store)
-            store.import_jsonl(path, mode)?
+            store.import_jsonl_in_space(path, mode, g.space)?
         }
         emit_out(g.json, rep, "import verify_only=${rep.verify_only} dry_run=${rep.dry_run} imported=${rep.claims_imported} skipped=${rep.skipped} head_seq=${rep.head_seq}")?
         return
@@ -559,9 +559,9 @@ priv fn cmd_admin(args: [str], mut g: GlobalOpts)
         if g.help { write_stdout_line(usage_for("admin_sync"))?; return }
         let .Some(path) = remote_path else { fail CliError.InvalidArgument { msg: "admin sync requires <path>" } }
         let is_dir = try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
-        let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig {})?
+        let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig { lazy_lock: is_dir })?
         defer norma_store.Store.close(move store)
-        let rep = if is_dir { store.sync_from_dir(path, g.space)? } else { store.sync_from_jsonl(path)? }
+        let rep = if is_dir { store.sync_from_dir(path, g.space)? } else { store.sync_from_jsonl_in_space(path, g.space)? }
         emit_out(g.json, rep, "sync local_before=${rep.local_before} remote_seen=${rep.remote_seen} added=${rep.merged_added} blobs_synced=${rep.blobs_synced} head_seq=${rep.head_seq} contested=${rep.contested_slots}")?
         return
     }

@@ -303,8 +303,19 @@ priv fn encode_project_mcp(resp: norma_store.ProjectResponse, verbose: bool, max
     if p0.len() <= max_bytes { return p0 }
     let p1 = write_compact_project_json(resp, .None, resp.hits.len(), 0u64, false, true, true, false)
     if p1.len() <= max_bytes { return p1 }
-    let p2 = write_compact_project_json(resp, .None, 0u64, 0u64, false, true, true, false)
-    if p2.len() <= max_bytes { return p2 }
+    // Keep the context and the longest leading hit list that fits. Dropping
+    // all hits without a marker made a clipped result look like a miss.
+    let best = write_compact_project_json(resp, .None, 0u64, 0u64, false, true, true, true)
+    if best.len() <= max_bytes {
+        let lo: u64 = 0u64; let hi = resp.hits.len()
+        while lo + 1u64 < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let candidate = write_compact_project_json(resp, .None, mid, 0u64, false, true, true, true)
+            if candidate.len() <= max_bytes { lo = mid; best = move candidate }
+            else { hi = mid }
+        }
+        return best
+    }
     let shell = write_compact_project_json(resp, .Some(""), 0u64, 0u64, false, false, false, true)
     if max_bytes <= shell.len() { return shell }
     let avail = max_bytes - shell.len()

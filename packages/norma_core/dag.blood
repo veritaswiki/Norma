@@ -34,7 +34,7 @@ pub fn effective_trust(c: Claim, corroborated: bool) -> Trust {
     if corroborated && c.trust == .Hypothesis { .Corroborated } else { c.trust }
 }
 
-pub fn slot_key(scope: Scope, slot: str) -> str { "${scope.canonical_str()}|$slot" }
+pub fn slot_key(scope: Scope, slot: str) -> str { "${scope.group_key()}|$slot" }
 pub fn compute_blob_id(bytes: [u8]) -> str { "b3:${std.enc.hex_32(std.hash.blake3(bytes))}" }
 
 priv fn hash_len_str(mut h: std.hash.Blake3, s: str) {

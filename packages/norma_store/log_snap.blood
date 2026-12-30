@@ -318,6 +318,7 @@ priv fn load_blobs_catalog(data_dir: str) -> BlobCatalog needs { std.sys.Fs } fa
 
 priv fn append_blob_frame(data_dir: str, mut cat: BlobCatalog, meta: norma_core.BlobMeta, raw_data: [u8], sync_disk: bool) needs { std.sys.Fs } fails { StoreError } {
     let mjson = std.json.encode(meta); let mbytes = std.bytes.of_str(mjson); let zbytes = std.compress.zstd.compress(raw_data)
+    if mbytes.len() + zbytes.len() > MAX_LOG_FRAME_BYTES { fail StoreError.InvalidInput { field: "data", reason: "encoded blob exceeds max size" } }
     let body = std.bytes.Bytes.with_capacity(mbytes.len() + zbytes.len()); body.push_bytes(mbytes); body.push_bytes(zbytes.view_of())
     let crc = std.hash.crc32c(body.view_of()); let frame = std.bytes.Bytes.with_capacity(BLOB_HDR_LEN + body.len())
     frame.push_bytes(BLOB_MAGIC); frame.push_u32_le(mbytes.len().to_u32()); frame.push_u32_le(zbytes.len().to_u32())
@@ -355,6 +356,18 @@ priv fn read_blob_slice(data_dir: str, cat: BlobCatalog, blob_id: str, byte_offs
     let (meta, raw) = read_blob_raw_verified(data_dir, cat, blob_id)?; let total = raw.len()
     let start = if byte_offset < total { byte_offset } else { total }; let take = if byte_limit < (total - start) { byte_limit } else { total - start }
     let text_utf8: Option<str> = try { .Some(std.bytes.to_str(raw.view_of()[start..(start + take)])?) } catch { std.Malformed { .. } => .None }
+    // A byte budget can split a UTF-8 scalar. Preserve a complete prefix
+    // without relabeling arbitrary binary data or shifting the requested offset.
+    if text_utf8.is_none() && start + take < total {
+        let end = start + take
+        while end > start && start + take - end < 3u64 && (raw[end] & 0xC0u8) == 0x80u8 { end -= 1u64 }
+        if end < start + take && (try std.bytes.decode_utf8_at(raw.view_of(), end)) is .Ok(dec) && end + dec.len > start + take {
+            if (try std.bytes.to_str(raw.view_of()[start..end])) is .Ok(prefix) {
+                take = end - start
+                text_utf8 = .Some(move prefix)
+            }
+        }
+    }
     BlobSlice { meta: move meta, byte_offset: start, byte_len: take, total_bytes: total, truncated: (start + take) < total, text_utf8: move text_utf8 }
 }
 
