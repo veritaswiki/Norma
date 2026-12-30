@@ -375,7 +375,7 @@ priv fn gate_g09(root: str, norma_bin: str) -> (bool, str) needs { std.sys.Fs, s
             wrote && std.text.contains(out.stdout, "2025-03-26") && std.text.contains(out.stdout, "mem_claim") && out.stderr.is_empty()
         } catch { std.sys.IoError { .. } => false }
     }
-    (schema_ok && session_ok && overflow_ok && live_bin_ok, "tools=${tools.len()} schema=$schema_ok session=$session_ok overflow=$overflow_ok live=$live_bin_ok")
+    (schema_ok && session_ok && overflow_ok && live_bin_ok, "tools=${tools.len()} schema=$schema_ok session=$session_ok overflow=$overflow_ok has_bin=$has_bin live=$live_bin_ok")
 }
 
 priv fn gate_g10(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {

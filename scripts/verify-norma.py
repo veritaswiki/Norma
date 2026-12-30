@@ -93,6 +93,7 @@ def build_plan(
     blood_bin: str,
     blood_db: str,
     include_perf: bool,
+    include_offline_sync: bool = False,
 ) -> list[CheckSpec]:
     tier_idx = TIERS.index(tier)
     norma_bin = str(repo_root / "target" / "release" / "norma")
@@ -263,6 +264,15 @@ def build_plan(
                 ),
             ]
         )
+        if include_offline_sync:
+            plan.append(
+                CheckSpec(
+                    "offline-sync",
+                    "l2",
+                    ["bash", "scripts/test-offline-sync.sh"],
+                    needs_norma_bin=True,
+                )
+            )
 
     if tier_idx >= 3:
         g11_g25_flags: list[str] = []
@@ -359,12 +369,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--json", action="store_true", help="Print a single JSON report to stdout.")
     parser.add_argument("--include-perf", action="store_true", help="In l3, also run full --ultra-strict (G01-G25) pass.")
+    parser.add_argument("--include-offline-sync", action="store_true", help="In l2/l3, also run scripts/test-offline-sync.sh.")
     parser.add_argument("--blood-db", default=os.environ.get("NORMA_BLOOD_DB", "/tmp/blood-db-verify-norma"), help="Blood compiler DB path.")
     parser.add_argument("--keep-going", action="store_true", help="Continue running subsequent checks after a failure.")
     args = parser.parse_args(argv)
 
     blood_bin = resolve_blood_bin()
-    plan = build_plan(args.tier, REPO_ROOT, blood_bin, args.blood_db, args.include_perf)
+    plan = build_plan(
+        args.tier,
+        REPO_ROOT,
+        blood_bin,
+        args.blood_db,
+        args.include_perf,
+        args.include_offline_sync,
+    )
     env_base = os.environ.copy()
     blood_dir = str(Path(blood_bin).resolve().parent) if Path(blood_bin).is_file() else str(Path.home() / ".blood" / "bin")
     cur_path = env_base.get("PATH", "")
@@ -459,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "tier": args.tier,
         "include_perf": args.include_perf,
+        "include_offline_sync": args.include_offline_sync,
         "toolchain": "blood",
         "ok": overall_ok,
         "passed": sum(1 for r in results if r["ok"]),

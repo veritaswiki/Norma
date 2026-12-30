@@ -134,8 +134,9 @@ jobs:
         run: |
           set -euo pipefail
           fresh=$(mktemp -d)
+          trap 'rm -rf -- "$fresh"' EXIT
           git archive HEAD | tar -xf - -C "$fresh"
-          (cd "$fresh" && bash "$PACKAGE_SCRIPT")
+          (cd "$fresh" && NORMA_BLOOD_DB="$fresh/blood-db" bash "$PACKAGE_SCRIPT")
           if ! cmp "$PYZ_PATH" "$fresh/$PYZ_PATH"; then
             python3 - "$PYZ_PATH" "$fresh/$PYZ_PATH" <<'PY'
           import sys

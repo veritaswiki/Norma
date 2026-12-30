@@ -92,6 +92,13 @@ expected_caps = {
     "norma_cli": [".Fs", ".Clock", ".Env", ".Stdio"],
     "norma_eval": [".Fs", ".Clock", ".Env", ".Stdio", ".Process"],
 }
+expected_test_caps = {
+    "norma_core": [],
+    "norma_store": [".Env"],
+    "norma_mcp": [".Env"],
+    "norma_cli": [],
+    "norma_eval": [],
+}
 forbidden_caps = {".Net", ".Db", ".Random", ".Tty", ".Scheduler"}
 errors = []
 
@@ -107,12 +114,27 @@ for pkg, want in expected_caps.items():
         errors.append(f"{mf}: caps mismatch got={got} expected={want}")
     if any(c in forbidden_caps for c in got):
         errors.append(f"{mf}: forbidden capability in {got}")
+    want_test = expected_test_caps[pkg]
+    tm = re.search(r"(?m)^\s*test_caps:\s*\[([^\]]*)\]", text)
+    if tm:
+        got_test = re.findall(r"\.[A-Za-z]+", tm.group(1))
+        if got_test != want_test:
+            errors.append(f"{mf}: test_caps mismatch got={got_test} expected={want_test}")
+        if any(c in forbidden_caps for c in got_test):
+            errors.append(f"{mf}: forbidden capability in test_caps {got_test}")
+    elif want_test:
+        errors.append(f"{mf}: missing explicit test_caps: {want_test} declaration")
     if re.search(r"\ballow_ffi\b", text):
         errors.append(f"{mf}: allow_ffi is forbidden")
     if re.search(r"\.(Net|Db)\b", text):
         errors.append(f"{mf}: forbidden .Net/.Db capability reference")
-    if pkg == "norma_cli" and re.search(r'\bname:\s*"norma_eval"', text):
-        errors.append(f"{mf}: norma_cli must never depend on norma_eval")
+    if pkg == "norma_cli":
+        for block in re.findall(r"Dep\s*\{([^}]*)\}", text):
+            nm = re.search(r'\bname:\s*"([^"]+)"', block)
+            if nm and nm.group(1) == "norma_eval":
+                errors.append(f"{mf}: norma_cli must never depend on norma_eval")
+        if re.search(r'\bname:\s*"norma_eval"', text):
+            errors.append(f"{mf}: norma_cli must never depend on norma_eval")
 
 if errors:
     for e in errors:
@@ -143,9 +165,16 @@ else:
 
 for mf in sorted(Path("packages").glob("*/package.blood")):
     text = mf.read_text(encoding="utf-8")
-    for dep in re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', text):
+    for block in re.findall(r"Dep\s*\{([^}]*)\}", text):
+        nm = re.search(r'\bname:\s*"([^"]+)"', block)
+        if not nm:
+            errors.append(f"{mf}: Dep block missing name field: {block.strip()!r}")
+            continue
+        dep = nm.group(1)
         if dep not in allowed_ext and dep not in allowed_ws:
             errors.append(f"{mf}: forbidden dependency {dep!r}")
+        if mf.parent.name == "norma_cli" and dep == "norma_eval":
+            errors.append(f"{mf}: norma_cli must never depend on norma_eval")
 
 if errors:
     for e in errors:

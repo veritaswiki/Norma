@@ -22,6 +22,37 @@ priv fn store_err_to_io(err: norma_store.StoreError) -> std.sys.IoError {
     }
 }
 
+priv const SIMFS_KEPT_BLOB_BODY: str = "simfs-kept-blob-body"
+priv const FAULT_KEPT_BLOB_BODY: str = "fault-kept-blob-body"
+
+priv fn blob_id_for_text(body: str) -> str {
+    norma_core.compute_blob_id(std.bytes.of_str(body).view_of())
+}
+
+priv fn deref_blob_matches(s: norma_store.Store, blob_id: str, expected: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let dr: Result<bool, norma_store.StoreError> = try {
+        let out = s.deref(norma_store.DerefRequest { ids: [blob_id.clone()] })?
+        out.blobs.len() == 1u64 && out.blobs[0].text_utf8 == .Some(expected.clone()) && out.not_found.is_empty()
+    }
+    match dr { .Ok(v) => v, .Err(_) => false }
+}
+
+priv fn ro_pre_check_step(dir: str, kept_id: str, expected: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    provide { norma_store.ReadOnlyFs } {
+        let ro_r: Result<bool, norma_store.StoreError> = try {
+            let ro = norma_store.Store.open_ro(dir)?
+            defer norma_store.Store.close(move ro)
+            let rd = ro.doctor()
+            rd.healthy && rd.log_chain_ok && deref_blob_matches(ro, kept_id, expected)
+        }
+        match ro_r { .Ok(v) => v, .Err(_) => false }
+    }
+}
+
 priv layer NormaCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
     fn setup() fails { std.sys.IoError } {
         std.sys.Fs.make_dir_all("/sim-norma")?
@@ -34,6 +65,13 @@ priv layer NormaCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Cl
                 space: "default", slot: "guard:deploy",
                 payload: norma_core.Payload.Rule { forbid: true, rule: "no direct push", redirect: .Some("open pr"), pin: true },
                 trust: .Axiom, session: "s1", evidence: "ev:rule", now_ms: .Some(FIXED_BASE_MS + 2i64),
+            })?
+            let _ = store.claim(norma_store.ClaimRequest {
+                space: "default", slot: "svc:blob.keep",
+                payload: norma_core.Payload.Blob { blob_id: "", hint: "kept" },
+                trust: .Verified, session: "s1", evidence: "ev:blob",
+                inline_blob: .Some((norma_core.BlobKind.Text, std.bytes.of_str(SIMFS_KEPT_BLOB_BODY))),
+                now_ms: .Some(FIXED_BASE_MS + 3i64),
             })?
         } catch { e => fail store_err_to_io(e) }
     }
@@ -57,11 +95,14 @@ priv layer NormaCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Cl
     }
 
     fn verify() -> bool fails { std.sys.IoError } {
+        let kept_id = blob_id_for_text(SIMFS_KEPT_BLOB_BODY)
+        if !ro_pre_check_step("/sim-norma", kept_id, SIMFS_KEPT_BLOB_BODY) { return false }
         let res: Result<bool, norma_store.StoreError> = try {
             let store = norma_store.Store.open("/sim-norma", norma_store.StoreConfig { durability: .Full })?
             defer norma_store.Store.close(move store)
             let doc = store.doctor()
             if !doc.healthy || !doc.log_chain_ok { return false }
+            if !deref_blob_matches(store, kept_id, SIMFS_KEPT_BLOB_BODY) { return false }
             let proj = store.project(norma_store.ProjectRequest {
                 space: "default", query: "svc:api port svc:db host", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 50i64),
             })?
@@ -73,12 +114,12 @@ priv layer NormaCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Cl
     }
 }
 
-priv fn fault_step(dir: str, spec: norma_store.FaultSpec, run_compact: bool) -> bool
+priv fn fault_step(dir: str, cfg: norma_store.StoreConfig, spec: norma_store.FaultSpec, run_compact: bool) -> bool
     needs { std.sys.Fs, std.sys.Clock }
 {
     provide { norma_store.FaultFs(spec) } {
         let res: Result<bool, norma_store.StoreError> = try {
-            let s = norma_store.Store.open(dir, norma_store.StoreConfig { durability: .Full })?
+            let s = norma_store.Store.open(dir, cfg)?
             defer norma_store.Store.close(move s)
             if run_compact {
                 let _ = s.compact(false)?
@@ -91,62 +132,171 @@ priv fn fault_step(dir: str, spec: norma_store.FaultSpec, run_compact: bool) -> 
     }
 }
 
-priv fn run_fault_case(dir: str, spec: norma_store.FaultSpec, run_compact: bool) -> bool {
+priv fn run_fault_case(dir: str, cfg: norma_store.StoreConfig, spec: norma_store.FaultSpec, run_compact: bool) -> bool {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let kept_id = blob_id_for_text(FAULT_KEPT_BLOB_BODY)
         let mk_res: Result<bool, std.sys.IoError> = try {
             std.sys.Fs.make_dir_all(dir)?
             true
         }
         if mk_res is .Err(_) { return false }
         let setup_res: Result<bool, norma_store.StoreError> = try {
-            let s = norma_store.Store.open(dir, norma_store.StoreConfig { durability: .Full })?
+            let s = norma_store.Store.open(dir, cfg)?
             defer norma_store.Store.close(move s)
             let _ = s.claim(fact_req("default", "svc:f.k", "before_ok", .Verified, "s", "ev", [], FIXED_BASE_MS))?
+            let _ = s.claim(norma_store.ClaimRequest {
+                space: "default", slot: "svc:f.blob",
+                payload: norma_core.Payload.Blob { blob_id: "", hint: "kept" },
+                trust: .Verified, session: "s", evidence: "ev:b",
+                inline_blob: .Some((norma_core.BlobKind.Text, std.bytes.of_str(FAULT_KEPT_BLOB_BODY))),
+                now_ms: .Some(FIXED_BASE_MS + 1i64),
+            })?
             true
         }
         if setup_res is .Err(_) { return false }
-        let injected = fault_step(dir, spec, run_compact)
+        let injected = fault_step(dir, cfg, spec, run_compact)
         let rec_res: Result<bool, norma_store.StoreError> = try {
-            let s = norma_store.Store.open(dir, norma_store.StoreConfig { durability: .Full })?
+            let s = norma_store.Store.open(dir, cfg)?
             defer norma_store.Store.close(move s)
             let doc = s.doctor()
             let p = s.project(norma_store.ProjectRequest { space: "default", query: "svc:f k", max_tokens: 256u32, now_ms: .Some(FIXED_BASE_MS + 5i64) })?
-            doc.healthy && std.text.contains(p.full_text, "before_ok")
+            doc.healthy && doc.log_chain_ok && std.text.contains(p.full_text, "before_ok") && deref_blob_matches(s, kept_id, FAULT_KEPT_BLOB_BODY)
         }
         let recovered = match rec_res { .Ok(v) => v, .Err(_) => false }
         injected && recovered
     }
 }
 
+priv fn fault_same_handle_step(mut s: norma_store.Store, spec: norma_store.FaultSpec, run_compact: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    provide { norma_store.FaultFs(spec) } {
+        let res: Result<bool, norma_store.StoreError> = try {
+            if run_compact {
+                let _ = s.compact(false)?
+            } else {
+                let _ = s.claim(fact_req(
+                    "default", "svc:f.long",
+                    "very_long_payload_exceeding_twenty_four_bytes_for_torn_write_injection",
+                    .Verified, "s", "ev:long", [], FIXED_BASE_MS + 2i64,
+                ))?
+            }
+            false
+        }
+        match res { .Ok(v) => v, .Err(_) => true }
+    }
+}
+
+priv fn run_same_handle_fault_case(dir: str, cfg: norma_store.StoreConfig, spec: norma_store.FaultSpec, run_compact: bool) -> bool {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let kept_id = blob_id_for_text(FAULT_KEPT_BLOB_BODY)
+        let mk_res: Result<bool, std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        }
+        if mk_res is .Err(_) { return false }
+        let live_res: Result<bool, norma_store.StoreError> = try {
+            let s = norma_store.Store.open(dir, cfg)?
+            defer norma_store.Store.close(move s)
+            let _ = s.claim(fact_req("default", "svc:f.k", "before_ok", .Verified, "s", "ev", [], FIXED_BASE_MS))?
+            let _ = s.claim(norma_store.ClaimRequest {
+                space: "default", slot: "svc:f.blob",
+                payload: norma_core.Payload.Blob { blob_id: "", hint: "kept" },
+                trust: .Verified, session: "s", evidence: "ev:b",
+                inline_blob: .Some((norma_core.BlobKind.Text, std.bytes.of_str(FAULT_KEPT_BLOB_BODY))),
+                now_ms: .Some(FIXED_BASE_MS + 1i64),
+            })?
+            let injected = fault_same_handle_step(mut s, spec, run_compact)
+            if !injected { return false }
+            if !ro_pre_check_step(dir, kept_id, FAULT_KEPT_BLOB_BODY) { return false }
+            let _ = s.claim(fact_req("default", "svc:f.ok", "ok", .Verified, "s", "ev:ok", [], FIXED_BASE_MS + 3i64))?
+            true
+        }
+        if !(match live_res { .Ok(v) => v, .Err(_) => false }) { return false }
+        let reopen_res: Result<bool, norma_store.StoreError> = try {
+            let s2 = norma_store.Store.open(dir, cfg)?
+            defer norma_store.Store.close(move s2)
+            let doc = s2.doctor()
+            let p = s2.project(norma_store.ProjectRequest { space: "default", query: "svc:f k ok", max_tokens: 256u32, now_ms: .Some(FIXED_BASE_MS + 5i64) })?
+            doc.healthy
+                && doc.log_chain_ok
+                && !doc.had_torn_tail
+                && std.text.contains(p.full_text, "before_ok")
+                && std.text.contains(p.full_text, "\"ok\"")
+                && deref_blob_matches(s2, kept_id, FAULT_KEPT_BLOB_BODY)
+        }
+        match reopen_res { .Ok(v) => v, .Err(_) => false }
+    }
+}
+
+priv fn run_cfg_matrix(prefix: str, spec: norma_store.FaultSpec, run_compact: bool, same_handle: bool) -> bool {
+    let cfgs: [norma_store.StoreConfig; 4] = [
+        norma_store.StoreConfig { durability: .Full, lazy_lock: false },
+        norma_store.StoreConfig { durability: .Normal, lazy_lock: false },
+        norma_store.StoreConfig { durability: .Full, lazy_lock: true },
+        norma_store.StoreConfig { durability: .Normal, lazy_lock: true },
+    ]
+    let ok = true
+    for i in 0u64..4u64 {
+        let dir = "$prefix-$i"
+        let passed = if same_handle {
+            run_same_handle_fault_case(dir, cfgs[i], spec, run_compact)
+        } else {
+            run_fault_case(dir, cfgs[i], spec, run_compact)
+        }
+        if !passed { ok = false }
+    }
+    ok
+}
+
+priv struct FaultMatrixResult {
+    pub sync_ok: bool
+    pub rename_ok: bool
+    pub detail: str
+}
+
+priv fn run_fault_fs_matrix_detailed() -> FaultMatrixResult {
+    let sync_base_ok = run_cfg_matrix("/fault-sync", norma_store.FaultSpec { fail_sync_after: .Some(0u64) }, false, false)
+    let same_trunc_ok = run_cfg_matrix("/fault-same-trunc", norma_store.FaultSpec { truncate_write_bytes: .Some(24u64) }, false, true)
+    let same_sync_ok = run_cfg_matrix("/fault-same-sync", norma_store.FaultSpec { fail_sync_after: .Some(0u64) }, false, true)
+    let same_ctrun_ok = run_cfg_matrix("/fault-same-ctrunc", norma_store.FaultSpec { fail_truncate: true }, true, true)
+    let rename_ok = run_cfg_matrix("/fault-rename", norma_store.FaultSpec { fail_rename: true }, true, false)
+    let sync_ok = sync_base_ok && same_trunc_ok && same_sync_ok && same_ctrun_ok
+    FaultMatrixResult {
+        sync_ok: sync_ok,
+        rename_ok: rename_ok,
+        detail: "fault_sync=$sync_ok(base=$sync_base_ok,trunc=$same_trunc_ok,sync=$same_sync_ok,ctrunc=$same_ctrun_ok) fault_rename=$rename_ok",
+    }
+}
+
 priv fn run_fault_fs_matrix() -> (bool, bool) {
-    let sync_ok = run_fault_case("/fault-sync", norma_store.FaultSpec { fail_sync_after: .Some(0u64) }, false)
-    let rename_ok = run_fault_case("/fault-rename", norma_store.FaultSpec { fail_rename: true }, true)
-    (sync_ok, rename_ok)
+    let fm = run_fault_fs_matrix_detailed()
+    (fm.sync_ok, fm.rename_ok)
 }
 
 pub fn run_crash_sweep_report() -> CrashSweepReport
     needs { std.sim.Disk, std.sim.CutSweepTarget }
 {
-    let (fault_sync_ok, fault_rename_ok) = run_fault_fs_matrix()
+    let fm = run_fault_fs_matrix_detailed()
     let sweep_res: Result<std.sim.CutSweep, std.sys.IoError> = try { std.sim.sim_fs_cut_sweep()? }
     match sweep_res {
         .Ok(sw) => {
             let (bad_at, bad_before) = sw.first_bad()
-            let ok = sw.passed() && sw.baseline() && sw.edges() > 0u64 && sw.checks() > 0u64 && fault_sync_ok && fault_rename_ok
+            let ok = sw.passed() && sw.baseline() && sw.edges() > 0u64 && sw.checks() > 0u64 && fm.sync_ok && fm.rename_ok
             CrashSweepReport {
                 ok: ok, version: norma_core.NORMA_VERSION,
                 sim_edges: sw.edges(), sim_checks: sw.checks(), sim_baseline_ok: sw.baseline(), sim_passed: sw.passed(),
                 first_bad_at: bad_at, first_bad_before: bad_before,
-                fault_sync_ok: fault_sync_ok, fault_rename_ok: fault_rename_ok,
-                detail: "edges=${sw.edges()} checks=${sw.checks()} fault_sync=$fault_sync_ok fault_rename=$fault_rename_ok",
+                fault_sync_ok: fm.sync_ok, fault_rename_ok: fm.rename_ok,
+                detail: "edges=${sw.edges()} checks=${sw.checks()} ${fm.detail}",
             }
         }
         .Err(e) => CrashSweepReport {
             ok: false, version: norma_core.NORMA_VERSION,
             sim_edges: 0u64, sim_checks: 0u64, sim_baseline_ok: false, sim_passed: false,
             first_bad_at: 0u64, first_bad_before: false,
-            fault_sync_ok: fault_sync_ok, fault_rename_ok: fault_rename_ok,
-            detail: "sim_fs_cut_sweep failed: ${e.kind}",
+            fault_sync_ok: fm.sync_ok, fault_rename_ok: fm.rename_ok,
+            detail: "sim_fs_cut_sweep failed: ${e.kind} ${fm.detail}",
         }
     }
 }

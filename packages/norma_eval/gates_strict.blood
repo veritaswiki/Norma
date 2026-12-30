@@ -589,7 +589,7 @@ priv fn gate_g21(root: str, norma_bin: str) -> (bool, str) needs { std.sys.Fs, s
             } catch { std.sys.IoError { .. } => false }
         }
         let ok = v3_hdr && v3_open && zero_fail && doc_ok && swept && lazy_ok && confine_rej && oracle_rej && help_safe
-        (ok, "v3=$v3_hdr/$v3_open zero=$zero_fail orp=$doc_ok/$swept lazy=$lazy_ok confine=$confine_rej oracle=$oracle_rej help=$help_safe")
+        (ok, "v3=$v3_hdr/$v3_open zero=$zero_fail orp=$doc_ok/$swept lazy=$lazy_ok confine=$confine_rej oracle=$oracle_rej has_bin=$has_bin help=$help_safe")
     } catch { e => (false, "$e") }
 }
 

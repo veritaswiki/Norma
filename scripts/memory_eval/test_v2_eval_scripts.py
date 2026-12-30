@@ -12,11 +12,14 @@ import unittest
 
 EVAL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVAL_DIR.parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
 import conflict_evidence  # noqa: E402
 import load_probe  # noqa: E402
+from scripts.memory_eval import restart_probe  # noqa: E402
 import retrieval  # noqa: E402
 import state  # noqa: E402
 
@@ -128,6 +131,17 @@ class MemoryEvalV2ScriptsTests(unittest.TestCase):
             self.assertEqual(row["timeouts"], 0)
             self.assertGreater(row["writes"]["ok"], 0)
             self.assertGreater(row["reads"]["ok"], 0)
+
+    def test_restart_probe_smoke_v2(self) -> None:
+        binary = _resolve_norma_bin()
+        report = restart_probe.evaluate(binary, trials=2, seed=restart_probe.SEED)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["changed"], 0)
+        self.assertEqual(report["writes"], 2 * restart_probe.BATCHES * restart_probe.WRITES)
+        self.assertEqual(
+            report["comparisons"],
+            2 * restart_probe.BATCHES * len(restart_probe.QUERIES),
+        )
 
 
 if __name__ == "__main__":
