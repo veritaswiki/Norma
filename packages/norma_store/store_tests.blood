@@ -655,8 +655,11 @@ test "ImportMode VerifyOnly, DryRun, and Apply work cleanly" {
 }
 
 test "G08-scale 10k-claim project latency and RSS stay within budget" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let s = Store.open("/g08-local", StoreConfig { durability: .Bulk })?
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("norma-g08-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = std.path.join(tmp.path(), "db")
+        let s = Store.open(db, StoreConfig { durability: .Bulk })?
         defer Store.close(move s)
         for chunk in 0u64..10u64 {
             let batch: Vec<ClaimRequest> = Vec.with_capacity(1000u64)
