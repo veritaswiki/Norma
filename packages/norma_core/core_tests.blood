@@ -354,7 +354,7 @@ test "v2 Redactor 28+ canary classes, StrictReject, idempotence, and 0% benign F
 }
 
 test "v2 Concepts bilingual EN-ZH equivalence, trigrams, distractor silence, and ISO dates" {
-    assert concept_count() == 184u64
+    assert concept_count() == 199u64
     let pairs: Vec<(str, str, str)> = [
         ("gateway.timeout", "How long before the reverse proxy gives up?", "网关超时时间"),
         ("build.artifact_retention", "How long are compiled outputs kept?", "编译产物保留多久"),
@@ -394,6 +394,32 @@ test "v2 Concepts bilingual EN-ZH equivalence, trigrams, distractor silence, and
     assert parse_iso_date_ms("2026-01-01T02:00:00.250+02:00")? == parse_iso_date_ms("2026-01-01T00:00:00.250Z")?
     let bad_leap: Option<CoreError> = try { let _ = parse_iso_date_ms("2025-02-29")?; .None } catch { e => .Some(e) }
     assert bad_leap is .Some(.InvalidDate { .. })
+}
+
+test "engineering concepts keep adjacent topics and single-character CJK lookups distinct" {
+    let pairs: Vec<(str, str, u16)> = [
+        ("muted alerts", "告警静默", 96u16), ("resolver TTL", "域名存活时间", 37u16),
+        ("metric cardinality", "高基数", 185u16), ("error budget", "错误预算", 186u16),
+        ("path MTU", "最大传输单元", 187u16), ("keep-alive", "连接保活", 188u16),
+        ("dropped packets", "丢包率", 189u16), ("hydrate", "水合", 190u16),
+        ("LCP", "最大内容绘制", 191u16), ("layout shift", "布局偏移", 192u16),
+        ("tree shaking", "死代码消除", 193u16), ("CDC", "变更数据捕获", 194u16),
+        ("allowed lateness", "水位线", 195u16), ("compaction", "合并小文件", 196u16),
+        ("data provenance", "列级血缘", 197u16), ("FCP", "首次内容绘制", 198u16),
+        ("INP", "交互到下次绘制", 199u16),
+    ]
+    for pair in pairs {
+        assert extract_concepts(pair.0).contains(pair.2)
+        assert analyze_query(pair.1).concepts.contains(pair.2)
+    }
+    assert !extract_concepts("首次内容绘制").contains(191u16)
+    assert !extract_concepts("最大内容绘制").contains(198u16)
+    assert !extract_concepts("tree paint change captureless").contains(193u16)
+    assert !extract_concepts("家庭血缘关系").contains(197u16)
+    assert !extract_concepts("maximum unit").contains(187u16)
+    assert !analyze_query("小提琴").terms.contains("小")
+    assert analyze_query("小").terms.contains("小")
+    assert analyze_text("小文件").terms.contains("小")
 }
 
 test "v2 Projector KV-cache prefix hash, short-circuit, value-free conflicts, and budget ceilings" {
@@ -742,6 +768,15 @@ test "v2.1 Table-driven concepts invariants, CN fixes, OOD ontology, analyze_tex
     assert shared_del
     assert delete1_hashes("postgres").contains(std.hash.xxh64(b"postgrs", 0u64))
     assert delete1_hashes("abc").is_empty() && delete1_hashes("123456").is_empty() && delete1_hashes("中文测试").is_empty()
+}
+
+test "combined concepts keep independent schedule cues but discount broad overlaps" {
+    assert weak_query_concepts(analyze_query("运行器并发数")).contains(52u16)
+    assert !weak_query_concepts(analyze_query("批处理每天几点开始")).contains(62u16)
+    assert weak_query_concepts(analyze_query("Who signs off on production rollouts?")).contains(54u16)
+    assert weak_query_concepts(analyze_query("router")).contains(1u16)
+    assert weak_query_concepts(analyze_query("gateway")).is_empty()
+    assert !weak_query_concepts(analyze_query("downtime allowance for our SLA")).contains(186u16)
 }
 
 test "v2.1 Lazy Redactor compilation count, is_safe_handle_token, and redact_payload" {

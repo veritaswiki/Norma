@@ -788,6 +788,33 @@ test "Wave2-P1 incremental SpaceIndex mixed R/W 10k latency and exact cold front
         let cold_proj = cold.project(ProjectRequest { query: "svc:node0 port", max_tokens: 1024u32, now_ms: .Some(40_000i64) })?
         assert inc_proj.frontier_hash == cold_proj.frontier_hash
         assert inc_proj.prefix_hash == cold_proj.prefix_hash
+        assert inc_proj.hits == cold_proj.hits
+    }
+}
+
+test "replacements remove stale postings from warm lexical, concept and fuzzy ranks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/warm-postings"
+        let queries = ["queue capacity", "队列容量", "capactiy", "queu", "quartzite", "quartziteX"]
+        let warm: Vec<Vec<QueryHit>> = []
+        {
+            let s = Store.open(dir, StoreConfig { durability: .Bulk })?
+            defer Store.close(move s)
+            for i in 0u64..12u64 { let _ = s.claim(fact_req("other$i.note", "item$i"))? }
+            let first = s.claim(fact_req("queue.capacity", "quartzite"))?
+            let _ = s.project(ProjectRequest { query: "queue capacity" })?
+            let update = fact_req("queue.capacity", "hundred")
+            update.causes = [first.claim.id.clone()]
+            let _ = s.claim(update)?
+            for q in queries { let projected = s.project(ProjectRequest { query: q.clone() })?; warm.push(move projected.hits) }
+            assert !warm[0].is_empty() && !warm[1].is_empty() && warm[4].is_empty()
+        }
+        let cold = Store.open_ro(dir)?
+        defer Store.close(move cold)
+        for i in 0u64..queries.len() {
+            let rebuilt = cold.project(ProjectRequest { query: queries[i].clone() })?
+            assert warm[i] == rebuilt.hits
+        }
     }
 }
 

@@ -439,7 +439,6 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
         else if claim.trust == .Hypothesis {
             cs.counts.tentative += 1u64
             let did = index_single_doc(mut cs.index, claim, new_cidx, true, false); cs.index.pending_truth_ids.push(did)
-            add_incremental_edges_for_doc(mut cs.index, did, claim, s.claims.view_of(), s.claim_id_first, s.claim_id_dups)
         } else if is_claim_drifted_local(claim, cs.built_now_ms, false, Map.new()) {
             cs.counts.drifted += 1u64; cs.index.drifted_indices.push(new_cidx)
             if claim.scope.specificity() == 0u8 { xor_frontier_item(mut cs.index.global_frontier_xor, "D", claim.slot, claim.scope, claim.id) }
@@ -448,7 +447,6 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
             cs.counts.active += 1u64
             let did = index_single_doc(mut cs.index, claim, new_cidx, false, false); cs.index.pending_truth_ids.push(did)
             if !is_claim_set_fact(claim) { add_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope, .Active) }
-            add_incremental_edges_for_doc(mut cs.index, did, claim, s.claims.view_of(), s.claim_id_first, s.claim_id_dups)
         }
     } else {
         if cs.check_files { return false }
@@ -463,6 +461,7 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
                 let od = cs.index.docs[odid.to_u64()]; cs.index.docs[odid.to_u64()].alive = false
                 cs.index.alive_docs = sub_sat(cs.index.alive_docs, 1u64); cs.index.total_terms_sum = sub_sat(cs.index.total_terms_sum, od.term_count.to_u64()); cs.index.tombstones += 1u64
                 let oc = s.claims[od.claim_idx.to_u64()]
+                let _ = update_doc_postings(mut cs.index, oc, od.doc_id, false)
                 if !od.is_tentative && oc.scope.specificity() == 0u8 { xor_frontier_item(mut cs.index.global_frontier_xor, "A", oc.slot, oc.scope, oc.id) }
             }
         }
@@ -493,14 +492,12 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
                         if claim_idx_of(s, tc.id) is .Some(ci) {
                             let did = index_single_doc(mut cs.index, tc, ci.to_u32(), false, post_fl.corroborated_ids.contains_str(tc.id))
                             cs.index.pending_truth_ids.push(did)
-                            add_incremental_edges_for_doc(mut cs.index, did, tc, s.claims.view_of(), s.claim_id_first, s.claim_id_dups)
                         }
                     }
                 }
                 .Tentative { tips } => for tc in tips {
                     if claim_idx_of(s, tc.id) is .Some(ci) {
                         let did = index_single_doc(mut cs.index, tc, ci.to_u32(), true, false); cs.index.pending_truth_ids.push(did)
-                        add_incremental_edges_for_doc(mut cs.index, did, tc, s.claims.view_of(), s.claim_id_first, s.claim_id_dups)
                     }
                 }
                 .Contested { conflict_id, tips } => if !tips.is_empty() {
@@ -509,6 +506,7 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
                     if !tids.is_empty() {
                         if claim.scope.specificity() == 0u8 { xor_frontier_item(mut cs.index.global_frontier_xor, "C", claim.slot, claim.scope, conflict_id) }
                         cs.index.contested.push(make_contested_entry(conflict_id.clone(), claim.slot.clone(), claim.scope, move tids))
+                        sort_contested(mut cs.index.contested)
                         add_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope, .Contested)
                     }
                 }

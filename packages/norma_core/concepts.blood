@@ -1,6 +1,6 @@
 namespace norma_core
 
-pub const CONCEPT_SYNSET_COUNT: u64 = 184u64
+pub const CONCEPT_SYNSET_COUNT: u64 = 199u64
 
 @derive(Eq)
 pub struct TextAnalysis {
@@ -161,7 +161,8 @@ priv fn stem_en(tok: str) -> str {
         "kept" => return "keep", "sent" => return "send", "thrown" | "threw" => return "throw",
         "ran" => return "run", "gave" | "given" => return "give", "goes" | "went" => return "go",
         "built" => return "build", "written" | "wrote" => return "write", "broken" | "broke" => return "break",
-        "frozen" => return "freeze", "lost" => return "lose", "paid" => return "pay", _ => {}
+        "frozen" => return "freeze", "lost" => return "lose", "paid" => return "pay",
+        "rolled" | "rolling" => return "roll", "rebuilt" => return "rebuild", _ => {}
     }
     if n >= 5u64 && tok.ends_with("ies") { let out = tok[0..(n - 3u64)].clone(); out.push("y"); return out }
     if n >= 6u64 && tok.ends_with("ing") {
@@ -179,10 +180,103 @@ priv fn stem_en(tok: str) -> str {
     tok.clone()
 }
 
+// Specific engineering concepts complement broad families such as metrics,
+// connections and browser rendering. Generic words like "loss", "tree",
+// "paint" or "capture" must never activate an entire specialty on their own.
+priv fn lookup_domain_term(w: str, mut out: Vec<u16>) {
+    let id: u16 = match w {
+        "front door" | "edge proxy" => 1u16
+        "router" => 5u16
+        "alternate route" | "alternate path" | "secondary path" | "backup route" => { out.push(18u16); 5u16 }
+        "search catalog" | "search catalogue" | "reindex" | "reindexing" => 31u16
+        "data store" | "datastore" => 26u16
+        "background job" | "background process" | "job runner" => 52u16
+        "scheduled" | "scheduler" | "scheduling" => 62u16
+        "muted" | "silenced" | "silencing" => 96u16
+        "responsible" | "ownership" => 121u16
+        "cardinality" | "distinct labels" | "label combinations" => 185u16
+        "error budget" | "downtime allowance" | "errorbudget" => 186u16
+        "mtu" | "pmtu" | "transmission unit" => 187u16
+        "keepalive" | "keep alive" | "idle probes" => 188u16
+        "packetloss" | "packet loss" | "packet drops" => 189u16
+        "hydrate" | "hydration" | "rehydrate" | "rehydration" => 190u16
+        "lcp" | "largest contentful" => 191u16
+        "cls" | "layout shift" => 192u16
+        "treeshaking" | "tree shaking" | "dead code" | "unused exports" => 193u16
+        "cdc" | "change capture" | "debezium" => 194u16
+        "watermark" | "allowed lateness" | "lateness allowance" => 195u16
+        "compaction" | "file consolidation" | "small files" => 196u16
+        "lineage" | "data provenance" | "column provenance" => 197u16
+        "fcp" | "first contentful" => 198u16
+        "inp" | "interaction latency" => 199u16
+        _ => return
+    }
+    out.push(id)
+}
+
+// Match complete phrases, including those longer than the 1..3 scalar
+// lexical grams. Scan once per phrase, only for inputs containing CJK.
+priv const DOMAIN_CJK: [(str, u16); 39] = [
+    ("路由器", 1u16), ("备选路径", 18u16), ("备用路由", 18u16),
+    ("图像", 60u16), ("图片", 60u16), ("后台进程", 52u16), ("后台任务", 52u16),
+    ("生存时间", 37u16), ("存活时间", 37u16), ("生存期", 37u16),
+    ("静默", 96u16), ("静音", 96u16), ("告警抑制", 96u16),
+    ("标签基数", 185u16), ("高基数", 185u16), ("标签组合", 185u16),
+    ("错误预算", 186u16), ("容错预算", 186u16), ("最大传输单元", 187u16),
+    ("保活", 188u16), ("保持活动", 188u16), ("丢包", 189u16),
+    ("水合", 190u16), ("最大内容绘制", 191u16),
+    ("布局偏移", 192u16), ("摇树优化", 193u16),
+    ("未使用代码", 193u16), ("死代码消除", 193u16), ("变更数据捕获", 194u16),
+    ("数据变更捕获", 194u16), ("水位线", 195u16), ("允许迟到", 195u16),
+    ("小文件合并", 196u16), ("合并小文件", 196u16), ("数据溯源", 197u16),
+    ("流处理", 46u16), ("检查点", 143u16),
+    ("首次内容绘制", 198u16), ("交互到下次绘制", 199u16),
+]
+
+// These broad families conflate different subjects (worker and runner,
+// router and gateway) or senses (sign in and sign off). A single shared
+// family is weak evidence when both sides specify additional concepts.
+priv fn is_broad_concept(id: u16) -> bool {
+    match id {
+        1u16 | 2u16 | 27u16 | 29u16 | 36u16 | 37u16 | 38u16 | 43u16
+        | 52u16 | 54u16 | 57u16 | 62u16 | 84u16 | 101u16 | 116u16 => true
+        _ => false
+    }
+}
+
+// A query may name a broad family more than once. Independent aliases
+// such as 每天 and 几点 corroborate a schedule. Nested grams (运行 and
+// 运行器), stems and repeated words should only count once.
+pub fn weak_query_concepts(analysis: TextAnalysis) -> Vec<u16> {
+    let weak: Vec<u16> = []
+    if analysis.concepts.len() < 2u64 { return weak }
+    for id in analysis.concepts { if is_broad_concept(id) { weak.push(id) } }
+    if weak.is_empty() { return weak }
+    // Only reinforce an interpretation shared by all recognized terms.
+    // "Production rollouts" still needs the approval cue in "sign off".
+    let first = ""; let independent = false
+    let common: Vec<u16> = []; let ids: Vec<u16> = []
+    for term in analysis.terms {
+        ids.clear(); lookup_concept_table(CONCEPT_KEYS, CONCEPT_VALS, term, mut ids)
+        if ids.is_empty() { continue }
+        if first.is_empty() { first = term.clone(); common = ids.clone(); continue }
+        if !std.text.contains(first, term) && !std.text.contains(term, first) { independent = true }
+        let shared: Vec<u16> = []
+        for id in common { if ids.contains(id) { shared.push(id) } }
+        if shared.is_empty() { return weak }
+        common = move shared
+    }
+    if !independent { return weak }
+    let out: Vec<u16> = []
+    for id in weak { if !common.contains(id) { out.push(id) } }
+    out
+}
+
 priv fn push_tok_and_concept(mut terms: Vec<str>, mut seen: Set<str>, mut concepts: Vec<u16>, tok: str) {
     if tok.is_empty() { return }
     if seen.insert(tok.clone()) {
         lookup_concept_table(CONCEPT_KEYS, CONCEPT_VALS, tok, mut concepts)
+        lookup_domain_term(tok, mut concepts)
         terms.push(tok.clone())
     }
     let st = stem_en(tok)
@@ -193,7 +287,9 @@ priv fn push_tok_and_concept(mut terms: Vec<str>, mut seen: Set<str>, mut concep
 }
 
 priv fn lookup_en_bigram(prev: str, cur: str, mut concepts: Vec<u16>) {
-    lookup_concept_table(BIGRAM_KEYS, BIGRAM_VALS, "$prev $cur", mut concepts)
+    let pair = "$prev $cur"
+    lookup_concept_table(BIGRAM_KEYS, BIGRAM_VALS, pair, mut concepts)
+    lookup_domain_term(pair, mut concepts)
     let cs = stem_en(cur)
     if cs != cur { lookup_concept_table(BIGRAM_KEYS, BIGRAM_VALS, "$prev $cs", mut concepts) }
     let ps = stem_en(prev)
@@ -235,13 +331,17 @@ priv fn hash_cjk_gram(a: u32, b: u32, c: u32) -> u32 {
 }
 
 priv fn flush_cjk_all(
-    mut cjk: Vec<std.text.Char>,
+    mut cjk: Vec<std.text.Char>, query: bool,
     mut terms: Vec<str>, mut seen: Set<str>, mut concepts: Vec<u16>, mut trigrams: Vec<u32>,
 ) {
     let n = cjk.len()
     for i in 0u64..n {
-        let b1 = std.text.Builder.with_capacity(4u64); b1.push_char(cjk[i]); let u = b1.finish()
-        if seen.insert(u.clone()) { lookup_concept_table(CONCEPT_KEYS, CONCEPT_VALS, u, mut concepts); terms.push(move u) }
+        // Index single characters for explicit one-character lookups. In a
+        // longer query a single shared character is too weak to retrieve.
+        if !query || n == 1u64 {
+            let b1 = std.text.Builder.with_capacity(4u64); b1.push_char(cjk[i]); let u = b1.finish()
+            if seen.insert(u.clone()) { lookup_concept_table(CONCEPT_KEYS, CONCEPT_VALS, u, mut concepts); terms.push(move u) }
+        }
         if i + 1u64 < n {
             trigrams.push(hash_cjk_gram(cjk[i], cjk[i + 1u64], 0u32))
             let b2 = std.text.Builder.with_capacity(8u64); b2.push_char(cjk[i]); b2.push_char(cjk[i + 1u64]); let s = b2.finish()
@@ -256,15 +356,15 @@ priv fn flush_cjk_all(
     cjk.clear()
 }
 
-pub fn analyze_text(text: str) -> TextAnalysis {
+priv fn analyze(text: str, query: bool) -> TextAnalysis {
     let terms: Vec<str> = []; let seen: Set<str> = Set.new()
     let concepts: Vec<u16> = []; let trigrams: Vec<u32> = []
     let bs = std.bytes.of_str(text); let i: u64 = 0u64
-    let cjk: Vec<std.text.Char> = []; let prev_word = ""
+    let cjk: Vec<std.text.Char> = []; let prev_word = ""; let has_cjk = false
     while i < bs.len() {
         let b = bs[i]
         if b < 0x80u8 {
-            if !cjk.is_empty() { flush_cjk_all(mut cjk, mut terms, mut seen, mut concepts, mut trigrams) }
+            if !cjk.is_empty() { flush_cjk_all(mut cjk, query, mut terms, mut seen, mut concepts, mut trigrams) }
             if std.text.is_ascii_alnum(b) {
                 let lo = i
                 while i < bs.len() && std.text.is_ascii_alnum(bs[i]) { i += 1u64 }
@@ -273,15 +373,35 @@ pub fn analyze_text(text: str) -> TextAnalysis {
         } else {
             let dec = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => { i += 1u64; continue } }
             i += dec.len
-            if is_cjk_scalar(dec.c) { prev_word = ""; cjk.push(dec.c) }
-            else if !cjk.is_empty() { flush_cjk_all(mut cjk, mut terms, mut seen, mut concepts, mut trigrams) }
+            if is_cjk_scalar(dec.c) { has_cjk = true; prev_word = ""; cjk.push(dec.c) }
+            else if !cjk.is_empty() { flush_cjk_all(mut cjk, query, mut terms, mut seen, mut concepts, mut trigrams) }
         }
     }
-    if !cjk.is_empty() { flush_cjk_all(mut cjk, mut terms, mut seen, mut concepts, mut trigrams) }
+    if !cjk.is_empty() { flush_cjk_all(mut cjk, query, mut terms, mut seen, mut concepts, mut trigrams) }
+    if has_cjk {
+        for pair in DOMAIN_CJK { if std.text.contains(text, pair.0) { concepts.push(pair.1) } }
+        if seen.contains_str("血缘") && (seen.contains_str("数据") || seen.contains_str("列级") || seen.contains_str("表级")) {
+            concepts.push(93u16); concepts.push(197u16)
+        }
+    }
+    if (seen.contains_str("picture") || seen.contains_str("image") || seen.contains_str("photo"))
+        && (seen.contains_str("shrink") || seen.contains_str("compress") || (seen.contains_str("reduce") && seen.contains_str("size"))) {
+        concepts.push(60u16); concepts.push(22u16)
+    }
+    if seen.contains_str("background") && (seen.contains_str("job") || seen.contains_str("process")) && (seen.contains_str("when") || seen.contains_str("periodic")) { concepts.push(62u16) }
+    if seen.contains_str("wait") && seen.contains_str("line") { concepts.push(46u16) }
+    if seen.contains_str("rebuild") && (seen.contains_str("index") || seen.contains_str("catalog") || seen.contains_str("catalogue")) { concepts.push(37u16) }
+    if seen.contains_str("idle") && (seen.contains_str("probe") || seen.contains_str("prob")) && seen.contains_str("connection") { concepts.push(188u16) }
+    if (seen.contains_str("packet") || seen.contains_str("datagram")) && (seen.contains_str("loss") || seen.contains_str("drop")) { concepts.push(189u16) }
+    if seen.contains_str("interactive") && (seen.contains_str("markup") || seen.contains_str("ssr")) { concepts.push(190u16) }
+    if (seen.contains_str("capture") || seen.contains_str("captur")) && seen.contains_str("change") { concepts.push(194u16) }
     concepts.sort(); concepts.dedup()
     trigrams.sort(); trigrams.dedup()
     TextAnalysis { terms: move terms, concepts: move concepts, trigrams: move trigrams }
 }
+
+pub fn analyze_text(text: str) -> TextAnalysis { analyze(text, false) }
+pub fn analyze_query(text: str) -> TextAnalysis { analyze(text, true) }
 
 pub fn tokenize_terms(text: str) -> Vec<str> { analyze_text(text).terms }
 pub fn extract_concepts(text: str) -> Vec<u16> { analyze_text(text).concepts }
