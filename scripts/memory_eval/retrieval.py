@@ -11,7 +11,12 @@ import subprocess
 import tempfile
 import time
 
-from scoring import digest, require
+if __package__:
+    from .eval_mcp_tool_calling import McpStdioClient, sanitized_env, validate_binary
+    from .scoring import digest, require
+else:
+    from eval_mcp_tool_calling import McpStdioClient, sanitized_env, validate_binary
+    from scoring import digest, require
 
 S_HASH = 'd6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442'
 BUDGETS = (256, 512, 1200)
@@ -107,6 +112,92 @@ def invoke(binary, home, *args):
     return json.loads(proc.stdout)
 
 
+def use_v2(binary, home):
+    version = validate_binary(binary, sanitized_env(home), 10)
+    require(version.startswith(('norma 0.4.', 'norma 2.')), 'unsupported benchmark protocol')
+    return version.startswith('norma 2.')
+
+
+def text_parts(text, limit):
+    """Keep the rendered fact within v2's 320-byte limit, without splitting UTF-8."""
+    require(limit >= 4, 'timestamp too long')
+    raw = text.encode()
+    start = 0
+    while start < len(raw):
+        end = min(start + limit, len(raw))
+        if end < len(raw):
+            while raw[end] & 0xc0 == 0x80:
+                end -= 1
+            boundary = raw.rfind(b' ', start + limit // 2, end)
+            if boundary >= 0:
+                end = boundary + 1
+        yield raw[start:end].decode()
+        start = end
+
+
+class V2Index:
+    """Index only blinded transcript turns. Keep labels outside the store."""
+
+    def __init__(self, binary, home, records):
+        self.binary, self.home = binary, home
+        self.turns, self.cut = 0, 0
+        self.origins = {}
+        require(len({r[0] for r in records}) == len(records), 'duplicate session handle')
+        with McpStdioClient(binary, home + '/db', sanitized_env(home), 90) as client:
+            for source, (sid, stamp, messages) in enumerate(records):
+                require(re.fullmatch(r's[0-9a-f]{10}', sid), 'expected a blinded session handle')
+                for turn, (role, text) in enumerate(messages):
+                    require(role in ('user', 'assistant') and text.strip(), 'empty or invalid turn')
+                    prefix = f'{stamp} {role} '.lstrip()
+                    for part, body in enumerate(text_parts(text, 320 - len(prefix.encode()))):
+                        slot = f'{sid}.t{turn}.p{part}'
+                        ok, result, _ = client.call_tool('mem_claim', {
+                            'space': 'bench', 'session': sid, 'slot': slot, 'value': prefix + body,
+                            'trust': 'verified', 'evidence': 'transcript',
+                        })
+                        require(ok, 'transcript write failed')
+                        claim = result['claim']
+                        require(claim['id'] not in self.origins and claim['slot'] == slot, 'duplicate or altered slot')
+                        require('fact' in claim['payload'], 'unexpected blob offload')
+                        self.origins[claim['id']] = (source, slot)
+                        self.cut = max(self.cut, claim['created_ms'])
+                    self.turns += 1
+
+    def project(self, query, budget, limit):
+        # Input preparation already removed future sessions. Use the end of the
+        # local replay so that an ISO date in the question cannot hide the log.
+        # CLI JSON retains the entire ranking independently of MCP reply caps.
+        frame = invoke(self.binary, self.home, 'project', '--space', 'bench', '--query', query,
+                       '--as-of-ms', str(self.cut), '--limit', str(limit), '--max-tokens', str(budget), '--json')
+        require(frame['tokens_used'] <= budget and len(frame['hits']) <= limit, 'project budget exceeded')
+        ranks, delta, visible = [], set(), set()
+        delta_lines = set(frame['delta_block'].split('\n'))
+        lines = set(frame['full_text'].split('\n'))
+        for hit in frame['hits']:
+            claim = hit['claim']
+            source, slot = self.origins[claim['id']]
+            require(claim['slot'] == slot, 'mismatched hit')
+            ranks.append(source)
+            if hit['line'] in lines:
+                visible.add(source)
+                if hit['line'] in delta_lines:
+                    delta.add(source)
+        sample = {'origins': sorted(delta), 'ranked_visible': sorted(visible),
+                  'estimate': frame['tokens_used'], 'bytes': len(frame['full_text'].encode())}
+        return list(dict.fromkeys(ranks))[:10], len(ranks), sample
+
+    def retrieve(self, query):
+        compiled = {}
+        for budget in BUDGETS:
+            rank, count, compiled[budget] = self.project(query, budget, 256)
+            if budget == BUDGETS[0]:
+                ranking, hits = rank, count
+            else:
+                require((ranking, hits) == (rank, count), 'ranking depends on render budget')
+        return {'rank': ranking, 'unmapped': 0, 'hits': hits, 'turns': self.turns,
+                'parts': len(self.origins), 'compiled': compiled, 'protocol': 'v2-transcript'}
+
+
 def index(binary, home, records):
     src = Path(home) / 'messages.jsonl'
     n = 0
@@ -126,6 +217,8 @@ def index(binary, home, records):
 def retrieve(binary, query, records):
     ids = {sid: i for i, (sid, _, _) in enumerate(records)}
     with tempfile.TemporaryDirectory() as home:
+        if use_v2(binary, home):
+            return V2Index(binary, home, records).retrieve(query)
         n = index(binary, home, records)
         hits = invoke(binary, home, 'recall', '--query', query, '--space', 'bench', '--limit', '256', '--json')['hits']
         ranks = []
@@ -178,9 +271,10 @@ def run(binary, inputs, output, indices, workers):
         errors = 0
         for n, row in enumerate(pool.map(predict, jobs), 1):
             print(json.dumps(row), file=file, flush=True)
-            errors += bool(row['errors'])
+            errors += any(e != 'no_visible_history' for e in row['errors'])
             if n % 25 == 0 or n == len(jobs):
                 print(n, 'processed', errors, 'errors', round(time.monotonic() - start, 1), flush=True)
+        require(errors == 0, 'retrieval errors in predictions')
 
 
 if __name__ == '__main__':

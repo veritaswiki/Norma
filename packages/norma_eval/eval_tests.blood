@@ -41,6 +41,18 @@ priv fn gen_ascii_str(mut random: std.Tape, max_len: u64) -> str {
     std.text.from_utf8_lossy(b.into_vec())
 }
 
+test "G08 enforces exact latency limits and requires measured RSS" {
+    let max_rss = 32u64 * 1024u64 * 1024u64
+    assert g08_measurements(5_000_000u64, 2_000_000u64, 5_000_000u64, .Some(max_rss)).0
+    assert !g08_measurements(5_000_001u64, 1u64, 1u64, .Some(max_rss)).0
+    assert !g08_measurements(1u64, 2_000_001u64, 1u64, .Some(max_rss)).0
+    assert !g08_measurements(1u64, 1u64, 5_000_001u64, .Some(max_rss)).0
+    assert !g08_measurements(1u64, 1u64, 1u64, .Some(max_rss + 1u64)).0
+    assert !g08_measurements(1u64, 1u64, 1u64, .None).0
+    assert !g08_measurements(1u64, 1u64, 1u64, .Some(0u64)).0
+    assert std.text.contains(g08_measurements(1u64, 500u64, 1u64, .Some(max_rss)).1, "deref_p99=0.5us")
+}
+
 test "v2 eval scorecard and truth decay JSON roundtrip" {
     let card = EvalScorecard {
         ok: true,

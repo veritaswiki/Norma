@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -93,9 +94,12 @@ def is_flat_schema(node: object) -> bool:
 class McpStdioClient:
     """Minimal line-delimited JSON-RPC 2.0 client over Norma v2 MCP stdio."""
 
-    def __init__(self, binary: str, data_dir: str, env: dict[str, str], timeout: float) -> None:
+    def __init__(
+        self, binary: str, data_dir: str, env: dict[str, str], timeout: float, *, read_only: bool = False
+    ) -> None:
         self.binary = binary
         self.data_dir = data_dir
+        self.read_only = read_only
         self.env = env
         self.timeout = timeout
         self.proc: subprocess.Popen[str] | None = None
@@ -103,9 +107,12 @@ class McpStdioClient:
         self.lines: queue.Queue[str | None] = queue.Queue()
 
     def __enter__(self) -> McpStdioClient:
+        command = [self.binary, "--data-dir", self.data_dir, "mcp"]
+        if self.read_only:
+            command.append("--read-only")
         try:
             self.proc = subprocess.Popen(
-                [self.binary, "--data-dir", self.data_dir, "mcp"],
+                command,
                 env=self.env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -115,7 +122,8 @@ class McpStdioClient:
             )
         except OSError as exc:
             raise EvalError("mcp_spawn_failed") from exc
-        threading.Thread(target=self._reader, daemon=True).start()
+        self.reader = threading.Thread(target=self._reader, daemon=True)
+        self.reader.start()
         try:
             self.rpc(
                 "initialize",
@@ -134,8 +142,9 @@ class McpStdioClient:
     def _reader(self) -> None:
         assert self.proc is not None and self.proc.stdout is not None
         try:
-            for line in self.proc.stdout:
-                self.lines.put(line)
+            with self.proc.stdout as stream:
+                for line in stream:
+                    self.lines.put(line)
         except Exception:
             pass
         finally:
@@ -228,6 +237,11 @@ class McpStdioClient:
                 self.proc.wait(timeout=5)
             except Exception:
                 pass
+        if self.proc is not None:
+            if self.proc.stdin is not None:
+                with suppress(OSError):
+                    self.proc.stdin.close()
+            self.reader.join(timeout=self.timeout)
 
     def close(self) -> None:
         if self.proc is None:
@@ -242,6 +256,7 @@ class McpStdioClient:
         except subprocess.TimeoutExpired as exc:
             self.abort()
             raise EvalError("mcp_close_timeout") from exc
+        self.reader.join(timeout=self.timeout)
         if rc != 0:
             raise EvalError("mcp_exit_nonzero")
 

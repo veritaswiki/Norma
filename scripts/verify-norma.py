@@ -65,8 +65,9 @@ def check_mcp_docs_subset(repo_root: Path) -> tuple[bool, str]:
             False,
             f"unknown MCP tool(s) in docs/mcp.md not exported by v2_server.blood: {', '.join(unknown)}",
         )
-    if not documented:
-        return False, "docs/mcp.md documents zero MCP tools"
+    missing = sorted(exported - documented)
+    if missing:
+        return False, f"missing exported MCP tool(s) in docs/mcp.md: {', '.join(missing)}"
     return True, f"ok=True, documented={len(documented)}, exported={len(exported)}"
 
 
@@ -146,12 +147,18 @@ def build_plan(
                 CheckSpec(
                     "blood-build-norma",
                     "l2",
-                    [*blood_cmd, "build", "--release", "norma_cli.main", "-o", norma_bin],
+                    [*blood_cmd, "build", "--frozen", "--release", "norma_cli.main", "-o", norma_bin],
                 ),
                 CheckSpec(
                     "blood-build-eval",
                     "l2",
-                    [*blood_cmd, "build", "--release", "norma_eval.main", "-o", eval_bin],
+                    [*blood_cmd, "build", "--frozen", "--release", "norma_eval.main", "-o", eval_bin],
+                ),
+                CheckSpec(
+                    "client-consistency",
+                    "l2",
+                    [sys.executable, "-B", "-m", "unittest", "-v", "scripts/test_client_consistency.py"],
+                    needs_norma_bin=True,
                 ),
                 CheckSpec(
                     "eval-truth-decay",
@@ -181,6 +188,27 @@ def build_plan(
                     needs_norma_bin=True,
                 ),
                 CheckSpec(
+                    "session-retrieval",
+                    "l2",
+                    [sys.executable, "-B", "-m", "unittest", "-v", "scripts/memory_eval/test_retrieval.py"],
+                    needs_norma_bin=True,
+                ),
+                CheckSpec(
+                    "state-reopen",
+                    "l2",
+                    [sys.executable, "-B", "scripts/memory_eval/state.py", norma_bin, "--check"],
+                    needs_norma_bin=True,
+                ),
+                CheckSpec(
+                    "domain-recall",
+                    "l2",
+                    [
+                        sys.executable, "-B", "-m", "scripts.memory_eval.domain_recall",
+                        "--bin", norma_bin, "--check", "--json",
+                    ],
+                    needs_norma_bin=True,
+                ),
+                CheckSpec(
                     "mcp-tool-calling-unit",
                     "l2",
                     [
@@ -199,7 +227,11 @@ def build_plan(
                     "blood-test-release-seeds",
                     "l3",
                     [*blood_cmd, "test", "--release", "--seeds", "0:32"],
-                    needs_norma_bin=True,
+                ),
+                CheckSpec(
+                    "blood-test-release-eval",
+                    "l3",
+                    [*blood_cmd, "test", "--release", "packages/norma_eval"],
                 ),
                 CheckSpec(
                     "eval-gates-g11-g21",
@@ -249,7 +281,8 @@ def summarize_output(stdout: str, stderr: str) -> str:
             parsed = json.loads(stripped)
             if isinstance(parsed, dict):
                 parts: list[str] = []
-                for key in ("ok", "passed", "all_passed", "version", "passed_count", "total_count", "sim_edges", "sim_checks"):
+                for key in ("ok", "passed", "all_passed", "version", "passed_count", "total_count",
+                            "sim_edges", "sim_checks", "rows", "changed", "unsafe_values"):
                     if key in parsed:
                         parts.append(f"{key}={parsed[key]}")
                 if "errors" in parsed and isinstance(parsed["errors"], list):
@@ -295,6 +328,7 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     results: list[dict[str, object]] = []
     overall_ok = True
+    failed_builds: set[str] = set()
 
     for spec in plan:
         env = env_base.copy()
@@ -302,7 +336,16 @@ def main(argv: list[str] | None = None) -> int:
             env["NORMA_BIN"] = norma_bin
 
         step_start = time.monotonic()
-        if spec.fn is not None:
+        # With --keep-going, a failed compiler may leave last run's executable
+        # in target/. Never use those bytes as evidence about this revision.
+        blocked = (
+            (spec.needs_norma_bin and "blood-build-norma" in failed_builds)
+            or (spec.name.startswith("eval-") and "blood-build-eval" in failed_builds)
+        )
+        if blocked:
+            rc = None
+            stdout, stderr = "", "blocked by a failed release build"
+        elif spec.fn is not None:
             fn_ok, detail = spec.fn(REPO_ROOT)
             rc = 0 if fn_ok else 1
             stdout, stderr = (detail, "") if fn_ok else ("", detail)
@@ -346,6 +389,10 @@ def main(argv: list[str] | None = None) -> int:
         }
         if not ok:
             overall_ok = False
+            if spec.name.startswith("blood-build-"):
+                failed_builds.add(spec.name)
+            if blocked:
+                entry["blocked"] = True
             tail_lines = stdout.splitlines()[-20:] + stderr.splitlines()[-20:]
             if lint_error is not None:
                 tail_lines.append(f"[LINT FAIL] {lint_error}")

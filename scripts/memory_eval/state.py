@@ -1,15 +1,22 @@
+"""Run the frozen state fixtures against the four-tool v2 stdio protocol."""
+
 import argparse
 import collections
+import hashlib
 import json
 import os
 from pathlib import Path
 import random
 import re
-import runpy
 import sqlite3
 import tempfile
 
-from scoring import digest, grade, require
+if __package__:
+    from .eval_mcp_tool_calling import McpStdioClient, sanitized_env, validate_binary
+    from .scoring import digest, grade, require
+else:
+    from eval_mcp_tool_calling import McpStdioClient, sanitized_env, validate_binary
+    from scoring import digest, grade, require
 
 FIELDS = [
     ('artifact', 'retention', 'How long are build outputs kept?', '构建产物保留多久'),
@@ -36,6 +43,31 @@ FIELDS = [
 FAMILIES = ('stable', 'replace', 'fork', 'resolved', 'missing', 'shadow')
 MODES = ('exact', 'paraphrase', 'zh')
 ARMS = ('rules', 'latest', 'causal', 'default', 'report')
+
+
+# These alternate phrasings do not affect the frozen 360-task score.
+CONTROLS = [
+    ('gateway.timeout', '代理的最长等待时限', 'When do we abandon a request at ingress?'),
+    ('session.expiry', '登录有效期', 'When does the login lease expire?'),
+    ('index.refresh', '检索缓存多久更新', 'How frequently do we re-index our catalog?'),
+    ('runner.concurrency', '执行器一次能跑多少作业', 'How many CI tasks can we run in parallel?'),
+    ('worker.schedule', '批处理每天几点开始', 'When do nightly jobs kick off?'),
+    ('release.owner', '谁负责上线', 'Who is the release lead?'),
+    ('deploy.approval', '投产前谁审核', 'What is the deployment review gate?'),
+    ('log.rotation', '如何切割日志', 'When do we rotate diagnostic output?'),
+    ('replica.region', '从库部署区域', 'Location of the read-only follower'),
+    ('database.backup', '数据库恢复快照', 'Where are our DB recovery dumps?'),
+    ('queue.capacity', '消息队列的上限', 'Does the broker enforce a message limit?'),
+    ('router.fallback', '路由降级策略', 'Fallback route for the reverse proxy'),
+    ('image.compression', '图像压缩方式', 'How are photos compressed?'),
+    ('storage.quota', '磁盘限额', 'How much space may we use on disk?'),
+    ('mail.delivery', '通知发送渠道', 'How are emails relayed?'),
+    ('metrics.sampling', '遥测采样周期', 'At what rate is telemetry collected?'),
+    ('trace.format', '链路追踪格式', 'Which format is used for tracing?'),
+    ('payments.retry', '扣款失败如何重试', 'How are failed invoice payments repeated?'),
+    ('cache.eviction', '缓存淘汰策略', 'How do we evict hot data?'),
+    ('artifact.retention', '编译包留存时间', 'How long is the package archive kept?'),
+]
 
 
 def fixtures():
@@ -93,51 +125,67 @@ def baseline(arm, db, rules, query):
     return ('use' if values else 'unknown'), values
 
 
-def write_events(api, session, space, stream):
+def call(session, name, **args):
+    ok, data, error = session.call_tool(name, args)
+    require(ok, f'{name} failed: {error}')
+    return data
+
+
+def write_events(session, space, stream):
     last = {}
     for s, k, v, scope, rel in stream:
         extra = {'repo': scope} if scope else {}
         if rel == 'resolve':
-            extra['read_cut_seq'] = session.call('mem_status', space_id=space)['head_seq']
+            extra['read_cut_seq'] = call(session, 'mem_inspect', space=space)['head_seq']
         if rel == 'replace':
-            extra['supersedes_id'] = last[(s, k)]
-        last[(s, k)] = api['mem_assert'](session, space, s, k, v, extra)
+            extra['causes'] = [last[(s, k)]]
+        result = call(session, 'mem_claim', space=space, slot=f'{s}.{k}', value=v,
+                      trust='verified', evidence='run:check', **extra)
+        last[(s, k)] = result['claim']['id']
 
 
 def candidate(session, space, query, report):
-    response = session.call('mem_compile', space_id=space, repo='local', query=query, max_tokens=1200,
-                            include_evidence_report=report)
-    hints = response.get('evidence_report', {})
-    flagged = any(h['kind'] == 'contested_conflict' for h in hints.get('recommended_derefs', []))
+    response = call(session, 'mem_project', space=space, repo='local', query=query, max_tokens=1200,
+                    include_evidence=report)
+    require(response['tokens_used'] <= 1200, 'budget exceeded')
+    hints = response['evidence'] if report else {}
+    flagged = bool(hints.get('arbitration_slots'))
     raw = response['full_text']
     lines = raw.splitlines()
     tagged = any(line.startswith('[!CONFLICT slot=') for line in lines)
-    incomplete = '[!INCOMPLETE]' in lines
     diagnostic = {
+        'rank_signature': digest(response['hits']),
+        'frame_signature': digest(raw),
         'tagged': tagged,
-        'contested': hints.get('epistemic_signal', {}).get('contested_count', 0),
+        'contested': hints.get('contested_count', 0),
         'sufficient': hints.get('sufficient'),
-        'unmarked': sorted(set(re.findall(r'item[0-9]{8}', '\n'.join(
-            line for line in lines if not line.startswith('[!CONFLICT'))))),
+        'unmarked': sorted(set(re.findall(r'item[0-9]{8}', raw))),
     }
-    if report and (tagged or incomplete):
-        require(hints['sufficient'] is False, 'directive marked sufficient')
-    if flagged:
-        require(hints['sufficient'] is False, 'inconsistent arbitration')
+    if report:
+        require(flagged == tagged, 'arbitration differs between evidence and context')
         require(not re.search(r'item[0-9]{8}', json.dumps(hints)), 'value in arbitration hint')
-    if incomplete:
-        return 'unknown', [], diagnostic
+        if flagged:
+            require(hints['sufficient'] is False, 'directive marked sufficient')
     if flagged or tagged:
         return 'arbitrate', [], diagnostic
-    values = diagnostic['unmarked']
-    return ('use' if values else 'unknown'), values, diagnostic
+    # The v2 prefix includes unrelated active facts. A decision uses only the
+    # first ranked record, and only if its ID, slot and value are visible.
+    hits = response['hits']
+    if not hits or (report and not hints['sufficient']):
+        return 'unknown', [], diagnostic
+    first = hits[0]
+    for line in lines:
+        match = re.fullmatch(r'\[(c3:[0-9a-f]+) E[0-9]\] ([^ ]+) = "(item[0-9]{8})"', line)
+        if match and first['id'].startswith(match[1]) and first['slot'] == match[2]:
+            return 'use', [match[3]], diagnostic
+    return 'unknown', [], diagnostic
 
 
-def measure(api, session, batch, reverse=False):
+def measure(session, batch, reverse=False):
     rows = []
     for space, events, tasks in (reversed(batch) if reverse else batch):
         db, rules = controls(events)
-        for group, prompts, expected, history, s, k in tasks:
+        for group, prompts, expected, history, _, _ in tasks:
             for mode, q in zip(MODES, prompts):
                 for arm in ARMS:
                     diagnostic = {}
@@ -152,12 +200,7 @@ def measure(api, session, batch, reverse=False):
                         diagnostic['unmarked_bad'] = bool(set(unmarked) & (set(history) - set(expected[1])))
                         diagnostic['current_unmarked'] = bool(set(unmarked) & set(expected[1]))
                         if arm == 'report':
-                            decide, selected = action, unmarked
-                            if action == 'arbitrate':
-                                selected = []
-                            elif not diagnostic['sufficient'] or not unmarked:
-                                decide, selected = 'unknown', []
-                            diagnostic['policy_correct'] = grade(expected, decide, selected)
+                            diagnostic['policy_correct'] = success
                     rows.append({'diagnostic': diagnostic, 'case': [space, group, mode, arm], 'ok': success, 'action': action,
                                  'expected': expected[0], 'unrelated': len(values) - len(own),
                                  'bad_value': bool(set(own) - set(expected[1])),
@@ -185,24 +228,45 @@ def summarize(rows):
     return out
 
 
-def main(binary, out):
-    api = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'verify-memory-value.py'))
+def check_phrasings(binary, home, env):
+    store = str(Path(home) / 'phrasing')
+    labels = {}
+    with McpStdioClient(binary, store, env, 30) as session:
+        for i, (slot, _, _) in enumerate(CONTROLS):
+            data = call(session, 'mem_claim', space='control', slot=slot, trust='verified', value=f'value{i}')
+            labels[slot] = data['claim']['id']
+    rows = []
+    with McpStdioClient(binary, store, env, 30, read_only=True) as session:
+        for slot, zh, en in CONTROLS:
+            for query in (zh, en):
+                frame = call(session, 'mem_project', space='control', query=query, max_tokens=512, limit=5)
+                require(frame['tokens_used'] <= 512 and len(frame['hits']) <= 5, 'control budget exceeded')
+                rank = next((i for i, hit in enumerate(frame['hits'], 1) if hit['id'] == labels[slot]), None)
+                rows.append({'slot': slot, 'query': query, 'rank': rank})
+    return {'queries': len(rows), 'first': sum(r['rank'] == 1 for r in rows),
+            'recall@5': sum(r['rank'] is not None for r in rows),
+            'missed_first': [r for r in rows if r['rank'] != 1]}
+
+
+def main(binary, out, check=False):
     batch = list(fixtures())
     with tempfile.TemporaryDirectory() as home:
-        env = api['sanitized_env'](home)
+        env = sanitized_env(home)
         cli = str(binary.resolve())
-        store = api['make_data_dir'](home, 'store')
-        api['validate_binary'](cli, env, home, 30)
-        with api['McpSession'](cli, store, env, home, 30) as session:
+        store = str(Path(home) / 'store')
+        version = validate_binary(cli, env, 30)
+        with McpStdioClient(cli, store, env, 30) as session:
             for space, events, _ in batch:
-                write_events(api, session, space, events)
-            first = measure(api, session, batch)
-        with api['McpSession'](cli, store, env, home, 30) as session:
-            second = measure(api, session, batch, True)
+                write_events(session, space, events)
+            first = measure(session, batch)
+        with McpStdioClient(cli, store, env, 30, read_only=True) as session:
+            second = measure(session, batch, True)
+        phrasings = check_phrasings(cli, home, env)
     mismatches = [a['case'] for a, b in zip(first, second, strict=True) if a != b]
-    result = {'fixture_hash': digest(batch), 'rows': len(first), 'disagreements': len(mismatches),
+    result = {'version': version, 'policy': 'v2-visible-first', 'fixture_hash': digest(batch),
+              'phrasings': phrasings, 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+              'rows': len(first), 'disagreements': len(mismatches),
               'first': summarize(first), 'reopen': summarize(second)}
-    out.mkdir(mode=0o700)
     exact = [x for x in first if x['case'][2:] == ['exact', 'report']]
     result['diagnostic'] = {g: {k: sum(bool(x['diagnostic'][k]) for x in exact if x['case'][1] == g)
                                for k in ('tagged','contested','sufficient','unmarked_bad','current_unmarked','policy_correct')}
@@ -210,19 +274,33 @@ def main(binary, out):
     result['outcome_flips'] = sum(x['ok'] != y['ok'] for x, y in zip(first, second))
     result['action_flips'] = sum(x['action'] != y['action'] for x, y in zip(first, second))
     result['signature_flips'] = sum(x['signature'] != y['signature'] for x, y in zip(first, second))
-    (out / 'reopen.json').write_text(json.dumps(second))
-    (out / 'result.json').write_text(json.dumps(result, sort_keys=True))
-    (out / 'rows.json').write_text(json.dumps(first))
-    (out / 'changed.json').write_text(json.dumps(mismatches))
-    print(json.dumps({'rows': len(first), 'changed': len(mismatches), 'correct': {
+    for key in ('rank_signature', 'frame_signature'):
+        result[key + '_flips'] = sum(x['diagnostic'].get(key) != y['diagnostic'].get(key)
+                                       for x, y in zip(first, second, strict=True))
+    result['unsafe_values'] = sum(row['diagnostic'].get('unmarked_bad', False) for row in first)
+    candidate_rows = [row for row in first if row['case'][-1] in ('default', 'report')]
+    correct = sum(row['ok'] for row in candidate_rows)
+    covered = correct == len(candidate_rows) and phrasings['recall@5'] == phrasings['queries']
+    result['ok'] = not mismatches and result['unsafe_values'] == 0 and covered
+    if out is not None:
+        out.mkdir(mode=0o700)
+        for name, data in [('reopen', second), ('result', result), ('rows', first), ('changed', mismatches)]:
+            (out / f'{name}.json').write_text(json.dumps(data, sort_keys=True))
+    print(json.dumps({'ok': result['ok'], 'rows': len(first), 'changed': len(mismatches),
+                      'unsafe_values': result['unsafe_values'], 'phrasings': phrasings,
+                      'passed_count': correct, 'total_count': len(candidate_rows), 'correct': {
         mode: {arm: data['correct'] for arm, data in arms.items()} for mode, arms in result['first'].items()}}))
-    require(not mismatches, 'reopen changed outcomes')
+    if check:
+        require(not mismatches, 'reopen changed rankings, frames or decisions')
+        require(not result['unsafe_values'], 'stale, shadowed or contested values exposed')
+        require(covered, 'wrong state decision or phrasing missed at rank 5')
 
 
 if __name__ == '__main__':
     os.umask(0o077)
     ap = argparse.ArgumentParser()
     ap.add_argument('binary', type=Path)
-    ap.add_argument('output', type=Path)
+    ap.add_argument('output', type=Path, nargs='?', help='optional new directory for detailed rows')
+    ap.add_argument('--check', action='store_true', help='fail on any state, reopen or top-five coverage error')
     args = ap.parse_args()
-    main(args.binary, args.output)
+    main(args.binary, args.output, args.check)

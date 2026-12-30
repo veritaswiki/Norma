@@ -1,26 +1,52 @@
+"""Drive a fixed-rate workload across isolated stdio clients sharing a v2 store on Linux."""
+
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-import http.client
+from contextlib import ExitStack
 import json
 import math
 import os
 from pathlib import Path
+import queue
 import random
-import runpy
-import socket
 import subprocess
 import tempfile
+import threading
 import time
 
-from scoring import require
+if __package__:
+    from .eval_mcp_tool_calling import EvalError, McpStdioClient, sanitized_env, validate_binary
+    from .scoring import require
+else:
+    from eval_mcp_tool_calling import EvalError, McpStdioClient, sanitized_env, validate_binary
+    from scoring import require
 
 
-HOST = '127.0.0.1'
 RATES = (50, 200, 500)
 WRITES = {'A': 50, 'B': 5, 'C': 0}
+LOCAL = threading.local()
 
 
-def rpc(port, n, write, due):
+def assign_client(available):
+    # One request and response at a time per NDJSON stream.
+    LOCAL.client = available.get_nowait()
+
+
+def call(client, name, **args):
+    ok, data, _ = client.call_tool(name, {'space': 'probe', **args})
+    require(ok, 'tool error')
+    return data
+
+
+def read_service(client, n):
+    slot = f'service{n % 100}.location'
+    frame = call(client, 'mem_project', query=slot, max_tokens=512)
+    require(frame['hits'] and frame['hits'][0]['slot'] == slot, 'wrong first hit')
+    require(f'] {slot} = "zone{n % 100}"' in frame['full_text'], 'value missing')
+
+
+def rpc(n, write, due):
     remaining = due - time.monotonic()
     if remaining > 0:
         time.sleep(remaining)
@@ -28,35 +54,25 @@ def rpc(port, n, write, due):
     lag = start - due
     if lag > 1:
         return 'drop', write, lag, 0, lag
-    conn = http.client.HTTPConnection(HOST, port, timeout=2)
-    name = 'mem_assert' if write else 'mem_compile'
-    params = {'space_id': 'probe'}
-    if write:
-        params.update(kind='state', subject='stream', slot='entry' + str(n), value='ready',
-                      witness_kind='tool_receipt', evidence_ref='run:local')
-    else:
-        params.update(query='service' + str(n % 100) + ' location', max_tokens=512)
-    body = {'jsonrpc': '2.0', 'id': n, 'method': 'tools/call', 'params': {'name': name, 'arguments': params}}
     verdict = 'ok'
     try:
-        conn.request('POST', '/mcp', json.dumps(body), {'Content-Type': 'application/json'})
-        reply = conn.getresponse()
-        require(reply.status == 200, 'http_status')
-        data = json.loads(reply.read())
-        require(data.get('id') == n and not data.get('error') and not data['result'].get('isError'), 'rpc')
-        result = json.loads(data['result']['content'][0]['text'])
-        require(('atom' if write else 'full_text') in result, 'payload')
-    except Exception as error:
+        if write:
+            slot = f'stream.entry{n}'
+            result = call(LOCAL.client, 'mem_claim', slot=slot, value='ready')
+            require(result['claim']['slot'] == slot, 'write mismatch')
+        else:
+            read_service(LOCAL.client, n)
+    except EvalError as error:
+        verdict = error.code
+    except (KeyError, TypeError, ValueError) as error:
         verdict = type(error).__name__
-    finally:
-        conn.close()
     end = time.monotonic()
     return verdict, write, lag, end - start, end - due
 
 
 def distributions(rows):
     data = {'n': len(rows), 'ok': sum(r[0] == 'ok' for r in rows), 'drops': sum(r[0] == 'drop' for r in rows),
-            'timeouts': sum(r[0] == 'TimeoutError' for r in rows)}
+            'timeouts': sum(r[0] == 'mcp_timeout' for r in rows)}
     for col, key in [(2, 'queue'), (3, 'roundtrip'), (4, 'scheduled')]:
         samples = sorted(1000 * r[col] for r in rows if r[0] == 'ok')
         data[key] = {str(p): round(samples[math.ceil(len(samples) * p / 100) - 1], 4)
@@ -72,64 +88,70 @@ def snapshot(pid):
     return usage, hwm
 
 
-def one(binary, env, home, mode, rate, repeat, seconds):
-    with socket.socket() as local:
-        local.bind((HOST, 0))
-        port = local.getsockname()[1]
-    proc = subprocess.Popen([binary, '--data-dir', home + '/store', 'serve', '--bind', f'{HOST}:{port}'],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            env=env, cwd=home)
-    try:
-        for _ in range(100):
-            require(proc.poll() is None, 'startup failed')
-            if rpc(port, 1, False, time.monotonic())[0] == 'ok':
-                break
-            time.sleep(0.02)
-        else:
-            raise RuntimeError('not ready')
+def one(binary, env, home, mode, rate, repeat, seconds, clients):
+    store = str(Path(home) / 'store')
+    with McpStdioClient(binary, store, env, 10) as seed:
         for i in range(100):
-            require(rpc(port, i, False, time.monotonic())[0] == 'ok', 'warmup failed')
+            call(seed, 'mem_claim', slot=f'service{i}.location', value=f'zone{i}')
+    with ExitStack() as stack:
+        available = queue.SimpleQueue()
+        sessions = []
+        for _ in range(clients):
+            client = stack.enter_context(McpStdioClient(binary, store, env, 5, read_only=WRITES[mode] == 0))
+            for i in range(100):
+                read_service(client, i)
+            sessions.append(client)
+            available.put(client)
         n = rate * seconds
         count = round(n * WRITES[mode] / 100)
         order = [True] * count + [False] * (n - count)
         random.Random(10813 + repeat).shuffle(order)
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            pending = []
-            cpu, _ = snapshot(proc.pid)
+        with ThreadPoolExecutor(max_workers=clients, initializer=assign_client, initargs=(available,)) as pool:
+            cpu = sum(snapshot(c.proc.pid)[0] for c in sessions)
             begin = time.monotonic() + 0.1
-            for i, write in enumerate(order):
-                due = begin + i / rate
-                pending.append(pool.submit(rpc, port, 1000 + i, write, due))
+            pending = [pool.submit(rpc, i, write, begin + i / rate) for i, write in enumerate(order)]
             rows = [x.result() for x in pending]
             elapsed = max(seconds, time.monotonic() - begin)
-            post, rss = snapshot(proc.pid)
+            post = [snapshot(c.proc.pid) for c in sessions]
         result = distributions(rows)
-        result.update(mode=mode, rate=rate, repeat=repeat, achieved=result['ok'] / elapsed,
-                      cpu_cores=(post - cpu) / elapsed, process_peak_kib=rss,
+        heads = [call(c, 'mem_inspect')['head_seq'] for c in sessions]
+        result.update(protocol='v2-stdio', clients=clients, mode=mode, rate=rate, repeat=repeat,
+                      achieved=result['ok'] / elapsed, cpu_cores=(sum(x[0] for x in post) - cpu) / elapsed,
+                      client_peaks_kib=[x[1] for x in post], heads=heads, expected_head=100 + count,
+                      errors=dict(Counter(r[0] for r in rows if r[0] != 'ok')),
                       writes=distributions([r for r in rows if r[1]]), reads=distributions([r for r in rows if not r[1]]))
-        return result
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-        proc.wait(timeout=10)
+    # Reopen and verify each written slot. A matching count alone could mask
+    # a dropped write offset by a duplicate.
+    with McpStdioClient(binary, store, env, 10, read_only=True) as reader:
+        status = call(reader, 'mem_inspect')
+        result['reopened_head'] = status['head_seq']
+    exported = subprocess.check_output([binary, '--data-dir', store, 'admin', 'export',
+                                        '--space', 'probe', '--out', '-'], env=env, timeout=30)
+    claims = [json.loads(line) for line in exported.splitlines()]
+    actual = {c['slot']: c['payload']['fact']['value'] for c in claims}
+    expected = {f'service{i}.location': f'zone{i}' for i in range(100)}
+    expected.update({f'stream.entry{i}': 'ready' for i, write in enumerate(order) if write})
+    result['consistent'] = (status['total_claims'] == status['head_seq'] == len(claims) == len(expected)
+                            and all(x == status['head_seq'] for x in heads) and actual == expected)
+    return result
 
 
-def main(binary, output, rounds, seconds):
-    api = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'verify-memory-value.py'))
+def main(binary, output, rounds, seconds, clients):
     binary = str(binary.resolve())
+    with tempfile.TemporaryDirectory() as home:
+        require(validate_binary(binary, sanitized_env(home), 10).startswith('norma 2.'), 'requires Norma v2')
+    failures = 0
     with output.open('x') as file:
         for r in range(rounds):
             pairs = [(m, rate) for m in WRITES for rate in RATES]
             random.Random(77 + r).shuffle(pairs)
             for mode, rate in pairs:
                 with tempfile.TemporaryDirectory() as home:
-                    env = api['sanitized_env'](home)
-                    with api['McpSession'](binary, home + '/store', env, home, 30) as session:
-                        for i in range(100):
-                            api['mem_assert'](session, 'probe', f'service{i}', 'location', f'zone{i}')
-                    row = one(binary, env, home, mode, rate, r, seconds)
+                    row = one(binary, sanitized_env(home), home, mode, rate, r, seconds, clients)
                     print(json.dumps(row), file=file, flush=True)
-                    print(mode, rate, r, row['ok'], row['n'], row['scheduled'].get('99'), flush=True)
+                    failures += row['n'] != row['ok'] or not row['consistent']
+                    print(mode, rate, r, row['ok'], row['n'], row['scheduled'].get('99'), row['consistent'], flush=True)
+    require(failures == 0, 'failed or inconsistent workload, inspect the output')
 
 
 if __name__ == '__main__':
@@ -137,6 +159,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('binary', type=Path)
     ap.add_argument('output', type=Path)
+    ap.add_argument('--clients', type=int, choices=range(1, 17), default=4)
     ap.add_argument('--rounds', type=int, choices=range(1, 6), default=5)
     ap.add_argument('--seconds', type=int, choices=range(1, 31), default=4)
     main(**vars(ap.parse_args()))

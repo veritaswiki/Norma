@@ -1,13 +1,15 @@
 import argparse
 import collections
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 
-import numpy as np
-from eval_utils import evaluate_retrieval
-from scoring import calibration, checked_retrieval, require
+if __package__:
+    from .scoring import calibration, checked_retrieval, require
+else:
+    from scoring import calibration, checked_retrieval, require
 
 ARMS = ('rank', 'session_fts', 'turn_fts', 'recent')
 
@@ -19,7 +21,32 @@ def read(path):
     return rows
 
 
-def score(row, item):
+def source_ids(visible, positions):
+    # A negative offset would otherwise label the last session as evidence.
+    require(all(type(i) is int and 0 <= i < len(visible) for i in positions), 'invalid source position')
+    require(len(positions) == len(set(positions)), 'duplicate source position')
+    return [visible[i] for i in positions]
+
+
+def context_metrics(row, visible, gold):
+    result = {}
+    for b in ('256', '512', '1200'):
+        sample = row.get('compiled', {}).get(b, {})
+        ids = set(source_ids(visible, sample.get('origins', [])))
+        result['delta_nonempty_' + b] = bool(ids)
+        result['delta_over_' + b] = sample.get('estimate', 0) > int(b)
+        if gold:
+            result['delta_coverage_' + b] = gold <= ids
+        if row.get('protocol') == 'v2-transcript':
+            ranked = set(source_ids(visible, sample['ranked_visible']))
+            require(ids <= ranked, 'unranked delta item')
+            result['visible_nonempty_' + b] = bool(ranked)
+            if gold:
+                result['visible_coverage_' + b] = gold <= ranked
+    return result
+
+
+def score(row, item, evaluate_retrieval):
     require(row['input_hash'] == item['input_hash'], 'wrong input')
     universe = list(range(item['n']))
     visible = item['visible']
@@ -29,7 +56,7 @@ def score(row, item):
               'duplicate': item['duplicated'], 'gold_size': len(gold), 'session_count': len(visible),
               'unmapped': row.get('unmapped', 0), 'hits': row.get('hits', 0)}
     for arm in ARMS:
-        ranking = [visible[i] for i in row.get(arm, [])]
+        ranking = source_ids(visible, row.get(arm, []))
         result[arm + '_nonempty'] = bool(ranking)
         if not gold:
             continue
@@ -37,17 +64,12 @@ def score(row, item):
             triple = checked_retrieval(ranking, gold, universe, k, evaluate_retrieval)
             for key, value in zip(('any', 'all', 'ndcg'), triple):
                 result[f'{arm}_{key}_{k}'] = value
-    for b in ('256', '512', '1200'):
-        sample = row.get('compiled', {}).get(b, {})
-        ids = {visible[i] for i in sample.get('origins', [])}
-        result['delta_nonempty_' + b] = bool(ids)
-        result['delta_over_' + b] = sample.get('estimate', 0) > int(b)
-        if gold:
-            result['delta_coverage_' + b] = gold <= ids
+    result.update(context_metrics(row, visible, gold))
     return result
 
 
 def summary(rows):
+    import numpy as np
     positives = [r for r in rows if r['group'] != 'abs']
     missing = [r for r in rows if r['group'] == 'abs']
     require(len(positives) == 470 and len(missing) == 30, 'invalid split')
@@ -75,6 +97,13 @@ def summary(rows):
     output['delta_source_proxy'] = {b: {'complete': sum(r['delta_coverage_' + b] for r in positives),
         'nonempty_abs': sum(r['delta_nonempty_' + b] for r in missing),
         'over_budget_estimate': sum(r['delta_over_' + b] for r in rows)} for b in ('256', '512', '1200')}
+    if any('visible_nonempty_256' in r for r in rows):
+        require(all('visible_nonempty_256' in r or r['errors'] == ['no_visible_history'] for r in rows),
+                'mixed or missing transcript protocols')
+        output['ranked_visible_source_proxy'] = {
+            b: {'complete': sum(r.get('visible_coverage_' + b, False) for r in positives),
+                'nonempty_abs': sum(r.get('visible_nonempty_' + b, False) for r in missing)}
+            for b in ('256', '512', '1200')}
     output['paired'] = {}
     for a in ARMS[1:]:
         diffs = np.array([r['rank_all_5'] - r[a + '_all_5'] for r in positives])
@@ -86,14 +115,16 @@ def summary(rows):
 
 
 def main(labels, forward, reverse, out):
-    import eval_utils
-    reference = hashlib.sha256(Path(eval_utils.__file__).read_bytes()).hexdigest()
+    source = importlib.util.find_spec('eval_utils')
+    require(source is not None and source.origin, 'missing official eval_utils')
+    reference = hashlib.sha256(Path(source.origin).read_bytes()).hexdigest()
     require(reference == 'c98b8d1096877a15aa755c9de44fe33c195298466a2eb6f3c0f9f6bde8c72349', 'wrong official code')
+    from eval_utils import evaluate_retrieval
     data = json.loads(labels.read_bytes())
     a, b = read(forward), read(reverse)
-    rows = [score(a[i], x) for i, x in enumerate(data)]
-    second = [score(b[i], x) for i, x in enumerate(data)]
-    diff = {key: sum(a[i].get(key) != b[i].get(key) for i in a) for key in (*ARMS, 'compiled', 'errors', 'hits', 'unmapped', 'turns')}
+    rows = [score(a[i], x, evaluate_retrieval) for i, x in enumerate(data)]
+    second = [score(b[i], x, evaluate_retrieval) for i, x in enumerate(data)]
+    diff = {key: sum(a[i].get(key) != b[i].get(key) for i in a) for key in (*ARMS, 'compiled', 'errors', 'hits', 'unmapped', 'turns', 'parts', 'protocol')}
     diff['rank_5'] = sum(a[i].get('rank', [])[:5] != b[i].get('rank', [])[:5] for i in a)
     diff['all_5'] = sum(x.get('rank_all_5') != y.get('rank_all_5') for x, y in zip(rows, second))
     output = {'calibration': calibration(evaluate_retrieval), 'reference_sha256': reference,
