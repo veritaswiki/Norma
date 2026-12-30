@@ -403,6 +403,27 @@ pub fn compute_corroboration_hash(payload: Payload, raw_hash: str) -> str {
     payload_corroboration_hash(payload, raw_hash)
 }
 
+// Read cuts must cite the same tips the stale-write guard accepts. A
+// retracted frontier has no payload tips, so recover its uncited IDs here.
+pub fn frontier_cause_ids(folded: FoldedSpace, sk: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    if folded.frontiers.get_view_str(sk) is .Some(fr) {
+        match fr {
+            .Active { tips } | .Contested { tips, .. } | .Tentative { tips } | .Drifted { tips } => {
+                for t in tips { ids.push(t.id.clone()) }
+            }
+            .Retracted => if folded.history_by_slot.get_view_str(sk) is .Some(hist) {
+                let cited: Set<str> = Set.new()
+                for id in hist {
+                    if folded.claims_by_id.get_view_str(id) is .Some(c) { for p in c.causes { let _ = cited.insert(p.clone()) } }
+                }
+                for id in hist { if !cited.contains_str(id) { ids.push(id.clone()) } }
+            }
+        }
+    }
+    ids
+}
+
 pub fn check_stale_resurrection(
     folded: FoldedSpace, scope: Scope, slot: str, payload_hash: str, causes: [str], override_stale: bool,
 ) fails { CoreError } {
@@ -430,13 +451,7 @@ pub fn check_stale_resurrection(
                     let _ = f_hashes.insert(corroboration_hash(t))
                 }
             }
-            .Retracted => {
-                let cited: Set<str> = Set.new()
-                for id in hist {
-                    if folded.claims_by_id.get_view_str(id) is .Some(c) { for p in c.causes { let _ = cited.insert(p.clone()) } }
-                }
-                for id in hist { if !cited.contains_str(id) { let _ = f_ids.insert(id.clone()) } }
-            }
+            .Retracted => for id in frontier_cause_ids(folded, sk) { let _ = f_ids.insert(id.clone()) }
         }
     }
     for cid in causes {

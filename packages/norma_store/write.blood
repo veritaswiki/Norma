@@ -191,7 +191,7 @@ priv fn claim_one(mut s: Store, req: ClaimRequest, sync_now: bool) -> ClaimRespo
         if pending is .Some(blob) && bid == blob.meta.blob_id && !s.blobs.metas.contains_str(bid) { continue }
         verify_stored_blob_field(s, clean_slot, bid)?
     }
-    let causes_raw = if ing.causes.is_empty() && req.read_cut_seq is .Some(cs) { resolve_read_cut_causes(s, clean_space, clean_scope, clean_slot, cs) } else { move ing.causes }
+    let causes_raw = if ing.causes.is_empty() && req.read_cut_seq is .Some(cs) { resolve_read_cut_causes(s, clean_space, clean_scope, clean_slot, cs, now_ms) } else { move ing.causes }
     let cset: Set<str> = Set.new(); let causes: Vec<str> = []
     for c_id in causes_raw { if !c_id.is_empty() && cset.insert(c_id.clone()) { causes.push(c_id.clone()) } }
     causes.sort()

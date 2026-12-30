@@ -24,7 +24,7 @@ pub linear struct Store {
     priv data_dir: str, priv cfg: StoreConfig, priv lock_fd: Option<std.os.Fd>, priv log_fd: Option<std.os.Fd>,
     priv log_size: u64, priv snap_size: u64, priv chain_hash: [u8; 32], priv head: u64,
     priv disk_sig: DiskSig, priv had_torn_tail: bool, priv recovery_required: bool,
-    priv claims: Vec<norma_core.Claim>,
+    priv claims: Vec<norma_core.Claim>, priv missing_parents: Set<str>,
     priv claim_id_first: Map<u64, u64>, priv claim_id_dups: Map<u64, Vec<u64>>,
     priv short_id_first: Map<u32, u64>, priv short_id_dups: Map<u32, Vec<u64>>,
     priv slot_hist_first: Map<u64, u64>, priv slot_hist_rest: Map<u64, Vec<u64>>,
@@ -62,6 +62,7 @@ priv fn index_claim_o1(
 priv fn claim_idx_of(s: Store, id: str) -> Option<u64> { lookup_claim_idx_raw(s.claims.view_of(), s.claim_id_first, s.claim_id_dups, id) }
 
 priv struct ClaimIndices {
+    pub missing_parents: Set<str>,
     pub id_f: Map<u64, u64>, pub id_d: Map<u64, Vec<u64>>, pub sh_f: Map<u32, u64>, pub sh_d: Map<u32, Vec<u64>>,
     pub hi_f: Map<u64, u64>, pub hi_r: Map<u64, Vec<u64>>, pub sp_c: Map<str, u64>, pub anc_rep: Map<str, Map<str, u64>>,
 }
@@ -71,7 +72,13 @@ priv fn build_claim_indices(claims: [norma_core.Claim]) -> ClaimIndices {
     let hi_f: Map<u64, u64> = Map.with_capacity(claims.len()); let hi_r: Map<u64, Vec<u64>> = Map.new()
     let sp_c: Map<str, u64> = Map.new(); let anc_rep: Map<str, Map<str, u64>> = Map.new()
     for i in 0u64..claims.len() { index_claim_o1(claims[i], i, mut id_f, mut id_d, mut sh_f, mut sh_d, mut hi_f, mut hi_r, mut sp_c, mut anc_rep) }
-    ClaimIndices { id_f: move id_f, id_d: move id_d, sh_f: move sh_f, sh_d: move sh_d, hi_f: move hi_f, hi_r: move hi_r, sp_c: move sp_c, anc_rep: move anc_rep }
+    let missing_parents: Set<str> = Set.new()
+    for c in claims {
+        for pid in c.causes {
+            if lookup_claim_idx_raw(claims, id_f, id_d, pid).is_none() { let _ = missing_parents.insert(pid.clone()) }
+        }
+    }
+    ClaimIndices { missing_parents: move missing_parents, id_f: move id_f, id_d: move id_d, sh_f: move sh_f, sh_d: move sh_d, hi_f: move hi_f, hi_r: move hi_r, sp_c: move sp_c, anc_rep: move anc_rep }
 }
 
 priv fn open_finish(
@@ -83,7 +90,7 @@ priv fn open_finish(
     Store {
         data_dir: data_dir.clone(), cfg: cfg, lock_fd: move lock_fd, log_fd: move log_fd,
         log_size: log_size, snap_size: snap_size, chain_hash: chain_hash, head: head, disk_sig: move disk_sig, had_torn_tail: had_torn, recovery_required: false,
-        claims: move claims, claim_id_first: move ci.id_f, claim_id_dups: move ci.id_d, short_id_first: move ci.sh_f, short_id_dups: move ci.sh_d,
+        claims: move claims, missing_parents: move ci.missing_parents, claim_id_first: move ci.id_f, claim_id_dups: move ci.id_d, short_id_first: move ci.sh_f, short_id_dups: move ci.sh_d,
         slot_hist_first: move ci.hi_f, slot_hist_rest: move ci.hi_r, space_counts: move ci.sp_c, anchored_slot_rep: move ci.anc_rep,
         idempotency_idx: Map.new(), blobs: move blobs,
         cache: std.sync.Shared.new_mutex(StoreCache { spaces: Map.new(), frames: Map.new(), active_anchors: Map.new(), anchor_cache: Map.new(), redactor: .None }),
@@ -213,7 +220,7 @@ priv fn reload_store_from_consistent(mut s: Store, move cr: ConsistentRead) {
     let all = move cr.snap.claims; for c in move cr.rep.claims { all.push(move c) }
     let ci = build_claim_indices(all.view_of())
     s.log_size = cr.rep.valid_end; s.snap_size = cr.snap.snap_bytes; s.head = cr.rep.head_seq; s.chain_hash = cr.rep.chain_hash; s.disk_sig = move cr.sig; s.had_torn_tail = torn
-    s.claims = move all; s.claim_id_first = move ci.id_f; s.claim_id_dups = move ci.id_d; s.short_id_first = move ci.sh_f; s.short_id_dups = move ci.sh_d
+    s.claims = move all; s.missing_parents = move ci.missing_parents; s.claim_id_first = move ci.id_f; s.claim_id_dups = move ci.id_d; s.short_id_first = move ci.sh_f; s.short_id_dups = move ci.sh_d
     s.slot_hist_first = move ci.hi_f; s.slot_hist_rest = move ci.hi_r; s.space_counts = move ci.sp_c; s.anchored_slot_rep = move ci.anc_rep; s.blobs = move cr.blobs; s.idempotency_idx.clear()
     s.cache.with_mutex { mut c => c.spaces.clear(); c.frames.clear(); c.active_anchors.clear() }
 }
@@ -337,10 +344,13 @@ priv fn collect_causal_slice(s: Store, space: str, scope: norma_core.Scope, slot
     q.sort_u64(); let out: Vec<norma_core.Claim> = Vec.with_capacity(q.len()); for idx in q { out.push(s.claims[idx].clone()) }; out
 }
 
-priv fn resolve_read_cut_causes(s: Store, space: str, scope: norma_core.Scope, slot: str, cut_seq: u64) -> Vec<str> {
-    let idxs = slot_hist_indices(s, space, scope, slot); let elig: Vec<u64> = []; let dom: Set<str> = Set.new()
-    for i in idxs { if s.claims[i].seq <= cut_seq { elig.push(i); for p in s.claims[i].causes { let _ = dom.insert(p.clone()) } } }
-    let tips: Vec<str> = []; for i in elig { let id = s.claims[i].id; if !dom.contains_str(id) { tips.push(id.clone()) } }; tips
+priv fn resolve_read_cut_causes(s: Store, space: str, scope: norma_core.Scope, slot: str, cut_seq: u64, now_ms: i64) -> Vec<str> {
+    let visible: Vec<norma_core.Claim> = []
+    for c in move collect_causal_slice(s, space, scope, slot, []) {
+        if c.seq <= cut_seq { visible.push(move c) }
+    }
+    let folded = norma_core.fold_space(space, visible.view_of(), norma_core.RealityCheck { now_ms: now_ms })
+    norma_core.frontier_cause_ids(folded, norma_core.slot_key(scope, slot))
 }
 
 priv fn slot_counts_from_fold(fl: norma_core.FoldedSpace, sk: str) -> SpaceCounts {
@@ -401,7 +411,11 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
         let rc = norma_core.RealityCheck { now_ms: cs.built_now_ms }
         let pre_fl = norma_core.fold_space(claim.space, pre_slice.view_of(), rc); let post_fl = norma_core.fold_space(claim.space, post_slice.view_of(), rc)
         patch_counts(mut cs.counts, slot_counts_from_fold(pre_fl, sk), slot_counts_from_fold(post_fl, sk))
-        for cid in post_fl.corroborated_ids.items() { let _ = cs.index.corroborated_ids.insert(cid.clone()) }
+        for hci in hist {
+            let cid = s.claims[hci].id
+            if post_fl.corroborated_ids.contains_str(cid) { let _ = cs.index.corroborated_ids.insert(cid.clone()) }
+            else if cs.index.corroborated_ids.contains_str(cid) { let _ = cs.index.corroborated_ids.remove(cid.clone()) }
+        }
 
         // Determine desired indexed docs in post_fl so unchanged Set tips stay alive in O(1) with 0 tombstones.
         let target_docs: Map<u32, (bool, bool)> = Map.new()
@@ -518,6 +532,11 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
 }
 
 priv fn ingest_claim_in_mem(mut s: Store, move claim: norma_core.Claim) {
+    // A missing ancestor arriving after its children can change dominance
+    // or corroboration in other slots. Rebuild this space on its next read.
+    let late_parent = s.missing_parents.contains_str(claim.id)
+    if late_parent { let _ = s.missing_parents.remove(claim.id.clone()) }
+    for pid in claim.causes { if claim_idx_of(s, pid) is .None { let _ = s.missing_parents.insert(pid.clone()) } }
     let was_anc = slot_was_anchored(s, claim.space, claim.scope, claim.slot)
     let touches_file_anc = was_anc || has_file_or_region_anchor(claim)
     let touches_any_anc = touches_file_anc || has_lease_anchor(claim)
@@ -527,9 +546,9 @@ priv fn ingest_claim_in_mem(mut s: Store, move claim: norma_core.Claim) {
     s.cache.with_mutex { mut c =>
         // Cached responses carry the store-wide head even for other spaces.
         c.frames.clear()
-        if touches_any_anc { let _ = c.active_anchors.remove(sp.clone()) }
+        if touches_any_anc || late_parent { let _ = c.active_anchors.remove(sp.clone()) }
         if c.spaces.remove(sp.clone()) is .Some(cs) {
-            if patch_cached_space_incremental(s, mut cs, claim, new_cidx.to_u32(), touches_file_anc) { c.spaces.insert(sp.clone(), move cs) }
+            if !late_parent && patch_cached_space_incremental(s, mut cs, claim, new_cidx.to_u32(), touches_file_anc) { c.spaces.insert(sp.clone(), move cs) }
         }
     }
 }

@@ -145,6 +145,68 @@ class ClientConsistency(unittest.TestCase):
                                  anchor_file="absent", anchor_digest="a" * 64)
             self.assertEqual(accepted["claim"]["seq"], 1)
 
+    def test_latest_read_cut_uses_folded_tips_including_transitive_dominance(self):
+        for case in ("tentative", "expired", "bridge", "retracted"):
+            with self.subTest(case=case):
+                args = ("--space", case)
+                current = self.claim("active", *args)["claim"]
+                if case == "tentative":
+                    self.claim("idea", *args, "--trust", "hypothesis")
+                elif case == "expired":
+                    self.claim("expired", *args, "--lease-seconds", "0")
+                elif case == "bridge":
+                    parent = self.cli("claim", "--slot", "other", "--value", "bridge",
+                                      *args, "--causes", current["id"])["claim"]
+                    current = self.claim("updated", *args, "--causes", parent["id"])["claim"]
+                else:
+                    current = self.cli("claim", "--slot", SLOT, "--kind", "retract",
+                                       *args, "--causes", current["id"])["claim"]
+                with self.mcp() as client:
+                    head = self.call(client, "mem_project", space=case, query=QUERY)["head_seq"]
+                    saved = self.call(client, "mem_claim", space=case, slot=SLOT, value="next", read_cut_seq=head)
+                    self.assertEqual(saved["claim"]["causes"], [current["id"]])
+                    self.claim("stale", *args, "--read-cut-seq", str(head), error="stale resurrection blocked")
+
+    def test_late_cross_slot_parents_reconcile_warm_and_cold_views(self):
+        peer = self.store.parent / "source"
+        earlier, delayed = [], []
+        for case in ("shared", "bridge"):
+            args = ("--space", case)
+            if case == "shared":
+                parent = self.cli("claim", *args, "--slot", "source", "--value", "guess",
+                                  "--trust", "hypothesis", "--session", "p", store=peer)["claim"]
+                for session in ("a", "b"):
+                    earlier.append(self.claim("8080", *args, "--trust", "hypothesis", "--session", session,
+                                              "--causes", parent["id"], store=peer)["claim"])
+            else:
+                first = self.claim("8080", *args, store=peer)["claim"]
+                parent = self.cli("claim", *args, "--slot", "source", "--value", "bridge",
+                                  "--causes", first["id"], store=peer)["claim"]
+                earlier.extend([first, self.claim("9090", *args, "--causes", parent["id"], store=peer)["claim"]])
+            delayed.append(parent)
+
+        def transfer(claims):
+            path = self.store.parent / "part.jsonl"
+            path.write_text("".join(json.dumps(c) + "\n" for c in claims))
+            self.cli("admin", "import", path)
+
+        transfer(earlier)
+        with self.mcp(read_only=True) as warm:
+            for case, parent in zip(("shared", "bridge"), delayed):
+                with self.subTest(case=case):
+                    args = dict(space=case, query=QUERY, verbose=True)
+                    initial = self.call(warm, "mem_project", **args)
+                    self.assertEqual(len(initial["hits"]), int(case == "shared"))
+                    transfer([parent])
+                    live = self.call(warm, "mem_project", **args)
+                    with self.mcp(read_only=True) as cold:
+                        fresh = self.call(cold, "mem_project", **args)
+                        self.assertEqual(sum(hit["claim"]["slot"] == SLOT for hit in fresh["hits"]), int(case == "bridge"))
+                        for field in ("frontier_hash", "hits", "conflicts", "full_text"):
+                            self.assertEqual(live[field], fresh[field], (case, field))
+                        self.assertEqual(self.call(warm, "mem_inspect", space=case)["counts"],
+                                         self.call(cold, "mem_inspect", space=case)["counts"])
+
     def test_stale_writers_restart_and_arbitration(self):
         first = self.claim("8080")["claim"]
         self.claim("5555", "--space", "other")
