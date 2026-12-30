@@ -798,3 +798,303 @@ test "MCP cached projection expires exactly at a lease boundary" {
         assert std.text.contains(std.text.from_utf8_slice(rewound)?, "temporary-value")
     }
 }
+
+test "P2-4 and P3-3: encode_project_mcp sets truncated on verbose fallback, >16 overflow handles, and tight shell deltas" {
+    let ovf17: Vec<str> = []
+    for i in 0u64..17u64 { ovf17.push("@claim:c3:00000000000000$i") }
+    let base = norma_store.ProjectResponse {
+        space: "w", head_seq: 1u64, prefix_hash: "b3:0000", frontier_hash: "b3:1111", prefix_unchanged: false,
+        tokens_used: 42u32, tokens_budget: 256u32, full_text: "hello \"world\"\nline2\n你好世界",
+        prefix_block: std.text.repeat("prefix-pad-", 40u64), delta_since_block: "", handles_block: "",
+        delta_block: std.text.repeat("delta-pad-", 40u64),
+        hits: [], conflicts: [], emitted_blobs: [], overflow_handles: move ovf17,
+    }
+    // 1. overflow_handles.len() > 16 sets truncated: true even when compact p0 fits
+    let p0 = encode_project_mcp(base, false, 4_096u64)
+    assert p0.len() <= 4_096u64
+    let p0_v = std.json.Value.parse(p0)?
+    assert p0_v.get_view("truncated") == .Some(.Bool { value: true })
+    let .Some(p0_ovf) = p0_v.get_view("overflow_handles") else { assert false; return }
+    assert p0_ovf.len() == 16u64
+
+    // 2. verbose=true fallback to compact p0 sets truncated: true
+    let no_ovf = base.clone()
+    no_ovf.overflow_handles = []
+    let full_verb = std.json.encode(no_ovf)
+    let compact_cap = full_verb.len() - 10u64
+    let vf = encode_project_mcp(no_ovf, true, compact_cap)
+    assert vf.len() <= compact_cap
+    let vf_v = std.json.Value.parse(vf)?
+    assert vf_v.get_view("truncated") == .Some(.Bool { value: true })
+    assert vf_v.get_view("prefix_block").is_none()
+
+    // 3. max_bytes - shell.len() in 1..=13 never overflows max_bytes (both plain and escaped text)
+    let shell = write_compact_project_json(no_ovf, .Some(""), 0u64, 0u64, false, false, false, true)
+    let esc_resp = no_ovf.clone()
+    esc_resp.full_text = "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\""
+    for delta in 1u64..=13u64 {
+        let cap = shell.len() + delta
+        let out_plain = encode_project_mcp(no_ovf, false, cap)
+        assert out_plain.len() <= cap
+        let pv = std.json.Value.parse(out_plain)?
+        assert pv.get_view("truncated") == .Some(.Bool { value: true })
+
+        let out_esc = encode_project_mcp(esc_resp, false, cap)
+        assert out_esc.len() <= cap
+        let ev = std.json.Value.parse(out_esc)?
+        assert ev.get_view("truncated") == .Some(.Bool { value: true })
+    }
+}
+
+test "P2-5: mem_claim, mem_deref, and mem_inspect use structured bounded encoders <= 16384" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = norma_store.Store.open("/mcp-caps", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig {})
+        defer McpSession.close(move sess)
+
+        // 1. mem_claim with 18 KiB evidence -> valid ClaimResponse <= 16384 with truncated: true (no preview wrapper)
+        let ev18 = std.text.repeat("cite-你好-", 1_800u64)
+        assert ev18.len() > 16_384u64
+        let c_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"cap\",\"slot\":\"doc.ev\",\"value\":\"compact-value\",\"evidence\":\"$ev18\"}}}"
+        let .Some(cb) = sess.handle_line_bytes(std.bytes.of_str(c_req)) else { assert false; return }
+        let cp = assert_tool_ok_payload(assert_valid_json(cb)?)?
+        let cp_enc = std.json.Value.encode(cp)
+        assert cp_enc.len() <= MAX_STANDARD_EGRESS_BYTES
+        assert cp.get_view("preview").is_none()
+        assert cp.get_view("truncated") == .Some(.Bool { value: true })
+        assert cp.get_view("status").is_some()
+        let .Some(c_obj) = cp.get_view("claim") else { assert false; return }
+        assert c_obj.get_view("id").is_some()
+        assert c_obj.get_view("seq").is_some()
+        assert c_obj.get_view("slot") == .Some(.Str { value: "doc.ev" })
+
+        // Direct check on encode_claim_mcp with oversized payload text & causes
+        let big_claim = norma_core.Claim {
+            id: "c3:1122334455667788", seq: 9u64, space: "cap", scope: norma_core.Scope.global(),
+            slot: "rule.big", payload: .Rule { forbid: false, rule: std.text.repeat("rule-文字-", 2_000u64), redirect: .None, pin: true },
+            payload_hash: "ph", trust: .Verified, session: "s1", evidence: "", causes: ["c3:aaaa", "c3:bbbb"],
+            anchors: [], blobs: [], created_ms: 100i64,
+        }
+        let big_cr = norma_store.ClaimResponse {
+            claim: move big_claim, status: .Active, merged: false, superseded_ids: ["c3:cccc"],
+            conflict_id: .None, redact_hits: [],
+        }
+        let cr_out = encode_claim_mcp(big_cr, 1_024u64)
+        assert cr_out.len() <= 1_024u64
+        let cr_v = std.json.Value.parse(cr_out)?
+        assert cr_v.get_view("preview").is_none()
+        assert cr_v.get_view("truncated") == .Some(.Bool { value: true })
+        assert cr_v.get_view("merged") == .Some(.Bool { value: false })
+        let .Some(cr_c) = cr_v.get_view("claim") else { assert false; return }
+        assert cr_c.get_view("id") == .Some(.Str { value: "c3:1122334455667788" })
+        assert cr_c.get_view("slot") == .Some(.Str { value: "rule.big" })
+
+        // 2. encode_deref_mcp post-redaction overflow (blob with multi-byte UTF-8 + provenance + claims)
+        let big_txt = std.text.repeat("段落-abcdef-", 1_600u64)
+        let d_claim = norma_core.Claim {
+            id: "c3:deadbeef00000001", seq: 1u64, space: "cap", scope: norma_core.Scope.global(),
+            slot: "d.item", payload: .Fact { value: "ok", value_type: .Text, cardinality: .Single },
+            payload_hash: "p1", trust: .Verified, session: "s", evidence: "", created_ms: 1i64,
+        }
+        let d_prov = d_claim.clone(); d_prov.id = "c3:deadbeef00000000"; d_prov.seq = 0u64
+        let d_resp = norma_store.DerefResponse {
+            claims: [d_claim],
+            blobs: [norma_store.BlobSlice {
+                meta: norma_core.BlobMeta { blob_id: "b3:0123", kind: .Text, byte_len: big_txt.len(), est_tokens: 4000u32, hint: "h", created_ms: 1i64 },
+                byte_offset: 0u64, byte_len: big_txt.len(), total_bytes: big_txt.len(), truncated: false, text_utf8: .Some(big_txt),
+            }],
+            provenance: [d_prov], not_found: ["missing-1"], total_bytes: 0u64, truncated: false,
+        }
+        let d_out = encode_deref_mcp(mut d_resp, MAX_STANDARD_EGRESS_BYTES)
+        assert d_out.len() <= MAX_STANDARD_EGRESS_BYTES
+        let d_v = std.json.Value.parse(d_out)?
+        assert d_v.get_view("preview").is_none()
+        assert d_v.get_view("truncated") == .Some(.Bool { value: true })
+        assert d_v.get_view("claims").is_some()
+        assert d_v.get_view("blobs").is_some()
+        assert d_v.get_view("total_bytes").is_some()
+        let .Some(d_blobs) = d_v.get_view("blobs") else { assert false; return }
+        if d_blobs.len() > 0u64 {
+            let .Some(b0) = d_blobs.at_view(0u64) else { assert false; return }
+            assert b0.get_view("truncated") == .Some(.Bool { value: true })
+            let .Some(bt_v) = b0.get_view("text_utf8") else { assert false; return }
+            let .Some(bt) = bt_v.as_str() else { assert false; return }
+            assert b0.get_view("byte_len") == .Some(std.json.Value.from_u64(bt.len()))
+        }
+
+        // Single oversized claim inside DerefResponse (post-redaction expansion)
+        let d_big_c = norma_core.Claim {
+            id: "c3:feedface00000001", seq: 2u64, space: "cap", scope: norma_core.Scope.global(),
+            slot: "d.big", payload: .Fact { value: std.text.repeat("redacted-tag-", 1_500u64), value_type: .Text, cardinality: .Single },
+            payload_hash: "p2", trust: .Verified, session: "s", evidence: "", created_ms: 2i64,
+        }
+        let d_resp2 = norma_store.DerefResponse { claims: [d_big_c], blobs: [], provenance: [], not_found: [], total_bytes: 0u64, truncated: false }
+        let d_out2 = encode_deref_mcp(mut d_resp2, MAX_STANDARD_EGRESS_BYTES)
+        assert d_out2.len() <= MAX_STANDARD_EGRESS_BYTES
+        let d_v2 = std.json.Value.parse(d_out2)?
+        assert d_v2.get_view("truncated") == .Some(.Bool { value: true })
+        let .Some(dc2) = d_v2.get_view("claims") else { assert false; return }
+        assert dc2.len() == 1u64
+
+        // 3. mem_inspect(list_tentative=true) with 50 tentative claims (with and without include_doctor=true)
+        let big_val = std.text.repeat("tentative-body-", 24u64)
+        for i in 0u64..50u64 {
+            let t_req = "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"insp\",\"slot\":\"hyp.$i\",\"trust\":\"hypothesis\",\"value\":\"$big_val-$i\"}}}"
+            let .Some(tb) = sess.handle_line_bytes(std.bytes.of_str(t_req)) else { assert false; return }
+            let _ = assert_tool_ok_payload(assert_valid_json(tb)?)?
+        }
+        let i_req = b"{\"jsonrpc\":\"2.0\",\"id\":200,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"space\":\"insp\",\"list_tentative\":true,\"limit\":50}}}"
+        let .Some(ib) = sess.handle_line_bytes(i_req) else { assert false; return }
+        let ip = assert_tool_ok_payload(assert_valid_json(ib)?)?
+        assert std.json.Value.encode(ip).len() <= MAX_STANDARD_EGRESS_BYTES
+        assert ip.get_view("preview").is_none()
+        assert ip.get_view("truncated") == .Some(.Bool { value: true })
+        assert ip.get_view("head_seq").is_some()
+        assert ip.get_view("counts").is_some()
+        let .Some(it_arr) = ip.get_view("tentative") else { assert false; return }
+        assert it_arr.len() > 0u64 && it_arr.len() < 50u64
+
+        let id_req = b"{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"space\":\"insp\",\"list_tentative\":true,\"limit\":50,\"include_doctor\":true}}}"
+        let .Some(idb) = sess.handle_line_bytes(id_req) else { assert false; return }
+        let idp = assert_tool_ok_payload(assert_valid_json(idb)?)?
+        assert std.json.Value.encode(idp).len() <= MAX_STANDARD_EGRESS_BYTES
+        assert idp.get_view("preview").is_none()
+        assert idp.get_view("truncated") == .Some(.Bool { value: true })
+        assert idp.get_view("counts").is_some()
+        assert idp.get_view("head_seq").is_some()
+        let .Some(doc_v) = idp.get_view("doctor") else { assert false; return }
+        assert doc_v.get_view("healthy") == .Some(.Bool { value: true })
+
+        // Doctor overflow trimming fallback
+        let many_warns: Vec<str> = []
+        for i in 0u64..80u64 { many_warns.push("warning-detail-entry-$i-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") }
+        let huge_doc = norma_store.DoctorReport {
+            healthy: false, version: "2.0.0", head_seq: 51u64, total_claims: 51u64, total_blobs: 0u64,
+            log_chain_ok: true, redactor_ok: true, permissions_ok: true,
+            checks: ["log:ok", "blobs:ok"], errors: [], had_torn_tail: false, orphan_tmp_count: 0u64, warnings: many_warns,
+        }
+        let min_insp = norma_store.InspectResponse {
+            space: .Some("insp"), head_seq: 51u64, spaces: ["insp"], total_claims: 51u64, total_blobs: 0u64,
+            counts: Map.new(), contested: [], tentative: [], drifted: [], history: [],
+        }
+        let doc_out = encode_inspect_mcp(min_insp, .Some(huge_doc), 1_024u64)
+        assert doc_out.len() <= 1_024u64
+        let doc_parsed = std.json.Value.parse(doc_out)?
+        assert doc_parsed.get_view("truncated") == .Some(.Bool { value: true })
+        assert doc_parsed.get_view("doctor").is_some()
+    }
+}
+
+test "P3-4: duplicate tools/call param keys and non-object ping params fail with -32602" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = norma_store.Store.open("/mcp-proto-p34", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig {})
+        defer McpSession.close(move sess)
+
+        // Duplicate name, arguments, and _meta
+        let dup_name = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"name\":\"mem_deref\",\"arguments\":{}}}"
+        let .Some(dn) = sess.handle_line_bytes(dup_name) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(dn)?, -32602i64)
+
+        let dup_args = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{},\"arguments\":{}}}"
+        let .Some(da) = sess.handle_line_bytes(dup_args) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(da)?, -32602i64)
+
+        let dup_meta = b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{},\"_meta\":{},\"_meta\":{}}}"
+        let .Some(dm) = sess.handle_line_bytes(dup_meta) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(dm)?, -32602i64)
+
+        // ping with params: [] fails with -32602; params: {} and omitted succeed
+        let ping_arr = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\",\"params\":[]}"
+        let .Some(pa) = sess.handle_line_bytes(ping_arr) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(pa)?, -32602i64)
+
+        let ping_obj = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\",\"params\":{}}"
+        let .Some(po) = sess.handle_line_bytes(ping_obj) else { assert false; return }
+        assert assert_valid_json(po)?.get_view("result").is_some()
+
+        let ping_none = b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}"
+        let .Some(pn) = sess.handle_line_bytes(ping_none) else { assert false; return }
+        assert assert_valid_json(pn)?.get_view("result").is_some()
+    }
+}
+
+test "same-head_seq store replacement invalidates wire_cache and idemp_cache via reload_generation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let dir_a = "/mcp-repl-a"
+        let dir_b = "/mcp-repl-b"
+        {
+            let st_a = norma_store.Store.open(dir_a, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move st_a)
+        }
+        let st = norma_store.Store.open(dir_a, norma_store.StoreConfig { lazy_lock: true })?
+        let sess = McpSession.new(move st, McpConfig {})
+        defer McpSession.close(move sess)
+
+        // Write claim with idempotency_key -> head_seq == 1
+        let c1 = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k\",\"value\":\"old-val\",\"idempotency_key\":\"ik1\"}}}"
+        let .Some(c1_b) = sess.handle_line_bytes(c1) else { assert false; return }
+        let c1_p = assert_tool_ok_payload(assert_valid_json(c1_b)?)?
+        assert std.text.contains(std.json.Value.encode(c1_p), "old-val")
+
+        // Warm wire_cache at head_seq == 1
+        let pq = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"rep\",\"query\":\"k\"}}}"
+        let .Some(p1_b) = sess.handle_line_bytes(pq) else { assert false; return }
+        assert std.text.contains(std.text.from_utf8_slice(p1_b)?, "old-val")
+
+        // Build replacement store with head_seq == 1 and different value
+        {
+            let st_b = norma_store.Store.open(dir_b, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move st_b)
+            let _ = st_b.claim(norma_store.ClaimRequest {
+                space: "rep", slot: "k", payload: .Fact { value: "new-replaced-val", value_type: .Text, cardinality: .Single },
+            })?
+        }
+        // Replace store files at same head_seq (1)
+        for fname in ["norma.log", "norma.snap", "norma.blobs"] {
+            let dst = std.path.join(dir_a, fname)
+            let src = std.path.join(dir_b, fname)
+            let _ = try std.sys.Fs.remove(dst)
+            if std.sys.Fs.exists(src)? { std.sys.Fs.rename(src, dst)? }
+        }
+
+        // mem_project MUST invalidate wire_cache despite identical head_seq == 1
+        let .Some(p2_b) = sess.handle_line_bytes(pq) else { assert false; return }
+        let p2_s = std.text.from_utf8_slice(p2_b)?
+        assert std.text.contains(p2_s, "new-replaced-val")
+        assert !std.text.contains(p2_s, "old-val")
+
+        // Repeat claim with same idempotency_key MUST NOT return stale cached old-val
+        let c2 = b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k2\",\"value\":\"fresh-after-replace\",\"idempotency_key\":\"ik1\"}}}"
+        let .Some(c2_b) = sess.handle_line_bytes(c2) else { assert false; return }
+        let c2_p = assert_tool_ok_payload(assert_valid_json(c2_b)?)?
+        let c2_s = std.json.Value.encode(c2_p)
+        assert std.text.contains(c2_s, "fresh-after-replace")
+        assert !std.text.contains(c2_s, "old-val")
+        assert c2_p.get_view("merged") == .Some(.Bool { value: false })
+
+        // Also verify idemp_cache invalidation directly when mem_claim is the FIRST call after replacement
+        let dir_c = "/mcp-repl-c"
+        {
+            let st_c = norma_store.Store.open(dir_c, norma_store.StoreConfig {})?
+            defer norma_store.Store.close(move st_c)
+            let _ = st_c.claim(norma_store.ClaimRequest {
+                space: "rep", slot: "k", payload: .Fact { value: "third-replaced-val", value_type: .Text, cardinality: .Single },
+            })?
+        }
+        // First write in this state with ik2 -> head_seq == 3, wait: swap in dir_c (head_seq == 1) and immediately replay ik1!
+        for fname in ["norma.log", "norma.snap", "norma.blobs"] {
+            let dst = std.path.join(dir_a, fname)
+            let src = std.path.join(dir_c, fname)
+            let _ = try std.sys.Fs.remove(dst)
+            if std.sys.Fs.exists(src)? { std.sys.Fs.rename(src, dst)? }
+        }
+        let c3 = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k3\",\"value\":\"direct-after-replace\",\"idempotency_key\":\"ik1\"}}}"
+        let .Some(c3_b) = sess.handle_line_bytes(c3) else { assert false; return }
+        let c3_p = assert_tool_ok_payload(assert_valid_json(c3_b)?)?
+        let c3_s = std.json.Value.encode(c3_p)
+        assert std.text.contains(c3_s, "direct-after-replace")
+        assert !std.text.contains(c3_s, "fresh-after-replace")
+        assert c3_p.get_view("merged") == .Some(.Bool { value: false })
+    }
+}

@@ -37,6 +37,7 @@ pub linear struct McpSession {
     priv clean_slots: Set<str>
     priv wire_cache: Map<str, WireCacheEntry>
     priv wire_cache_head: u64
+    priv store_gen: u64
     priv tools_list_raw: Option<str>
     priv initialized: bool
 }
@@ -45,10 +46,28 @@ priv enum ToolFail { Tool { msg: str }, Rpc { code: i32, msg: str } }
 
 pub fn McpSession.new(move store: norma_store.Store, cfg: McpConfig) -> McpSession {
     let head = store.head_seq()
+    let gen = store.reload_generation()
     McpSession {
         store: move store, cfg: cfg.clone(), redactor: norma_core.Redactor.compiled(),
         idemp_cache: Map.new(), clean_ids: Set.new(), clean_prefixes: Set.new(), clean_slots: Set.new(),
-        wire_cache: Map.new(), wire_cache_head: head, tools_list_raw: .None, initialized: false,
+        wire_cache: Map.new(), wire_cache_head: head, store_gen: gen, tools_list_raw: .None, initialized: false,
+    }
+}
+
+priv fn sync_session_caches(mut s: McpSession) {
+    let cur_gen = s.store.reload_generation()
+    let cur_head = s.store.head_seq()
+    if cur_gen != s.store_gen {
+        s.wire_cache.clear()
+        s.idemp_cache.clear()
+        s.clean_ids.clear()
+        s.clean_prefixes.clear()
+        s.clean_slots.clear()
+        s.store_gen = cur_gen
+        s.wire_cache_head = cur_head
+    } else if cur_head != s.wire_cache_head {
+        s.wire_cache.clear()
+        s.wire_cache_head = cur_head
     }
 }
 
@@ -171,6 +190,10 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { ToolFail, norma_store.StoreError }
 {
     let cache_key = norma_store.scoped_idempotency_key(args.space, args.idempotency_key)
+    if cache_key.is_some() {
+        provide { norma_store.ReadOnlyFs } { s.store.sync_from_disk_if_stale()? }
+        sync_session_caches(mut s)
+    }
     if cache_key is .Some(ck) && s.idemp_cache.get_view_str(ck) is .Some(cached) { return cached.to_owned() }
 
     let trust = match args.trust { .Some(raw) => core_ok(move (try norma_core.parse_trust(raw)))?, .None => norma_core.Trust.Verified }
@@ -212,6 +235,7 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
                     s.store.sync_from_disk_if_stale()?
                     s.store.deref(norma_store.DerefRequest { ids: [value.clone()], byte_limit: 1u64 })?
                 }
+                sync_session_caches(mut s)
                 if !check_dr.not_found.is_empty() || check_dr.blobs.is_empty() {
                     fail ToolFail.Tool { msg: "blob not found (upload blob_data first)" }
                 }
@@ -269,11 +293,12 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
         evidence: args.evidence, causes: args.causes, read_cut_seq: args.read_cut_seq, anchors: anchors,
         blobs: blobs, inline_blob: move inline_blob, override_stale: args.override_stale, idempotency_key: args.idempotency_key,
     })?
+    sync_session_caches(mut s)
     s.wire_cache.clear()
     s.wire_cache_head = s.store.head_seq()
+    s.store_gen = s.store.reload_generation()
     let _ = scrub_claim_cached(mut s.redactor, mut resp.claim, mut s.clean_ids)
-    let enc_claim = std.json.encode(resp)
-    let json_text = cap_egress_json(move enc_claim, MAX_STANDARD_EGRESS_BYTES)
+    let json_text = encode_claim_mcp(resp, MAX_STANDARD_EGRESS_BYTES)
     if cache_key is .Some(ck) {
         if s.idemp_cache.len() >= MAX_IDEMP_CACHE_ENTRIES { s.idemp_cache = Map.new() }
         s.idemp_cache.insert(ck, json_text.clone())
@@ -292,8 +317,8 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
         let a = decode_tool_args<MemProjectArgs>(args_raw)?
         let eff_ws = if a.check_anchors { norma_store.confine_workspace_dir(s.cfg.workspace_dir, a.workspace_dir, true)? } else { a.workspace_dir.clone() }
         provide { norma_store.ReadOnlyFs } { s.store.sync_from_disk_if_stale()? }
+        sync_session_caches(mut s)
         let cur_head = s.store.head_seq()
-        if cur_head != s.wire_cache_head { s.wire_cache.clear(); s.wire_cache_head = cur_head }
         let eff_sess = resolve_session(a.session, s.cfg.session)
         let eff_scope_sess = resolve_target_scope_session(a.session, s.cfg.session)
         let can_cache = !a.check_anchors && a.as_of_ms.is_none()
@@ -338,9 +363,9 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
                 space: a.space, ids: a.ids, byte_offset: a.byte_offset, byte_limit: a.byte_limit, include_provenance: a.include_provenance,
             })?
         }
+        sync_session_caches(mut s)
         scrub_deref_resp(mut s.redactor, mut resp, mut s.clean_ids)
-        let enc_deref = std.json.encode(resp)
-        return tool_result_outcome(cap_egress_json(move enc_deref, MAX_STANDARD_EGRESS_BYTES), false)
+        return tool_result_outcome(encode_deref_mcp(mut resp, MAX_STANDARD_EGRESS_BYTES), false)
     }
     let a = decode_tool_args<MemInspectArgs>(args_raw)?
     let eff_ws = if a.check_anchors { norma_store.confine_workspace_dir(s.cfg.workspace_dir, a.workspace_dir, true)? } else { a.workspace_dir.clone() }
@@ -354,19 +379,14 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
         let d: Option<norma_store.DoctorReport> = if a.include_doctor { .Some(s.store.doctor()) } else { .None }
         (r, d)
     }
+    sync_session_caches(mut s)
     scrub_inspect_resp(mut s.redactor, mut resp, mut s.clean_ids, mut s.clean_slots)
-    let encoded = std.json.encode(resp)
     if doc_opt is .Some(doc) {
-        scrub_doctor_report(mut s.redactor, mut doc)
-        if encoded.len() >= 2u64 && std.text.byte(encoded, encoded.len() - 1u64) == '}' {
-            let combined = encoded[0..(encoded.len() - 1u64)].clone()
-            combined.push(",\"doctor\":")
-            combined.push(std.json.encode(doc))
-            combined.push("}")
-            return tool_result_outcome(cap_egress_json(move combined, MAX_STANDARD_EGRESS_BYTES), false)
-        }
+        let d2 = doc.clone()
+        scrub_doctor_report(mut s.redactor, mut d2)
+        doc_opt = .Some(move d2)
     }
-    tool_result_outcome(cap_egress_json(move encoded, MAX_STANDARD_EGRESS_BYTES), false)
+    tool_result_outcome(encode_inspect_mcp(resp, doc_opt, MAX_STANDARD_EGRESS_BYTES), false)
 }
 
 priv fn handle_tools_call(mut s: McpSession, params_opt: Option<str>) -> jsonrpc.Outcome
@@ -379,19 +399,29 @@ priv fn handle_tools_call(mut s: McpSession, params_opt: Option<str>) -> jsonrpc
     if kind != .Object { return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "params must be an object") } }
     let tool_name: Option<str> = .None
     let args_raw: [u8] = b"{}"
+    let seen_name = false
+    let seen_args = false
+    let seen_meta = false
     while true {
         let f_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "invalid params json") } }
         let .Some(f) = f_opt else { break }
         if f.key_eq("name") {
+            if seen_name { return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "duplicate parameter field") } }
+            seen_name = true
             let nm = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "tool name must be a string") } }
             tool_name = .Some(nm)
         } else if f.key_eq("arguments") {
+            if seen_args { return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "duplicate parameter field") } }
+            seen_args = true
             let ak = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "invalid arguments") } }
             if ak == .Null { args_raw = b"{}" }
             else if ak == .Object {
                 args_raw = try { f.value.raw()? } catch { std.json.Bad { .. } => return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "invalid arguments") } }
             } else { return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "arguments must be an object") } }
-        } else if !f.key_eq("_meta") {
+        } else if f.key_eq("_meta") {
+            if seen_meta { return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "duplicate parameter field") } }
+            seen_meta = true
+        } else {
             return .Error { error: sess_rpc_err(mut s, jsonrpc.ERR_INVALID_PARAMS, "unknown parameter field") }
         }
     }
@@ -434,6 +464,7 @@ priv fn dispatch_request(mut s: McpSession, req: jsonrpc.Request) -> jsonrpc.Res
         return jsonrpc.Response { id: move id, outcome: .Result { raw: raw } }
     }
     if method == "ping" {
+        try { validate_opt_object_params(mut s, req.params)? } catch { e => return jsonrpc.Response.err(move id, move e) }
         return jsonrpc.Response { id: move id, outcome: .Result { raw: "{}" } }
     }
     if std.text.starts_with(method, "notifications/") {

@@ -323,13 +323,15 @@ priv fn write_compact_project_json(
 }
 
 priv fn encode_project_mcp(resp: norma_store.ProjectResponse, verbose: bool, max_bytes: u64) -> str {
+    let dropped_verbose = false
     if verbose {
         let full = std.json.encode(resp)
         if full.len() <= max_bytes { return full }
+        dropped_verbose = true
     }
-    let p0 = write_compact_project_json(resp, .None, resp.hits.len(), 16u64, true, true, true, false)
+    let p0 = write_compact_project_json(resp, .None, resp.hits.len(), 16u64, true, true, true, dropped_verbose || resp.overflow_handles.len() > 16u64)
     if p0.len() <= max_bytes { return p0 }
-    let p1 = write_compact_project_json(resp, .None, resp.hits.len(), 0u64, false, true, true, false)
+    let p1 = write_compact_project_json(resp, .None, resp.hits.len(), 0u64, false, true, true, true)
     if p1.len() <= max_bytes { return p1 }
     // Keep the context and the longest leading hit list that fits. Dropping
     // all hits without a marker made a clipped result look like a miss.
@@ -349,23 +351,472 @@ priv fn encode_project_mcp(resp: norma_store.ProjectResponse, verbose: bool, max
     let avail = max_bytes - shell.len()
     let cap = if avail < resp.full_text.len() { avail } else { resp.full_text.len() }
     while true {
+        if cap == 0u64 { return shell }
         let ft = truncate_utf8_bytes(resp.full_text, cap)
         let cand = write_compact_project_json(resp, .Some(ft), 0u64, 0u64, false, false, false, true)
-        if cand.len() <= max_bytes || cap == 0u64 { return cand }
+        if cand.len() <= max_bytes { return cand }
         let over = cand.len() - max_bytes
         cap = if cap > over + 32u64 { cap - over - 32u64 } else if cap > over { cap - over } else { cap / 2u64 }
     }
     shell
 }
 
-priv fn cap_egress_json(move encoded: str, max_bytes: u64) -> str {
-    if encoded.len() <= max_bytes { return move encoded }
-    let cap = if max_bytes > 96u64 { (max_bytes - 96u64) / 2u64 } else { 0u64 }
-    let ob = std.json.object()
-    ob.push("truncated", .Bool { value: true })
-    ob.push("max_bytes", std.json.Value.from_u64(max_bytes))
-    ob.push("original_bytes", std.json.Value.from_u64(encoded.len()))
-    ob.push("preview", .Str { value: truncate_utf8_bytes(encoded, cap) })
-    let wrapped = std.json.Value.encode(ob.finish())
-    if wrapped.len() <= max_bytes { wrapped } else { "{\"truncated\":true}" }
+priv fn clipped_with_marker(orig: str, max_prefix_bytes: u64) -> str {
+    if max_prefix_bytes >= orig.len() { return orig.clone() }
+    let end = std.text.floor_char_boundary(orig, max_prefix_bytes)
+    let out = orig[0..end].clone()
+    out.push("...[truncated]")
+    out
+}
+
+priv fn write_claim_resp_json(
+    claim: norma_core.Claim,
+    status: norma_core.DerivedStatus,
+    merged: bool,
+    sup_ids: Vec<str>,
+    conflict_id: Option<str>,
+    redact_hits: Vec<norma_core.RedactHit>,
+    mark_truncated: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(1_024u64)
+    w.object { mut w =>
+        w.field("claim", claim)
+        w.field("status", status)
+        w.field_bool("merged", merged)
+        w.field("superseded_ids", sup_ids)
+        w.field("conflict_id", conflict_id)
+        w.field("redact_hits", redact_hits)
+        if mark_truncated { w.field_bool("truncated", true) }
+    }
+    w.finish()
+}
+
+priv fn write_minimal_claim_resp_json(resp: norma_store.ClaimResponse, max_bytes: u64) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.object { mut w =>
+        w.field_object("claim") { mut w =>
+            w.field_str("id", resp.claim.id)
+            w.field_u64("seq", resp.claim.seq)
+            w.field_str("slot", resp.claim.slot)
+        }
+        w.field("status", resp.status)
+        w.field_bool("merged", resp.merged)
+        w.field("conflict_id", resp.conflict_id)
+        w.field_bool("truncated", true)
+    }
+    let min_json = w.finish()
+    if min_json.len() <= max_bytes { min_json } else { "{\"truncated\":true}" }
+}
+
+priv fn pop_tail<T>(mut xs: Vec<T>) {
+    if !xs.is_empty() { xs.truncate(xs.len() - 1u64) }
+}
+
+priv enum ClaimRenderCtx {
+    ClaimResp {
+        status: norma_core.DerivedStatus
+        merged: bool
+        sup: Vec<str>
+        conflict_id: Option<str>
+        rhits: Vec<norma_core.RedactHit>
+    }
+    DerefSingle
+}
+
+priv fn render_claim_ctx(ctx: ClaimRenderCtx, c: norma_core.Claim) -> str {
+    match ctx {
+        .ClaimResp { status, merged, sup, conflict_id, rhits } =>
+            write_claim_resp_json(c, status, merged, sup, conflict_id, rhits, true)
+        .DerefSingle => {
+            let r2 = norma_store.DerefResponse {
+                claims: [c.clone()], blobs: [], provenance: [], not_found: [], total_bytes: 0u64, truncated: true,
+            }
+            encode_deref_with_total(mut r2)
+        }
+    }
+}
+
+priv fn fit_str_with_marker(orig: str, max_bytes: u64, render: str -> str) -> Option<(str, str)> {
+    let empty_enc = render("")
+    if empty_enc.len() > max_bytes { return .None }
+    let best_s = ""
+    let best_enc = move empty_enc
+    if orig.is_empty() { return .Some((best_s, move best_enc)) }
+    let m0 = clipped_with_marker(orig, 0u64)
+    let m0_enc = render(m0)
+    if m0_enc.len() > max_bytes { return .Some((best_s, move best_enc)) }
+    best_s = move m0
+    best_enc = move m0_enc
+    let lo: u64 = 0u64
+    let hi = orig.len()
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cand_s = clipped_with_marker(orig, mid)
+        let cand_enc = render(cand_s)
+        if cand_enc.len() <= max_bytes { lo = mid; best_s = move cand_s; best_enc = move cand_enc }
+        else { hi = mid }
+    }
+    .Some((best_s, move best_enc))
+}
+
+priv fn fit_claim_payload(mut c: norma_core.Claim, max_bytes: u64, ctx: ClaimRenderCtx) -> Option<str> {
+    match c.payload {
+        .Fact { value, value_type, cardinality } => {
+            if fit_str_with_marker(value, max_bytes, { s =>
+                let c2 = c.clone()
+                c2.payload = .Fact { value: s.clone(), value_type: value_type, cardinality: cardinality }
+                render_claim_ctx(ctx, c2)
+            }) is .Some((_, enc)) { return .Some(move enc) }
+            c.payload = .Fact { value: "", value_type: value_type, cardinality: cardinality }
+            .None
+        }
+        .Rule { forbid, rule, redirect, pin } => {
+            if fit_str_with_marker(rule, max_bytes, { s =>
+                let c2 = c.clone()
+                c2.payload = .Rule { forbid: forbid, rule: s.clone(), redirect: redirect.clone(), pin: pin }
+                render_claim_ctx(ctx, c2)
+            }) is .Some((_, enc)) { return .Some(move enc) }
+            if redirect is .Some(redir) {
+                if fit_str_with_marker(redir, max_bytes, { s =>
+                    let c2 = c.clone()
+                    c2.payload = .Rule { forbid: forbid, rule: "", redirect: .Some(s.clone()), pin: pin }
+                    render_claim_ctx(ctx, c2)
+                }) is .Some((_, enc)) { return .Some(move enc) }
+                c.payload = .Rule { forbid: forbid, rule: "", redirect: .Some(""), pin: pin }
+            } else {
+                c.payload = .Rule { forbid: forbid, rule: "", redirect: .None, pin: pin }
+            }
+            .None
+        }
+        .Procedure { triggers, steps, expect } => {
+            let cur_triggers = triggers.clone()
+            let cur_steps = steps.clone()
+            if fit_str_with_marker(expect, max_bytes, { s =>
+                let c2 = c.clone()
+                c2.payload = .Procedure { triggers: cur_triggers.clone(), steps: cur_steps.clone(), expect: s.clone() }
+                render_claim_ctx(ctx, c2)
+            }) is .Some((_, enc)) { return .Some(move enc) }
+            while !cur_triggers.is_empty() {
+                pop_tail(mut cur_triggers)
+                c.payload = .Procedure { triggers: cur_triggers.clone(), steps: cur_steps.clone(), expect: "" }
+                let enc = render_claim_ctx(ctx, c.clone())
+                if enc.len() <= max_bytes { return .Some(move enc) }
+            }
+            while cur_steps.len() > 1u64 {
+                pop_tail(mut cur_steps)
+                c.payload = .Procedure { triggers: [], steps: cur_steps.clone(), expect: "" }
+                let enc = render_claim_ctx(ctx, c.clone())
+                if enc.len() <= max_bytes { return .Some(move enc) }
+            }
+            if cur_steps.len() == 1u64 {
+                let only_step = cur_steps[0].clone()
+                if fit_str_with_marker(only_step, max_bytes, { s =>
+                    let c2 = c.clone()
+                    c2.payload = .Procedure { triggers: [], steps: [s.clone()], expect: "" }
+                    render_claim_ctx(ctx, c2)
+                }) is .Some((_, enc)) { return .Some(move enc) }
+                cur_steps = []
+            }
+            c.payload = .Procedure { triggers: [], steps: move cur_steps, expect: "" }
+            .None
+        }
+        .Blob { blob_id, hint } => {
+            if fit_str_with_marker(hint, max_bytes, { s =>
+                let c2 = c.clone()
+                c2.payload = .Blob { blob_id: blob_id.clone(), hint: s.clone() }
+                render_claim_ctx(ctx, c2)
+            }) is .Some((_, enc)) { return .Some(move enc) }
+            c.payload = .Blob { blob_id: blob_id.clone(), hint: "" }
+            .None
+        }
+        .Retract { reason } => {
+            if fit_str_with_marker(reason, max_bytes, { s =>
+                let c2 = c.clone()
+                c2.payload = .Retract { reason: s.clone() }
+                render_claim_ctx(ctx, c2)
+            }) is .Some((_, enc)) { return .Some(move enc) }
+            c.payload = .Retract { reason: "" }
+            .None
+        }
+    }
+}
+
+priv fn shrink_claim_in_place(mut c: norma_core.Claim, max_bytes: u64, ctx: ClaimRenderCtx) -> Option<str> {
+    let orig_ev = c.evidence.clone()
+    if fit_str_with_marker(orig_ev, max_bytes, { s =>
+        let c2 = c.clone()
+        c2.evidence = s.clone()
+        render_claim_ctx(ctx, c2)
+    }) is .Some((_, enc)) { return .Some(move enc) }
+    c.evidence = ""
+    if fit_claim_payload(mut c, max_bytes, ctx) is .Some(enc) { return .Some(move enc) }
+    while !c.causes.is_empty() {
+        pop_tail(mut c.causes)
+        let enc = render_claim_ctx(ctx, c)
+        if enc.len() <= max_bytes { return .Some(move enc) }
+    }
+    while !c.anchors.is_empty() {
+        pop_tail(mut c.anchors)
+        let enc = render_claim_ctx(ctx, c)
+        if enc.len() <= max_bytes { return .Some(move enc) }
+    }
+    .None
+}
+
+priv fn encode_claim_mcp(resp: norma_store.ClaimResponse, max_bytes: u64) -> str {
+    let full = std.json.encode(resp)
+    if full.len() <= max_bytes { return full }
+    let c = resp.claim.clone()
+    let sup = resp.superseded_ids.clone()
+    let rhits = resp.redact_hits.clone()
+    let orig_ev = c.evidence.clone()
+    if fit_str_with_marker(orig_ev, max_bytes, { s =>
+        let c2 = c.clone()
+        c2.evidence = s.clone()
+        write_claim_resp_json(c2, resp.status, resp.merged, sup.clone(), resp.conflict_id.clone(), rhits.clone(), true)
+    }) is .Some((_, enc)) { return move enc }
+    c.evidence = ""
+    let payload_trimmed = false
+    if std.json.encode(c.payload).len() > 512u64 {
+        payload_trimmed = true
+        let ctx = ClaimRenderCtx.ClaimResp {
+            status: resp.status, merged: resp.merged, sup: sup.clone(), conflict_id: resp.conflict_id.clone(), rhits: rhits.clone(),
+        }
+        if fit_claim_payload(mut c, max_bytes, ctx) is .Some(enc) { return move enc }
+    }
+    while !c.causes.is_empty() {
+        pop_tail(mut c.causes)
+        let enc = write_claim_resp_json(c, resp.status, resp.merged, sup, resp.conflict_id, rhits, true)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    while !sup.is_empty() {
+        pop_tail(mut sup)
+        let enc = write_claim_resp_json(c, resp.status, resp.merged, sup, resp.conflict_id, rhits, true)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    while !c.anchors.is_empty() {
+        pop_tail(mut c.anchors)
+        let enc = write_claim_resp_json(c, resp.status, resp.merged, sup, resp.conflict_id, rhits, true)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    while !rhits.is_empty() {
+        pop_tail(mut rhits)
+        let enc = write_claim_resp_json(c, resp.status, resp.merged, sup, resp.conflict_id, rhits, true)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    if !payload_trimmed {
+        let ctx_empty = ClaimRenderCtx.ClaimResp {
+            status: resp.status, merged: resp.merged, sup: [], conflict_id: resp.conflict_id.clone(), rhits: [],
+        }
+        if fit_claim_payload(mut c, max_bytes, ctx_empty) is .Some(enc) { return move enc }
+        let enc = write_claim_resp_json(c, resp.status, resp.merged, [], resp.conflict_id, [], true)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    write_minimal_claim_resp_json(resp, max_bytes)
+}
+
+priv fn recompute_deref_total_bytes(d: norma_store.DerefResponse) -> u64 {
+    let total: u64 = 0u64
+    for b in d.blobs { total += b.byte_len }
+    for c in d.claims { total += std.json.encode(c).len() }
+    for p in d.provenance { total += std.json.encode(p).len() }
+    total
+}
+
+priv fn encode_deref_with_total(mut resp: norma_store.DerefResponse) -> str {
+    resp.total_bytes = recompute_deref_total_bytes(resp)
+    std.json.encode(resp)
+}
+
+priv fn encode_deref_mcp(mut resp: norma_store.DerefResponse, max_bytes: u64) -> str {
+    let full = std.json.encode(resp)
+    if full.len() <= max_bytes { return full }
+    resp.truncated = true
+    let enc = encode_deref_with_total(mut resp)
+    if enc.len() <= max_bytes { return move enc }
+    while !resp.provenance.is_empty() {
+        pop_tail(mut resp.provenance)
+        enc = encode_deref_with_total(mut resp)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    while !resp.blobs.is_empty() {
+        let last = resp.blobs.len() - 1u64
+        while true {
+            let txt_opt = resp.blobs[last].text_utf8.clone()
+            let .Some(txt) = txt_opt else { break }
+            if txt.is_empty() { break }
+            let over = enc.len() - max_bytes
+            let next_len = if txt.len() > over { txt.len() - over } else { 0u64 }
+            let end = std.text.floor_char_boundary(txt, next_len)
+            resp.blobs[last].text_utf8 = .Some(txt[0..end].clone())
+            resp.blobs[last].byte_len = end
+            resp.blobs[last].truncated = true
+            enc = encode_deref_with_total(mut resp)
+            if enc.len() <= max_bytes { return move enc }
+            if end == 0u64 { break }
+        }
+        pop_tail(mut resp.blobs)
+        enc = encode_deref_with_total(mut resp)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    while !resp.not_found.is_empty() {
+        pop_tail(mut resp.not_found)
+        enc = encode_deref_with_total(mut resp)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    while resp.claims.len() > 1u64 {
+        pop_tail(mut resp.claims)
+        enc = encode_deref_with_total(mut resp)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    if resp.claims.len() == 1u64 {
+        let c0 = resp.claims[0].clone()
+        if shrink_claim_in_place(mut c0, max_bytes, .DerefSingle) is .Some(shrunk) { return move shrunk }
+        pop_tail(mut resp.claims)
+        enc = encode_deref_with_total(mut resp)
+        if enc.len() <= max_bytes { return move enc }
+    }
+    let empty_resp = norma_store.DerefResponse {
+        claims: [], blobs: [], provenance: [], not_found: [], total_bytes: 0u64, truncated: true,
+    }
+    let min_json = std.json.encode(empty_resp)
+    if min_json.len() <= max_bytes { min_json } else { "{\"truncated\":true}" }
+}
+
+priv fn slice_claims_prefix(xs: [norma_core.Claim], n: u64) -> Vec<norma_core.Claim> {
+    let lim = if xs.len() < n { xs.len() } else { n }
+    let out: Vec<norma_core.Claim> = Vec.with_capacity(lim)
+    for i in 0u64..lim { out.push(xs[i].clone()) }
+    out
+}
+
+priv fn slice_conflicts_prefix(xs: [norma_store.ConflictSummary], n: u64) -> Vec<norma_store.ConflictSummary> {
+    let lim = if xs.len() < n { xs.len() } else { n }
+    let out: Vec<norma_store.ConflictSummary> = Vec.with_capacity(lim)
+    for i in 0u64..lim { out.push(xs[i].clone()) }
+    out
+}
+
+priv fn slice_strs_prefix(xs: [str], n: u64) -> Vec<str> {
+    let lim = if xs.len() < n { xs.len() } else { n }
+    let out: Vec<str> = Vec.with_capacity(lim)
+    for i in 0u64..lim { out.push(xs[i].clone()) }
+    out
+}
+
+priv fn write_inspect_json(
+    resp: norma_store.InspectResponse,
+    doc_opt: Option<norma_store.DoctorReport>,
+    sp_lim: u64,
+    c_lim: u64,
+    t_lim: u64,
+    d_lim: u64,
+    h_lim: u64,
+    mark_truncated: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(2_048u64)
+    w.object { mut w =>
+        w.field("space", resp.space)
+        w.field_u64("head_seq", resp.head_seq)
+        let s_n = if resp.spaces.len() < sp_lim { resp.spaces.len() } else { sp_lim }
+        w.field_array("spaces") { mut w =>
+            for i in 0u64..s_n { w.str(resp.spaces[i]) }
+        }
+        w.field_u64("total_claims", resp.total_claims)
+        w.field_u64("total_blobs", resp.total_blobs)
+        w.field("counts", resp.counts)
+        w.field("contested", slice_conflicts_prefix(resp.contested.view_of(), c_lim))
+        w.field("tentative", slice_claims_prefix(resp.tentative.view_of(), t_lim))
+        w.field("drifted", slice_claims_prefix(resp.drifted.view_of(), d_lim))
+        w.field("history", slice_claims_prefix(resp.history.view_of(), h_lim))
+        if doc_opt is .Some(doc) { w.field("doctor", doc) }
+        if mark_truncated { w.field_bool("truncated", true) }
+    }
+    w.finish()
+}
+
+priv fn bsearch_max_fit(total: u64, max_bytes: u64, render: u64 -> str) -> Option<str> {
+    let best = render(0u64)
+    if best.len() > max_bytes { return .None }
+    if total == 0u64 { return .Some(move best) }
+    let lo: u64 = 0u64
+    let hi = total
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cand = render(mid)
+        if cand.len() <= max_bytes { lo = mid; best = move cand }
+        else { hi = mid }
+    }
+    .Some(move best)
+}
+
+priv fn encode_inspect_mcp(
+    resp: norma_store.InspectResponse,
+    doc_opt: Option<norma_store.DoctorReport>,
+    max_bytes: u64,
+) -> str {
+    let sp_full = resp.spaces.len()
+    let c_full = resp.contested.len()
+    let t_full = resp.tentative.len()
+    let d_full = resp.drifted.len()
+    let h_full = resp.history.len()
+    let full = write_inspect_json(resp, doc_opt, sp_full, c_full, t_full, d_full, h_full, false)
+    if full.len() <= max_bytes { return move full }
+    if bsearch_max_fit(h_full, max_bytes, { n =>
+        write_inspect_json(resp, doc_opt.clone(), sp_full, c_full, t_full, d_full, n, true)
+    }) is .Some(fit) { return move fit }
+    if bsearch_max_fit(d_full, max_bytes, { n =>
+        write_inspect_json(resp, doc_opt.clone(), sp_full, c_full, t_full, n, 0u64, true)
+    }) is .Some(fit) { return move fit }
+    if bsearch_max_fit(t_full, max_bytes, { n =>
+        write_inspect_json(resp, doc_opt.clone(), sp_full, c_full, n, 0u64, 0u64, true)
+    }) is .Some(fit) { return move fit }
+    if bsearch_max_fit(c_full, max_bytes, { n =>
+        write_inspect_json(resp, doc_opt.clone(), sp_full, n, 0u64, 0u64, 0u64, true)
+    }) is .Some(fit) { return move fit }
+    if bsearch_max_fit(sp_full, max_bytes, { n =>
+        write_inspect_json(resp, doc_opt.clone(), n, 0u64, 0u64, 0u64, 0u64, true)
+    }) is .Some(fit) { return move fit }
+    if doc_opt is .Some(doc) {
+        let orig_w = doc.warnings.clone()
+        let orig_e = doc.errors.clone()
+        let orig_c = doc.checks.clone()
+        if bsearch_max_fit(orig_w.len(), max_bytes, { n =>
+            let d2 = doc.clone(); d2.warnings = slice_strs_prefix(orig_w.view_of(), n)
+            write_inspect_json(resp, .Some(d2), 0u64, 0u64, 0u64, 0u64, 0u64, true)
+        }) is .Some(fit) { return move fit }
+        if bsearch_max_fit(orig_e.len(), max_bytes, { n =>
+            let d2 = doc.clone(); d2.warnings = []; d2.errors = slice_strs_prefix(orig_e.view_of(), n)
+            write_inspect_json(resp, .Some(d2), 0u64, 0u64, 0u64, 0u64, 0u64, true)
+        }) is .Some(fit) { return move fit }
+        if bsearch_max_fit(orig_c.len(), max_bytes, { n =>
+            let d2 = doc.clone(); d2.warnings = []; d2.errors = []; d2.checks = slice_strs_prefix(orig_c.view_of(), n)
+            write_inspect_json(resp, .Some(d2), 0u64, 0u64, 0u64, 0u64, 0u64, true)
+        }) is .Some(fit) { return move fit }
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.object { mut w =>
+        w.field("space", resp.space)
+        w.field_u64("head_seq", resp.head_seq)
+        w.field_array("spaces") { _w => {} }
+        w.field_u64("total_claims", resp.total_claims)
+        w.field_u64("total_blobs", resp.total_blobs)
+        w.field_object("counts") { _w => {} }
+        w.field_array("contested") { _w => {} }
+        w.field_array("tentative") { _w => {} }
+        w.field_array("drifted") { _w => {} }
+        w.field_array("history") { _w => {} }
+        w.field_bool("truncated", true)
+    }
+    let min_json = w.finish()
+    if min_json.len() <= max_bytes { return move min_json }
+    let w2 = std.json.Writer.with_capacity(128u64)
+    w2.object { mut w =>
+        w.field_u64("head_seq", resp.head_seq)
+        w.field_u64("total_claims", resp.total_claims)
+        w.field_u64("total_blobs", resp.total_blobs)
+        w.field_bool("truncated", true)
+    }
+    let min2 = w2.finish()
+    if min2.len() <= max_bytes { min2 } else { "{\"truncated\":true}" }
 }
