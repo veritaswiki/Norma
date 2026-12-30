@@ -466,6 +466,24 @@ class ClientConsistency(unittest.TestCase):
                 self.assertEqual(self.call(client, "mem_inspect")["counts"]["active"], 26)
         self.assertEqual(self.cli("inspect", "--doctor")["head_seq"], 27)
 
+    def test_writer_can_reference_a_new_peer_blob_without_a_prior_read(self):
+        with self.mcp() as writer, self.mcp() as peer:
+            for i, body in enumerate(("staging ready", "已部署")):
+                added = self.call(writer, "mem_claim", slot=f"build.log{i}", kind="blob",
+                                  blob_data=body, hint="report")["claim"]
+                blob_id, = added["blobs"]
+                if i:
+                    self.cli("admin", "compact")
+                # A write must work even if the peer has never read the new head.
+                linked = self.call(peer, "mem_claim", slot=f"release.report{i}", kind="blob",
+                                   value=blob_id)["claim"]
+                self.assertEqual(linked["blobs"], [blob_id])
+                self.assertEqual(linked["seq"], added["seq"] + 1)
+                loaded = self.call(peer, "mem_deref", ids=[blob_id])
+                self.assertEqual(loaded["blobs"][0]["text_utf8"], body)
+        status = self.cli("inspect", "--doctor")
+        self.assertEqual((status["total_claims"], status["total_blobs"]), (4, 2))
+
     def test_duplicate_blob_does_not_hold_the_writer_lock(self):
         with self.mcp() as writer:
             for i in range(2):

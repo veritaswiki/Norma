@@ -206,6 +206,9 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
             } else if args.value is .Some(.Str { value }) {
                 if !std.text.starts_with(value, "b3:") { fail ToolFail.Tool { msg: "invalid blob_data: provide blob_data or b3: blob_id" } }
                 let check_dr = provide { norma_store.ReadOnlyFs } {
+                    // Another writer may have added or compacted the referenced
+                    // blob since this session last read the store.
+                    s.store.sync_from_disk_if_stale()?
                     s.store.deref(norma_store.DerefRequest { ids: [value.clone()], byte_limit: 1u64 })?
                 }
                 if !check_dr.not_found.is_empty() || check_dr.blobs.is_empty() {
