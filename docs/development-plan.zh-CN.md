@@ -53,7 +53,7 @@ v2.2 是工程里程碑，未改动发布版本号。合并后，附件先检查
 - 隔离环境使用经摘要核验的 Codex CLI `0.180.0`，通过安装、防重复注册保护、全部 **4 个原生 MCP 工具**调用、重启读回、异常安装回退、移除注册与保留数据卸载。
 - 运行 **41 项**（39 项客户端一致性 + 2 项 Mach-O UUID）与 **17 项** AMB 适配器测试均全部通过、**0 跳过**，最终退出码 `0`。与更早 `08575c3`（当时缺少 Codex）分开统计，不混计旧提交数据。
 
-**适用范围与未完成项**：Linux 与 macOS 测试范围不同——Linux 覆盖 L3 全套、性能、离线同步与并发/负载复测，托管 macOS 仅覆盖双原生构建、打包/签名/UUID、Codex 预览生命周期与 41+17 客户端测试，**未跑 Mac 全套 L3**。`codesign --verify --strict` 仅为本地签名完整性校验，**不等同于 Developer ID 正式签名与 Apple 公证**；托管云机测试**不替代 GitHub Actions 发布工作流**。本次未触发需推送 `main` 或开 PR 的 GitHub Actions，**新一轮独立 L3 审查与人工审核尚未完成**，第二台 Linux 发布主机复构待做，当前 2.0.0 仍为源码候选、未合入未发布，公开下载与元数据继续维持 `0.4.4`。
+**适用范围与未完成项**：Linux 与 macOS 测试范围不同——Linux 覆盖 L3 全套、性能、离线同步与并发/负载复测，托管 macOS 仅覆盖双原生构建、打包/签名/UUID、Codex 预览生命周期与 41+17 客户端测试，**未跑 Mac 全套 L3**。本次 macOS 仅验证临时（ad hoc）签名完整性（`codesign --verify --strict`），**未做 Developer ID 签名或 Apple 公证**（现有[发布清单](preview-release.md)与[预览说明](linux-preview.md#macos)均明示预览包采用临时签名，此处不将其列为新增发布门槛）；托管云机测试**不替代 GitHub Actions 发布工作流**。本次未触发需推送 `main` 或开 PR 的 GitHub Actions，**新一轮独立 L3 审查与人工审核尚未完成**，第二台 Linux 发布主机复构待做，当前 2.0.0 仍为源码候选、未合入未发布，公开下载与元数据继续维持 `0.4.4`。
 
 复跑时使用[分层验证命令](../CONTRIBUTING.md#run-the-checks)、[候选包验收](source-preview.md#test-a-local-linux-candidate)及[离线交换演练](offline-sync.md)。独立审查要同时核对两个分支重叠的文件，优先顺序见[审阅入口](#审阅入口)。
 
@@ -63,7 +63,7 @@ v2.2 是工程里程碑，未改动发布版本号。合并后，附件先检查
 | --- | --- | --- |
 | 持久化、MCP 与多客户端一致性 | 在 `bc47bda`（2026-12-30）上，Linux L3+性能+离线同步 31/31（生产包 102 项、G01–G25 全过）、50 库 8,750 对重启一致、45 组 45,000 次负载零超时/丢弃，以及 Linux 与托管 macOS 上的 41 项客户端+UUID 与 17 项 AMB 全部通过 | 完成对 `bc47bda` 的新一轮独立 L3 审计与人工审核 |
 | Linux 候选包 | 在 `bc47bda`（2026-12-30）上，同一 Linux 主机全新编译器与缓存复构产出 5 个文件逐字节一致，预览安装、Codex 4 工具调用、失败回退与卸载通过 | 在第二台独立 Linux 发布主机与 GitHub Actions 上复构，完成签名与发布授权 |
-| macOS Apple Silicon | 在 `bc47bda`（2026-12-30）上，托管 macOS `26.6.2`（`Darwin arm64`，Blood `0.0.26`）双原生构建预览包逐字节一致，摘要、`codesign --verify --strict` 与 UUID 通过；Codex CLI `0.180.0` 隔离安装、防重复注册、4 工具调用、重启读回、失败回退、移除注册与保留数据卸载通过；41 项（39 客户端+2 UUID）与 17 项 AMB 全部通过且 0 跳过（退出码 0）；已保留 0.4.4 校验 | 在 GitHub Actions 发布工作流复跑并按需补充 macOS L3/崩溃覆盖，另行完成 Developer ID 正式签名与 Apple 公证（`strict` 校验非公证） |
+| macOS Apple Silicon | 在 `bc47bda`（2026-12-30）上，托管 macOS `26.6.2`（`Darwin arm64`，Blood `0.0.26`）通过双原生一致构建、摘要、UUID、临时签名完整性（`codesign --verify --strict`，未做 Developer ID 签名或 Apple 公证）、Codex CLI `0.180.0` 全流程及 41+17 测试（0 跳过，退出码 0）；未跑 Mac 全套 L3，已保留 0.4.4 校验 | 在 GitHub Actions 发布工作流复跑，按[发布清单](preview-release.md)核验最终包、签名状态与发布授权 |
 | 检索与状态 | 固定 256 token 的跨领域集首条命中 48/48。状态集 360 题两种投影方式全部通过 | 扩充独立样本，复测公开语料，保留预算、失败样本与上下文开销 |
 | 离线交接 | 本地目录和 JSONL 支持按空间合并。`--include-offline-sync` 接入 GnuPG 一次性密钥演练 | 确定实际的身份核验、密钥管理与灾难恢复流程 |
 
@@ -197,5 +197,5 @@ A（22:17 UTC）和 B（22:24 UTC）使用同一中间构建，一分钟系统�
 ## 下一步与合并条件
 
 1. **合并前**　由未参与实现的人依据[安全规则](../SECURITY.md)独立检查权限、读写锁、日志与附件顺序、缓存和 MCP 边界，重跑 L3 及性能门禁。按存储、检索、评测和打包划分可回退的审阅单元。
-2. **发布前**　完成 GitHub Actions 发布工作流（含 Linux 与 macOS 复跑及按需补充 macOS L3 覆盖）、第二台 Linux 主机复构、Developer ID 正式签名与 Apple 公证、以及人工审核与发布授权（托管 macOS 双原生验证与 `codesign --verify --strict` 不替代正式工作流与公证）。发布后从新环境复核真实下载字节，再同步网站、注册表和双语指南。保留旧版下载与恢复路径。
+2. **发布前**　完成 GitHub Actions 发布工作流（含 Linux 与 macOS 复跑）、第二台 Linux 发布主机复构，并按[发布清单](preview-release.md)核验最终包、签名状态与发布授权（托管 macOS 测试仅验证临时签名完整性，未做 Developer ID 签名或 Apple 公证，且不替代正式发布工作流；需完成独立与人工审查）。发布后从新环境复核真实下载字节，再同步网站、注册表和双语指南。保留旧版下载与恢复路径。
 3. **扩大评测**　Phase 1 先核实 PrecisionMemBench、recall-eval 和 LegalBench-RAG 的许可、版本、预算与划分。Phase 2 对 LongMemEval-S 和 PersonaMem 32k 单独记录输入、可见时间点、检索、裁剪及答案误差。外部模型、真实数据传输和费用需另行确认。

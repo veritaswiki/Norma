@@ -58,7 +58,7 @@ Norma v2 采用 **Blood 0.0.26** 实现，共 **5 个包**，能力边界由编�
 - 索引支持增量更新和历史回放。只读进程可以与写入进程共享私有库，离线同步会先检查引用的附件。
 - 四个本地 MCP 工具支持写入、投影、溯源和检查。内联附件经脱敏检查后再生成摘要。
 
-此前的主线 CI（[52690429267](https://github.com/veritaswiki/Norma/actions/runs/52690429267) 与 [52696822752](https://github.com/veritaswiki/Norma/actions/runs/52696822752)）均在冻结校验时缺少 `bitmap` 依赖回执。当前构建先校验工具链并获取锁定依赖。2026 年 12 月 30 日，候选提交 `bc47bda`（已纳入主线 `a0d02d4` 及审查后修复）已通过本地 Linux L3 验证（含性能与离线同步共 `31/31`）及托管 macOS `26.6.2`（`Darwin arm64`）双原生构建、打包、Codex 四工具与客户端测试；新一轮独立审查、人工审核、GitHub Actions CI、第二台 Linux 发布主机复构、Developer ID 正式签名与 Apple 公证、合入主线及正式发布仍待完成。下方结果除注明历史基线外均基于 `bc47bda` 合成数据，历史 Rust 成绩单独列出。
+此前的主线 CI（[52690429267](https://github.com/veritaswiki/Norma/actions/runs/52690429267) 与 [52696822752](https://github.com/veritaswiki/Norma/actions/runs/52696822752)）均在冻结校验时缺少 `bitmap` 依赖回执。当前构建先校验工具链并获取锁定依赖。2026 年 12 月 30 日，候选提交 `bc47bda`（已纳入主线 `a0d02d4` 及审查后修复）已通过 Linux L3 验证（`31/31`）及托管 macOS `26.6.2`（`Darwin arm64`）双原生构建与客户端/预览测试（仅校验临时签名完整性，未做 Developer ID 签名或 Apple 公证）。合并与发布前仍待完成独立 L3 审查、人工审核、GitHub Actions CI、第二台 Linux 发布主机复构，以及按发布清单完成包核验、签名核验与发布授权。除注明历史基线外，下方合成测试结果来自 `bc47bda`；历史 Rust 成绩单独列出。
 
 **版本边界**　下方下载链接指向已发布的 0.4.4，使用七个工具和 NMG1 存储。本文的 CLI、四工具 MCP 和评测对应 2.0.0 源码。请使用新目录，旧库的处理方法见[兼容性说明](docs/source-preview.md#compatibility-limits)。
 
@@ -66,10 +66,15 @@ Norma v2 采用 **Blood 0.0.26** 实现，共 **5 个包**，能力边界由编�
 
 ### 项目报告的本地 Norma v2 分层验证（`l0`–`l3`）
 
+先按 [CONTRIBUTING.md](CONTRIBUTING.md#run-the-checks) 准备工具链并拉取六个锁定依赖，再运行冻结校验：
+
 ```bash
-python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
+bash scripts/fetch-blood-deps.sh
+python3 -B scripts/verify-norma.py --tier l3 --include-perf --include-offline-sync --json
 python3 -B -m scripts.memory_eval.domain_recall --check
 ```
+
+其中 `--include-offline-sync` 为可选的 GnuPG（`gpgconf`、`--assert-signer`）离线同步演练（合计 `31` 项）；不具备 GnuPG 条件时省略该参数，即为标准含性能检查的 `30` 项。
 
 或单独运行 `--release` 构建的 `norma-eval`：
 
@@ -80,19 +85,19 @@ blood build --frozen --release norma_eval.main -o target/release/norma-eval
 ./target/release/norma-eval --crash-sweep --json
 ```
 
-下方 Linux 分层验证（`l0`–`l3`）基于 `bc47bda`（2026-12-30）、Blood `0.0.26` Release 构建与合成数据（含 `--include-perf --include-offline-sync` 共 `31/31` 通过）；托管 macOS 验证覆盖原生构建与客户端/预览流程，未运行 Mac 全套 L3。完整条件、范围差异与未完成项见[进度和验收记录](docs/development-plan.zh-CN.md)。
+下方 Linux 分层验证（`l0`–`l3`）基于 `bc47bda`（2026-12-30）、Blood `0.0.26` Release 构建与合成数据（含可选离线同步共 `31/31`）；托管 macOS 覆盖原生构建、打包与客户端/预览流程，未运行 Mac 全套 L3。详细记录、条件与未完成项见[进度和验收记录](docs/development-plan.zh-CN.md)。
 
 | 检查 | 结果 |
 | --- | --- |
 | 真实 CLI 和 stdio MCP 进程 | 39 项通过，覆盖并发更新、压缩期间一致性读、逻辑历史幂等与替库失效、结构化 MCP 上限、锚点/租约增量、仲裁、只读、重启、旧格式拒开、分段读取和离线同步 |
-| 客户端协议 | AMB 适配器通过 17 项测试（含完整 Fact/Blob 还原与快速失败错误）；在 `bc47bda` 上，隔离 Codex 预览四工具流程（注册、调用 4 工具、重启读回、回退与卸载）已在 Linux 与托管 macOS 上通过 |
+| 客户端协议 | AMB 适配器通过 17 项测试（含完整 Fact/Blob 还原与快速失败错误）；在 `bc47bda` 上，隔离 Codex 预览四工具流程已在 Linux 与托管 macOS 上通过 |
 | 记忆价值回归 | 精确、锚点、英文改写、中文跨语言各 12/12，硬性检查 6/6 |
 | [跨领域检索](docs/domain-recall.md) | 48/48 首条命中且上下文可见，无答案查询 0/16 误召回，预算 256 token |
-| [状态回放](docs/domain-recall.md) | 两种投影模式各 360/360，重启后排名和正文一致。另测 40 条改写，38 条排第一，40 条进入前五 |
+| [状态回放](docs/domain-recall.md) | 两种投影模式各 360/360，重启后排名和正文一致（`bc47bda`）。`2026-12-29` 历史基线对照：另测 40 条改写，38 条排第一、40 条进入前五 |
 | Truth-Decay 和 CRDT | 500 次更新后无过期命中，20 组分叉与合并通过 |
 | G01–G25 与模拟断电 | 25/25 通过，21 条 I/O 边界、688 次恢复校验及扩展同句柄 `FaultFs` 矩阵 |
 | [Linux 本地候选包](docs/source-preview.md#test-a-local-linux-candidate) | 在 `bc47bda` 上，同一 Linux 主机全新编译器与缓存复构产出 5 个文件逐字节一致（二进制、`.pyz`、`.mcpb` 及两份摘要；第二台发布主机待测）。重启一致性（50 库、8,750 对响应 0 差异）与 4 客户端负载（45 组、45,000 次请求 0 超时/0 丢弃）全部通过 |
-| 托管 macOS Apple Silicon | 在 `bc47bda`（2026-12-30，macOS `26.6.2` `Darwin arm64`，Blood `0.0.26`）上：双原生构建预览包逐字节一致，摘要、`codesign --verify --strict` 与 arm64 UUID 通过；41 项客户端+UUID 与 17 项 AMB 均通过且 0 跳过（退出码 0）；隔离 Codex CLI `0.180.0` 安装、防重复注册、4 工具调用、重启读回、失败回退、移除注册与保留数据卸载通过。未跑 Mac 全套 L3，非正式公证 |
+| 托管 macOS Apple Silicon | 在 `bc47bda`（2026-12-30，macOS `26.6.2` `Darwin arm64`，Blood `0.0.26`）上：双原生构建预览包逐字节一致，摘要、`codesign --verify --strict`（仅临时签名完整性，未做 Developer ID 签名或 Apple 公证）与 arm64 UUID 通过；41 项客户端+UUID、17 项 AMB（0 跳过，退出码 0）及 Codex CLI `0.180.0` 全流程通过。未跑 Mac 全套 L3 |
 
 ### 历史基线 · v0.4.3 固定条件评测（Rust 基线对比 BM25）
 
