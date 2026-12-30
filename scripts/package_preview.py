@@ -55,6 +55,34 @@ def read_workspace_version(repo_root: Path) -> str:
     return next(iter(versions))
 
 
+def locked_dependencies(repo_root: Path, version: str) -> bytes:
+    """Use the same lock-derived inventory on both native platforms."""
+    lock = (repo_root / "package.lock").read_text(encoding="utf-8")
+    packages = []
+    for block in re.findall(r"LockedDep\s*\{([^}]+)\}", lock):
+        fields = dict(re.findall(r'(?m)^\s*(\w+):\s*"([^"]+)"', block))
+        if not {"name", "ref", "commit", "version"} <= fields.keys():
+            raise ValueError("incomplete dependency in package.lock")
+        packages.append(f"{fields['name']} {fields['version']} {fields['ref']} {fields['commit']}")
+    if not packages:
+        raise ValueError("missing locked Blood dependencies")
+    return ("\n".join([f"norma_cli {version} Apache-2.0", *sorted(packages)]) + "\n").encode("utf-8")
+
+
+def check_executable_header(target: str, header: bytes) -> None:
+    """Reject truncated headers, other architectures and non-executable object files."""
+    if target == "linux-x86_64":
+        if (len(header) < 64 or header[:6] != b"\x7fELF\x02\x01"
+                or header[16:18] not in (b"\x02\x00", b"\x03\x00") or header[18:20] != b"\x3e\x00"):
+            raise ValueError("expected a little-endian x86-64 ELF executable")
+    elif target == "darwin-arm64":
+        if (len(header) < 32 or header[:8] != b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+                or header[12:16] != b"\x02\x00\x00\x00"):
+            raise ValueError("expected a little-endian arm64 Mach-O executable")
+    else:
+        raise ValueError(f"unsupported target {target!r}")
+
+
 def write_archive(out: Path, entries: dict[str, bytes]) -> tuple[str, Path, Path]:
     """Fix entry order, timestamp and executable bits for reproducible bundles."""
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -103,12 +131,12 @@ def package_preview(
             raise FileNotFoundError(f"required license/manifest file missing: {p}")
         files[name] = p
 
-    if dependencies_path is not None:
-        if not dependencies_path.is_file():
-            raise FileNotFoundError(f"dependencies file not found: {dependencies_path}")
-        if b"\x1b" in dependencies_path.read_bytes():
-            raise ValueError("dependencies.txt contains terminal escapes")
-        files["dependencies.txt"] = dependencies_path
+    dependencies = (dependencies_path.read_bytes() if dependencies_path is not None
+                    else locked_dependencies(repo_root, version))
+    if not dependencies.strip():
+        raise ValueError("dependencies.txt must not be empty")
+    if b"\x1b" in dependencies:
+        raise ValueError("dependencies.txt contains terminal escapes")
 
     files["norma"] = binary_path
     files["__main__.py"] = repo_root / "scripts" / "preview.py"
@@ -120,14 +148,14 @@ def package_preview(
     ).encode("utf-8") + b"\n"
 
     entries = {name: path.read_bytes() for name, path in files.items()}
+    entries["dependencies.txt"] = dependencies
     entries["target.json"] = target_payload
+    binary = entries["norma"]
+    check_executable_header(target, binary[:64])
     if include_mcpb:
         manifest = (repo_root / "packaging/mcpb/manifest.json").read_bytes()
         if json.loads(manifest)["version"] != version:
             raise ValueError("MCPB manifest version differs from the workspace")
-        binary = entries["norma"]
-        if binary[:6] != b"\x7fELF\x02\x01" or binary[18:20] != b"\x3e\x00":
-            raise ValueError("expected a little-endian x86-64 ELF executable")
         bundle = {k: v for k, v in entries.items() if k not in {"__main__.py", "target.json", "norma"}}
         bundle["manifest.json"] = manifest
         bundle["server/norma"] = binary

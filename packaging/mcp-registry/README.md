@@ -3,8 +3,8 @@
 The Linux build writes two distinct packages. The Python zipapp runs the demo
 and installer. The MCP bundle starts the embedded x86-64 executable over stdio
 and asks the client for a dedicated private data directory. Both contain the
-same binary, dependency list and license notices. See the [preview guide](../../docs/linux-preview.md)
-for platform requirements.
+same binary, dependency list and license notices. See the [v2 source guide](../../docs/source-preview.md)
+for build and install tests.
 
 ## Rebuild and verify
 
@@ -16,8 +16,15 @@ version=$(python3 -B -c 'from pathlib import Path; from scripts.package_preview 
 bundle="norma-${version}-linux-x64.mcpb"
 (cd target && sha256sum -c "$bundle.sha256")
 python3 -B -m unittest -v scripts/test_mcp_registry.py
-python3 -B scripts/check-mcp-registry.py --repo . --json
+python3 -B scripts/check-mcp-registry.py --repo . --candidate-bundle "target/$bundle" --json
 ```
+
+The candidate check validates both checksums, archive inventories, native
+executable bytes and modes, notices, locked dependencies, installer and
+target metadata. Keep the published 0.4.4 URL and digest in `server.json`
+until a v2 release has been approved. To verify all three published archives
+against the current public metadata, use `scripts/check-release-parity.py`
+with `--artifacts-dir` as described in the [release checks](../../docs/preview-release.md).
 
 For a new release, update `packaging/mcpb/manifest.json` with the workspace
 version before building. Verify the archive and run the server from a temporary

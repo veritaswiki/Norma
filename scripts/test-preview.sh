@@ -9,10 +9,32 @@ export HOME="$scratch/home" CODEX_HOME="$scratch/codex" TMPDIR="$scratch/tmp"
 mkdir "$HOME" "$CODEX_HOME" "$TMPDIR"
 cd "$scratch"
 preview() { python3 "$package" "$@"; }
+client_test() {
+    python3 - "$client" "$1" <<'PY'
+import subprocess, sys
+subprocess.run([sys.executable, *sys.argv[1:]], check=True, timeout=45)
+PY
+}
+version=$(python3 - "$package" <<'PY'
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    print(json.loads(archive.read("target.json"))["version"])
+PY
+)
+case "$version" in
+    2.*) export NORMA_PREVIEW_NAME=norma-preview-v2 ;;
+    0.4.*) export NORMA_PREVIEW_NAME=norma-preview ;;
+    *) echo "Unsupported preview version $version" >&2; exit 1 ;;
+esac
 preview
 test -z "$(find "$TMPDIR" "$HOME" "$CODEX_HOME" -mindepth 1 -print -quit)"
+if [[ $NORMA_PREVIEW_NAME == norma-preview-v2 ]]; then
+    mkdir -p "$HOME/.local/opt/norma-preview"
+    echo legacy > "$HOME/.local/opt/norma-preview/norma"
+fi
 preview --install
-bin=$HOME/.local/opt/norma-preview/norma
+bin=$HOME/.local/opt/$NORMA_PREVIEW_NAME/norma
+test "$("$bin" --version)" = "norma $version"
 previous=$(readlink "$bin")
 python3 - "$package" <<'PY'
 import sys, zipfile
@@ -33,11 +55,17 @@ if command -v codex >/dev/null; then
     cp "$CODEX_HOME/config.toml" before
     if preview --codex-add; then exit 1; fi
     cmp before "$CODEX_HOME/config.toml"
-    timeout 30 python3 "$client" --all-tools-test
-    timeout 30 python3 "$client" --read-test
-    codex mcp remove norma-preview
+    client_test --all-tools-test
+    client_test --read-test
+    codex mcp remove "$NORMA_PREVIEW_NAME"
     codex mcp list --json | python3 -c 'import json, sys; sys.exit(bool(json.load(sys.stdin)))'
+else
+    echo "Codex absent, skipping registration tests" >&2
 fi
+cp -R "$HOME/.local/share" stores-before
 preview --uninstall
 test ! -L "$bin" && test ! -e "$(dirname "$bin")/$previous" || exit 1
-grep -x keep "$HOME/.local/share/norma-preview-old/data"
+diff -r stores-before "$HOME/.local/share"
+if [[ $NORMA_PREVIEW_NAME == norma-preview-v2 ]]; then
+    grep -qx legacy "$HOME/.local/opt/norma-preview/norma"
+fi

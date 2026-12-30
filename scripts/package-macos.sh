@@ -101,37 +101,23 @@ PACKAGER_ARGS=(
 
 if [[ -z "$BINARY_PATH" ]]; then
   mkdir -p "$TARGET_DIR/release"
+  bash scripts/fetch-blood-deps.sh "$BLOOD_BIN"
   "$BLOOD_BIN" check --frozen
-  "$BLOOD_BIN" build --release norma_cli.main -o "$TARGET_DIR/release/norma"
+  "$BLOOD_BIN" build --frozen --release norma_cli.main -o "$TARGET_DIR/release/norma"
   staging=$(mktemp -d)
   trap 'rm -rf -- "$staging"' EXIT
   BINARY_PATH="$staging/norma"
-  python3 -B scripts/macos_uuid.py "$TARGET_DIR/release/norma" "$BINARY_PATH"
+  # Apple linkers may ad hoc sign native arm64 output. Stamp only a staged,
+  # unsigned copy and sign it again after deriving the content UUID.
+  cp "$TARGET_DIR/release/norma" "$staging/unsigned"
+  if codesign -d "$staging/unsigned" >/dev/null 2>&1; then
+    codesign --remove-signature "$staging/unsigned"
+  fi
+  python3 -B scripts/macos_uuid.py "$staging/unsigned" "$BINARY_PATH"
   codesign --sign - --identifier io.github.veritaswiki.norma --timestamp=none "$BINARY_PATH"
   xcrun dwarfdump --uuid "$BINARY_PATH" | grep ' (arm64) '
   codesign --verify --strict "$BINARY_PATH"
 
-  if [[ -z "$DEPS_PATH" ]]; then
-    DEPS_PATH="$TARGET_DIR/dependencies-darwin-arm64.txt"
-    python3 -B - <<'PY' > "$DEPS_PATH"
-import re
-from pathlib import Path
-lock = Path("package.lock").read_text(encoding="utf-8")
-pkgs = sorted(set(re.findall(r'(?m)^\s*name:\s*"([^"]+)"', lock)))
-print("norma_cli 2.0.0 Apache-2.0")
-for p in pkgs:
-    print(f"{p} blood-v0.0.26")
-PY
-  fi
-else
-  if ! python3 - "$BINARY_PATH" <<'PY'
-import sys
-magic = open(sys.argv[1], 'rb').read(4)
-sys.exit(0 if magic in (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca') else 1)
-PY
-  then
-    echo "package-macos.sh: warning: $BINARY_PATH does not have a Mach-O header (continuing because --binary was explicitly specified)" >&2
-  fi
 fi
 
 PACKAGER_ARGS+=(--binary "$BINARY_PATH")

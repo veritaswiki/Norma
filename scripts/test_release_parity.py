@@ -107,7 +107,7 @@ class ReleaseParityTests(unittest.TestCase):
         pyz.with_suffix(".pyz.sha256").write_text(f"{digest}  {pyz.name}\n")
         (tmp / f"norma-{version}-darwin-arm64.pyz").write_bytes(b"no checksum")
         result = MOD.check_repo(tmp, tmp)
-        for target in ("linux-x86_64", "darwin-arm64"):
+        for target in ("linux-x86_64", "darwin-arm64", "linux-x64-mcpb"):
             self.assertTrue(any(f"artifact:{target}" in e for e in result["errors"]))
 
     def test_verified_artifacts_require_correct_filename_in_checksum(self) -> None:
@@ -121,7 +121,19 @@ class ReleaseParityTests(unittest.TestCase):
             for name in ("README.md", "README.zh-CN.md", "docs/preview-release.md", "site/public/index.html"):
                 path = tmp / name
                 path.write_text(path.read_text().replace(metadata[key], digest))
+        bundle = tmp / f"norma-{metadata['version']}-linux-x64.mcpb"
+        bundle.write_bytes(b"native bundle")
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        bundle.with_suffix(".mcpb.sha256").write_text(f"{digest}  {bundle.name}\n")
+        for name in ("site/public/index.html", "packaging/mcp-registry/server.json"):
+            path = tmp / name
+            path.write_text(path.read_text().replace(metadata["mcpb_sha256"], digest))
         self.assertTrue(MOD.check_repo(tmp, tmp)["ok"])
+        bundle.write_bytes(b"modified bundle")
+        errors = MOD.check_repo(tmp, tmp)["errors"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("artifact:linux-x64-mcpb", errors[0])
+        bundle.write_bytes(b"native bundle")
         sidecar = next(tmp.glob("*-darwin-arm64.pyz.sha256"))
         sidecar.write_text(sidecar.read_text().replace("darwin-arm64", "linux-x86_64"))
         errors = MOD.check_repo(tmp, tmp)["errors"]

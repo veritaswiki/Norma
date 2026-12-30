@@ -85,11 +85,7 @@ jobs:
 
       - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
         shell: bash
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --proto-redir '=https' -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="$BLOOD_VERSION" sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+        run: bash scripts/ci-setup-blood.sh
 
       - name: Build preview zipapp and SHA-256
         shell: bash
@@ -120,6 +116,17 @@ jobs:
           echo "::notice::$(cat target/norma-*-linux-x64.mcpb.sha256)"
           unzip -p target/*.mcpb server/norma | cmp - target/release/norma
           if [[ -f docs/norma-45s.mp4 ]]; then cp docs/norma-45s.mp4 target/; fi
+
+      - name: Exercise the packaged Linux server across clients and restarts
+        if: matrix.target_name == 'linux-x86_64' && inputs.run_smoke_test
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          export NORMA_BIN="$scratch/native server"
+          unzip -p target/*.mcpb server/norma > "$NORMA_BIN"
+          chmod 700 "$NORMA_BIN"
+          python3 -B -m unittest -v scripts/test_client_consistency.py
 
       - name: Compare a clean rebuild before staging
         if: inputs.stage_draft && inputs.run_smoke_test
