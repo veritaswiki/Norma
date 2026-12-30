@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 try:
-    from .norma_mcp_proc import NormaMcpProcess
+    from .norma_mcp_proc import NormaMcpProcess, NormaProcessError
     from .norma_uds_assembly import (
         assemble_budgeted_slices,
         assemble_filtered_docs,
@@ -49,7 +49,10 @@ try:
         slice_document_exact,
     )
 except ImportError:
-    from norma_mcp_proc import NormaMcpProcess  # type: ignore[no-redef]
+    from norma_mcp_proc import (  # type: ignore[no-redef]
+        NormaMcpProcess,
+        NormaProcessError,
+    )
     from norma_uds_assembly import (  # type: ignore[no-redef]
         assemble_budgeted_slices,
         assemble_filtered_docs,
@@ -84,6 +87,21 @@ __all__ = [
     "_CompactSliceIndex",
     "slice_document_exact",
 ]
+
+
+def _is_transport_error(proc: NormaMcpProcess, exc: NormaProcessError) -> bool:
+    if not proc.is_alive():
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "mcp timeout",
+            "mcp eof",
+            "mcp write failed",
+            "mcp batch write failed",
+        )
+    )
 
 
 def _normalize_durability(raw: str) -> str:
@@ -238,7 +256,11 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
     def _start_mcp(self) -> NormaMcpProcess:
         with self._mcp_lock:
             if self._mcp_proc is not None:
-                return self._mcp_proc
+                if self._mcp_proc.is_alive():
+                    return self._mcp_proc
+                dead = self._mcp_proc
+                self._mcp_proc = None
+                dead.close()
             store_dir = self._ensure_store_dir()
             proc = NormaMcpProcess(
                 self.build_mcp_command(store_dir),
@@ -265,11 +287,16 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
         self, proc: NormaMcpProcess, batch_items: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
         calls = [("mem_claim", item) for item in batch_items]
-        return proc.call_tools_batch(
-            calls,
-            max_batch_items=self._batch_max_items,
-            max_batch_bytes=self._batch_max_bytes,
-        )
+        try:
+            return proc.call_tools_batch(
+                calls,
+                max_batch_items=self._batch_max_items,
+                max_batch_bytes=self._batch_max_bytes,
+            )
+        except NormaProcessError as exc:
+            if _is_transport_error(proc, exc):
+                self._stop_mcp()
+            raise
 
     def ingest(self, documents: list[AmbDocument]) -> None:
         self._ensure_store_dir()
@@ -503,25 +530,14 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
         )
         return docs, raw_out
 
-    def _call_norma_project(
+    def _call_norma_project_cli(
         self,
         *,
         space_id: str,
         query: str,
         limit: int,
+        max_tokens: int = 4096,
     ) -> dict[str, Any]:
-        if self._active_recall_transport == "mcp":
-            proc = self._start_mcp()
-            return proc.call_tool(
-                "mem_project",
-                {
-                    "space": space_id,
-                    "query": query,
-                    "limit": limit,
-                    "max_tokens": 4096,
-                },
-            )
-
         store_dir = self._ensure_store_dir()
         cmd = [
             str(self._bin_path()),
@@ -535,7 +551,7 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
             "--limit",
             str(limit),
             "--max-tokens",
-            "4096",
+            str(max_tokens),
             "--json",
         ]
         proc_res = subprocess.run(
@@ -550,6 +566,44 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
                 f"norma project failed (code {proc_res.returncode}): {proc_res.stderr.strip()}"
             )
         return json.loads(proc_res.stdout)
+
+    def _call_norma_project(
+        self,
+        *,
+        space_id: str,
+        query: str,
+        limit: int,
+    ) -> dict[str, Any]:
+        if self._active_recall_transport == "mcp":
+            proc = self._start_mcp()
+            mcp_max_tokens = 4096 if self._return_raw else 64
+            try:
+                resp = proc.call_tool(
+                    "mem_project",
+                    {
+                        "space": space_id,
+                        "query": query,
+                        "limit": limit,
+                        "max_tokens": mcp_max_tokens,
+                    },
+                )
+            except NormaProcessError as exc:
+                if _is_transport_error(proc, exc):
+                    self._stop_mcp()
+                raise
+            if resp.get("truncated"):
+                return self._call_norma_project_cli(
+                    space_id=space_id,
+                    query=query,
+                    limit=limit,
+                )
+            return resp
+
+        return self._call_norma_project_cli(
+            space_id=space_id,
+            query=query,
+            limit=limit,
+        )
 
 
 NormaBatchAmbProvider = NormaUdsAmbProvider

@@ -29,6 +29,7 @@ from norma_provider import (  # noqa: E402
     NormaBatchAmbProvider,
     NormaMcpProcess,
     NormaMemoryProvider,
+    NormaProcessError,
     NormaProviderConfig,
     NormaUdsAmbProvider,
     QuestionReceipt,
@@ -667,6 +668,579 @@ class NormaAmbAdapterTests(unittest.TestCase):
                 self.assertEqual(cli_hits[0].id, "doc-cli")
             finally:
                 cli_prov.cleanup()
+
+    def test_norm2_blob_line_fallback_mixed_with_facts(self) -> None:
+        """Fallback full_text parser captures BLOB lines alongside Fact lines and preserves hit order."""
+        fact_short = "c3:11111111"
+        blob_short = "c3:22222222"
+        blob_id = "b3:abcdef012345"
+        payload = {
+            "full_text": "\n".join(
+                [
+                    "=== NORM/2 prefix_hash=b3:0123456789abcdef ===",
+                    "[ACTIVE_TRUTHS]",
+                    f'[{fact_short} E2] session:s1:user.doc_f1 = "[2024-01-10] Short fact note."',
+                    f'[{blob_short} E2 BLOB] session:s1:user.doc_b1 => @blob:{blob_id} "[2024-01-12] Long offloaded report hint."',
+                    "[/ACTIVE_TRUTHS]",
+                ]
+            ),
+            "hits": [
+                {"id": f"{blob_short}0000", "slot": "session:s1:user.doc_b1", "score_milli": 5100},
+                {"id": f"{fact_short}0000", "slot": "session:s1:user.doc_f1", "score_milli": 3200},
+            ],
+        }
+        docs = _extract_documents_from_project_payload(payload)
+        self.assertEqual([d.doc_id for d in docs], ["b1", "f1"])
+        self.assertEqual(docs[0].content, "[2024-01-12] Long offloaded report hint.")
+        self.assertEqual(docs[0].timestamp, "2024-01-12")
+        self.assertEqual(docs[0].metadata.get("blob_id"), blob_id)
+        self.assertAlmostEqual(docs[0].score, 5.1)
+        self.assertEqual(docs[1].content, "[2024-01-10] Short fact note.")
+        self.assertAlmostEqual(docs[1].score, 3.2)
+
+        no_hits = _extract_documents_from_project_payload({"full_text": payload["full_text"]})
+        self.assertEqual([d.doc_id for d in no_hits], ["f1", "b1"])
+
+    def test_search_hydrates_long_fact_mixed_blob_rule_proc_retract_and_skips_inline(self) -> None:
+        """Compact hits hydrate full >320B Fact, >16 KiB paginated Blob, Rule/Proc/Retract in hit order."""
+        long_fact_val = "[2024-03-01] " + ("alpha_fact_token " * 30) + "TAIL_MARKER_FACT"
+        self.assertGreater(len(long_fact_val.encode("utf-8")), 320)
+
+        # >16 KiB multi-page UTF-8 blob (including multibyte chars across pages).
+        big_blob_val = "[2024-03-02] " + ("blob_segment_测试_" * 1100) + "TAIL_MARKER_BLOB"
+        big_blob_bytes = big_blob_val.encode("utf-8")
+        self.assertGreater(len(big_blob_bytes), 20000)
+
+        blob_id = "b3:" + "b" * 64
+        cid_blob = "c3:" + "1" * 64
+        cid_fact = "c3:" + "2" * 64
+        cid_rule = "c3:" + "3" * 64
+        cid_proc = "c3:" + "4" * 64
+        cid_ret = "c3:" + "5" * 64
+
+        claims = {
+            cid_blob: {
+                "id": cid_blob,
+                "slot": "session:s1:user.doc_bigblob",
+                "payload": {"blob": {"blob_id": blob_id, "hint": "[2024-03-02] truncated hint"}},
+                "blobs": [blob_id],
+            },
+            cid_fact: {
+                "id": cid_fact,
+                "slot": "session:s1:user.doc_longfact",
+                "payload": {"fact": {"value": long_fact_val, "value_type": "text", "cardinality": "single"}},
+            },
+            cid_rule: {
+                "id": cid_rule,
+                "slot": "session:s1:user.doc_rule",
+                "payload": {"rule": {"forbid": True, "rule": "never use raw sql", "redirect": "use parameterized queries", "pin": False}},
+            },
+            cid_proc: {
+                "id": cid_proc,
+                "slot": "session:s1:user.doc_proc",
+                "payload": {"procedure": {"triggers": ["deploy"], "steps": ["run tests", "tag release"], "expect": "green ci"}},
+            },
+            cid_ret: {
+                "id": cid_ret,
+                "slot": "session:s1:user.doc_ret",
+                "payload": {"retract": {"reason": "deprecated endpoint"}},
+            },
+        }
+        deref_calls: list[dict[str, object]] = []
+
+        class FakeProc:
+            def __init__(self) -> None:
+                self.started = False
+
+            def start(self) -> object:
+                self.started = True
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return self.started
+
+            def close(self) -> int:
+                self.started = False
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                if name == "mem_project":
+                    return {
+                        "full_text": "=== NORM/2 ===",
+                        "hits": [
+                            {"id": cid_blob, "slot": "session:s1:user.doc_bigblob", "score_milli": 9500},
+                            {"id": cid_fact, "slot": "session:s1:user.doc_longfact", "score_milli": 8400},
+                            {"id": cid_rule, "slot": "session:s1:user.doc_rule", "score_milli": 7300},
+                            {"id": cid_proc, "slot": "session:s1:user.doc_proc", "score_milli": 6200},
+                            {"id": cid_ret, "slot": "session:s1:user.doc_ret", "score_milli": 5100},
+                        ],
+                    }
+                if name == "mem_deref":
+                    deref_calls.append(dict(arguments))
+                    ids = arguments["ids"]
+                    if ids == [blob_id]:
+                        offset = int(arguments.get("byte_offset", 0))
+                        limit = min(int(arguments.get("byte_limit", 16384)), 16384)
+                        end = min(len(big_blob_bytes), offset + limit)
+                        while end > offset and (end < len(big_blob_bytes)):
+                            try:
+                                big_blob_bytes[offset:end].decode("utf-8")
+                                break
+                            except UnicodeDecodeError:
+                                end -= 1
+                        chunk = big_blob_bytes[offset:end]
+                        return {
+                            "claims": [],
+                            "blobs": [
+                                {
+                                    "meta": {"blob_id": blob_id, "kind": "text", "byte_len": len(big_blob_bytes), "est_tokens": 7000, "hint": "", "created_ms": 0},
+                                    "byte_offset": offset,
+                                    "byte_len": len(chunk),
+                                    "total_bytes": len(big_blob_bytes),
+                                    "truncated": end < len(big_blob_bytes),
+                                    "text_utf8": chunk.decode("utf-8"),
+                                }
+                            ],
+                            "not_found": [],
+                            "truncated": end < len(big_blob_bytes),
+                        }
+                    return {
+                        "claims": [claims[i] for i in ids if i in claims],
+                        "blobs": [],
+                        "not_found": [],
+                        "truncated": False,
+                    }
+                raise AssertionError(f"unexpected tool {name}")
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-hyd-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp), max_tokens=16384, return_raw=False),
+                process_factory=lambda _cmd, _wd, _to: FakeProc(),  # type: ignore[arg-type,return-value]
+            )
+            try:
+                res = prov.search("query")
+            finally:
+                prov.close()
+
+        self.assertIsNone(res.raw_response)
+        self.assertNotIn("truncated", res.metadata)
+        self.assertEqual(
+            [d.doc_id for d in res.documents],
+            ["bigblob", "longfact", "rule", "proc", "ret"],
+        )
+        self.assertEqual(res.documents[0].content, big_blob_val)
+        self.assertIn("TAIL_MARKER_BLOB", res.documents[0].content)
+        self.assertAlmostEqual(res.documents[0].score, 9.5)
+        self.assertEqual(res.documents[1].content, long_fact_val)
+        self.assertIn("TAIL_MARKER_FACT", res.documents[1].content)
+        self.assertAlmostEqual(res.documents[1].score, 8.4)
+        self.assertIn("never use raw sql => USE use parameterized queries", res.documents[2].content)
+        self.assertIn("do: run tests; tag release | expect: green ci", res.documents[3].content)
+        self.assertIn("RETRACT: deprecated endpoint", res.documents[4].content)
+        # 1 batched claim deref + >= 2 paginated blob derefs
+        self.assertEqual(deref_calls[0]["space"], "amb")
+        self.assertEqual(len(deref_calls[0]["ids"]), 5)
+        blob_pages = [c for c in deref_calls if c["ids"] == [blob_id]]
+        self.assertGreaterEqual(len(blob_pages), 2)
+        self.assertEqual(blob_pages[0]["byte_offset"], 0)
+        self.assertGreater(int(blob_pages[1]["byte_offset"]), 0)
+
+    def test_search_deref_splits_truncated_batches_and_propagates_truncated(self) -> None:
+        """mem_deref splits truncated claim batches down to 1 and sets metadata['truncated']."""
+        ids = [f"c3:{i:064x}" for i in range(18)]
+        deref_sizes: list[int] = []
+
+        class SplitFakeProc:
+            def start(self) -> object:
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return True
+
+            def close(self) -> int:
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                if name == "mem_project":
+                    return {
+                        "full_text": "",
+                        "hits": [
+                            {"id": cid, "slot": f"session:s:user.doc_{idx}", "score_milli": 1000 - idx}
+                            for idx, cid in enumerate(ids)
+                        ],
+                    }
+                if name == "mem_deref":
+                    req_ids = list(arguments["ids"])
+                    deref_sizes.append(len(req_ids))
+                    # Simulate wire cap allowing at most 4 claims per deref response.
+                    if len(req_ids) > 4:
+                        kept = req_ids[:4]
+                        return {
+                            "claims": [
+                                {"id": c, "slot": f"session:s:user.doc_{ids.index(c)}", "payload": {"fact": {"value": f"val-{ids.index(c)}"}}}
+                                for c in kept
+                            ],
+                            "not_found": [],
+                            "truncated": True,
+                        }
+                    return {
+                        "claims": [
+                            {"id": c, "slot": f"session:s:user.doc_{ids.index(c)}", "payload": {"fact": {"value": f"val-{ids.index(c)}"}}}
+                            for c in req_ids
+                        ],
+                        "not_found": [],
+                        "truncated": False,
+                    }
+                raise AssertionError(name)
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-split-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp), max_tokens=4096),
+                process_factory=lambda _cmd, _wd, _to: SplitFakeProc(),  # type: ignore[arg-type,return-value]
+            )
+            try:
+                res = prov.search("q")
+            finally:
+                prov.close()
+
+        self.assertEqual(deref_sizes[0], 16)
+        self.assertEqual(len(res.documents), 18)
+        self.assertEqual([d.doc_id for d in res.documents], [str(i) for i in range(18)])
+        self.assertNotIn("truncated", res.metadata)
+
+        # Now verify mem_project truncated=True and missing text_utf8 propagate metadata['truncated'].
+        blob_id = "b3:" + "a" * 64
+        cid_b = "c3:" + "9" * 64
+
+        class TruncFakeProc:
+            def start(self) -> object:
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return True
+
+            def close(self) -> int:
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                if name == "mem_project":
+                    return {
+                        "full_text": "",
+                        "truncated": False,
+                        "hits": [{"id": cid_b, "slot": "session:s:user.doc_b", "score_milli": 1000}],
+                    }
+                if arguments["ids"] == [cid_b]:
+                    return {
+                        "claims": [{"id": cid_b, "slot": "session:s:user.doc_b", "payload": {"blob": {"blob_id": blob_id, "hint": "binary hint"}}}],
+                        "not_found": [],
+                        "truncated": False,
+                    }
+                return {
+                    "blobs": [{"meta": {"blob_id": blob_id}, "byte_offset": 0, "byte_len": 10, "total_bytes": 100, "truncated": True}],
+                    "not_found": [],
+                    "truncated": True,
+                }
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-trunc-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp), max_tokens=4096),
+                process_factory=lambda _cmd, _wd, _to: TruncFakeProc(),  # type: ignore[arg-type,return-value]
+            )
+            try:
+                res = prov.search("q")
+            finally:
+                prov.close()
+
+        self.assertTrue(res.metadata.get("truncated"))
+        self.assertEqual(len(res.documents), 1)
+        self.assertEqual(res.documents[0].content, "binary hint")
+
+        class ProjectTruncProc:
+            def start(self) -> object:
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return True
+
+            def close(self) -> int:
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                return {
+                    "truncated": True,
+                    "hits": [{"id": "h1", "content": "inline hit", "score": 0.9}],
+                }
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-ptrunc-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp), max_tokens=4096),
+                process_factory=lambda _cmd, _wd, _to: ProjectTruncProc(),  # type: ignore[arg-type,return-value]
+            )
+            try:
+                res = prov.search("q")
+            finally:
+                prov.close()
+
+        self.assertTrue(res.metadata.get("truncated"))
+        self.assertEqual([d.content for d in res.documents], ["inline hit"])
+
+    def test_mcp_proc_null_id_error_fast_fail_and_bool_id_excluded(self) -> None:
+        """rpc() and rpc_batch() fail immediately on id:null errors and never match bool IDs."""
+        null_err_server = textwrap.dedent(
+            """\
+            import json, sys
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                parsed = json.loads(line)
+                if isinstance(parsed, list):
+                    # First send a bool-id spoof for id=1, then null-id error.
+                    sys.stdout.write(json.dumps([{"jsonrpc": "2.0", "id": True, "result": {"spoof": 1}}]) + "\\n")
+                    sys.stdout.flush()
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}) + "\\n")
+                    sys.stdout.flush()
+                else:
+                    mode = (parsed.get("params") or {}).get("mode", "null_err")
+                    if mode == "bool_then_real":
+                        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": True, "result": {"spoof": True}}) + "\\n")
+                        sys.stdout.flush()
+                        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": parsed["id"], "result": {"real": True}}) + "\\n")
+                        sys.stdout.flush()
+                    else:
+                        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}) + "\\n")
+                        sys.stdout.flush()
+            """
+        )
+        with tempfile.TemporaryDirectory(prefix="norma-amb-nullid-") as tmp:
+            work_dir = Path(tmp)
+            script = work_dir / "srv.py"
+            script.write_text(null_err_server, encoding="utf-8")
+            proc = NormaMcpProcess(
+                [sys.executable, "-u", str(script)],
+                work_dir=work_dir,
+                timeout_s=5.0,
+            )
+            try:
+                proc.start()
+                self.assertTrue(proc.is_alive())
+
+                # bool id=true must NOT match req_id=1.
+                ok_resp = proc.rpc("ping", {"mode": "bool_then_real"})
+                self.assertEqual(ok_resp["result"], {"real": True})
+
+                t0 = time.monotonic()
+                with self.assertRaises(NormaProcessError) as ctx1:
+                    proc.rpc("ping", {"mode": "null_err"})
+                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertIn("invalid request", str(ctx1.exception))
+
+                t1 = time.monotonic()
+                with self.assertRaises(NormaProcessError) as ctx2:
+                    proc.rpc_batch([("ping", {}), ("ping", {})])
+                self.assertLess(time.monotonic() - t1, 1.0)
+                self.assertIn("parse error", str(ctx2.exception))
+            finally:
+                proc.close()
+            self.assertFalse(proc.is_alive())
+
+    def test_subprocess_crash_reconnect_and_app_error_preserves_live_proc(self) -> None:
+        """EOF/dead child resets and reconnects on both providers; live isError/-32022 keeps proc."""
+        procs: list[object] = []
+
+        class ControllableProc:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.alive = False
+                self.closed = False
+                self.next_exc: NormaProcessError | None = None
+                self.kill_on_next = False
+
+            def start(self) -> object:
+                self.alive = True
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return self.alive and not self.closed
+
+            def close(self) -> int:
+                self.alive = False
+                self.closed = True
+                return 0
+
+            def call_tools_batch(self, calls: object, **_kw: object) -> list[dict[str, object]]:
+                if self.next_exc is not None:
+                    exc = self.next_exc
+                    self.next_exc = None
+                    if self.kill_on_next:
+                        self.alive = False
+                        self.kill_on_next = False
+                    raise exc
+                return [{} for _ in calls]  # type: ignore[union-attr]
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                if self.next_exc is not None:
+                    exc = self.next_exc
+                    self.next_exc = None
+                    if self.kill_on_next:
+                        self.alive = False
+                        self.kill_on_next = False
+                    raise exc
+                return {"documents": [{"doc_id": f"p{self.idx}", "content": "ok"}]}
+
+        def factory(_cmd: object, _wd: object, _to: object) -> ControllableProc:
+            p = ControllableProc(len(procs))
+            procs.append(p)
+            return p
+
+        # 1. NormaMemoryProvider
+        with tempfile.TemporaryDirectory(prefix="norma-amb-rec-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp)),
+                process_factory=factory,  # type: ignore[arg-type]
+            )
+            try:
+                r0 = prov.search("q")
+                self.assertEqual(r0.documents[0].doc_id, "p0")
+
+                # Application-level error (-32022) on alive proc must NOT reset it.
+                procs[0].next_exc = NormaProcessError("mcp rpc error for mem_claim: {'code': -32022}")  # type: ignore[attr-defined]
+                with self.assertRaises(NormaProcessError):
+                    prov.add_documents([Document(doc_id="x", content="secret")])
+                self.assertFalse(procs[0].closed)  # type: ignore[attr-defined]
+
+                # EOF transport error resets proc and next search spawns p1.
+                procs[0].next_exc = NormaProcessError("mcp eof waiting for mem_project (id=2)")  # type: ignore[attr-defined]
+                with self.assertRaises(NormaProcessError):
+                    prov.search("q")
+                self.assertTrue(procs[0].closed)  # type: ignore[attr-defined]
+
+                r1 = prov.search("q")
+                self.assertEqual(r1.documents[0].doc_id, "p1")
+
+                # Dead child detected by _ensure_started() spawns p2.
+                procs[1].alive = False  # type: ignore[attr-defined]
+                r2 = prov.search("q")
+                self.assertEqual(r2.documents[0].doc_id, "p2")
+            finally:
+                prov.close()
+
+        # 2. NormaUdsAmbProvider
+        uds_procs: list[ControllableProc] = []
+
+        def make_uds_proc(*_args: object, **_kwargs: object) -> ControllableProc:
+            p = ControllableProc(len(uds_procs))
+            uds_procs.append(p)
+            return p
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-udsrec-") as tmp:
+            fake_bin = Path(tmp) / "norma"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            amb = NormaUdsAmbProvider(norma_bin=fake_bin, recall_mode="mcp")
+            amb.prepare(Path(tmp) / "store", reset=True)
+            with mock.patch.object(norma_uds_amb, "NormaMcpProcess", side_effect=make_uds_proc):
+                p0 = amb._start_mcp()
+                uds_procs[0].next_exc = NormaProcessError("mcp tool mem_claim returned isError: bad")
+                with self.assertRaises(NormaProcessError):
+                    amb._send_claim_batch(p0, [{"space": "s", "slot": "d:0.amb_00000000", "value": "v"}])
+                self.assertFalse(uds_procs[0].closed)
+
+                uds_procs[0].next_exc = NormaProcessError("mcp eof waiting for batch")
+                with self.assertRaises(NormaProcessError):
+                    amb._send_claim_batch(p0, [{"space": "s", "slot": "d:0.amb_00000000", "value": "v"}])
+                self.assertTrue(uds_procs[0].closed)
+
+                p1 = amb._start_mcp()
+                self.assertIs(p1, uds_procs[1])
+                uds_procs[1].alive = False
+                p2 = amb._start_mcp()
+                self.assertIs(p2, uds_procs[2])
+                self.assertTrue(uds_procs[1].closed)
+                amb.cleanup()
+
+    def test_uds_retrieve_limit_256_max_tokens_and_cli_fallback_on_truncated(self) -> None:
+        """NormaUdsAmbProvider uses max_tokens=64 when not return_raw and falls back to CLI on truncated."""
+        mcp_calls: list[dict[str, object]] = []
+
+        class FakeUdsProc:
+            def __init__(self, truncated: bool) -> None:
+                self._truncated = truncated
+
+            def is_alive(self) -> bool:
+                return True
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                mcp_calls.append({"name": name, "arguments": dict(arguments)})
+                return {
+                    "truncated": self._truncated,
+                    "hits": [
+                        {"id": "c3:1111", "slot": "d:0.amb_00000000", "score_milli": 1000}
+                    ],
+                }
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-uds256-") as tmp:
+            fake_bin = Path(tmp) / "norma"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+
+            amb = NormaUdsAmbProvider(norma_bin=fake_bin, recall_mode="mcp", return_raw=False)
+            amb.prepare(Path(tmp) / "store", reset=True)
+            amb._space_tag_vocab["amb_default"] = {"state:current"}
+            atom_id = amb._atom_to_slice.append("amb_default\x00d0", 0)
+            amb._docs["amb_default\x00d0"] = {
+                "id": "d0",
+                "user_id": None,
+                "space_id": "amb_default",
+                "content": "alpha body",
+                "timestamp": None,
+                "tags": {"state:current"},
+            }
+            amb._doc_chunks["amb_default\x00d0"] = [(0, 10)]
+
+            # 1. Non-truncated: passes max_tokens=64 when not return_raw, no CLI fallback.
+            with (
+                mock.patch.object(amb, "_start_mcp", return_value=FakeUdsProc(truncated=False)),
+                mock.patch.object(amb, "_call_norma_project_cli") as cli_mock,
+            ):
+                resp = amb._call_norma_project(space_id="amb_default", query="alpha", limit=256)
+            self.assertFalse(resp["truncated"])
+            self.assertEqual(mcp_calls[-1]["arguments"]["limit"], 256)
+            self.assertEqual(mcp_calls[-1]["arguments"]["max_tokens"], 64)
+            cli_mock.assert_not_called()
+
+            # 2. Truncated: falls back to _call_norma_project_cli preserving limit=256.
+            cli_resp = {"hits": [{"id": "c3:2222", "slot": f"d:0.{atom_id}", "score_milli": 900}]}
+            with (
+                mock.patch.object(amb, "_start_mcp", return_value=FakeUdsProc(truncated=True)),
+                mock.patch.object(amb, "_call_norma_project_cli", return_value=cli_resp) as cli_mock,
+            ):
+                docs, raw = amb.retrieve("alpha", k=64)
+            self.assertIsNone(raw)
+            cli_mock.assert_called_once_with(space_id="amb_default", query="alpha", limit=256)
+            self.assertEqual([d.id for d in docs], ["d0"])
+
+            # 3. return_raw=True uses max_tokens=4096.
+            amb_raw = NormaUdsAmbProvider(norma_bin=fake_bin, recall_mode="mcp", return_raw=True)
+            amb_raw.prepare(Path(tmp) / "store_raw", reset=True)
+            with mock.patch.object(amb_raw, "_start_mcp", return_value=FakeUdsProc(truncated=False)):
+                amb_raw._call_norma_project(space_id="amb_default", query="alpha", limit=256)
+            self.assertEqual(mcp_calls[-1]["arguments"]["max_tokens"], 4096)
 
 
 if __name__ == "__main__":

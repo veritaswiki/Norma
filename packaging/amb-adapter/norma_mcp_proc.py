@@ -152,6 +152,13 @@ class NormaMcpProcess:
             except json.JSONDecodeError as exc:
                 raise NormaProcessError(f"mcp invalid json line: {exc}") from exc
 
+    def is_alive(self) -> bool:
+        return (
+            self._proc is not None
+            and not self._closed
+            and self._proc.poll() is None
+        )
+
     def rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._rpc_lock:
             if self._proc is None:
@@ -174,7 +181,12 @@ class NormaMcpProcess:
                 msg = self._await_json_message(f"{method} (id={req_id})", deadline)
                 if not isinstance(msg, dict):
                     raise NormaProcessError("mcp response must be a JSON object")
-                if msg.get("id") == req_id:
+                rid = msg.get("id")
+                if rid is None and msg.get("error") is not None:
+                    raise NormaProcessError(
+                        f"mcp rpc error for {method}: {msg['error']}"
+                    )
+                if not isinstance(rid, bool) and rid == req_id:
                     if "error" in msg and msg["error"] is not None:
                         raise NormaProcessError(
                             f"mcp rpc error for {method}: {msg['error']}"
@@ -231,7 +243,15 @@ class NormaMcpProcess:
                             "mcp batch response item must be a JSON object"
                         )
                     rid_val = item.get("id")
-                    if isinstance(rid_val, int) and rid_val in expected:
+                    if rid_val is None and item.get("error") is not None:
+                        raise NormaProcessError(
+                            f"mcp batch rpc error: {item['error']}"
+                        )
+                    if (
+                        isinstance(rid_val, int)
+                        and not isinstance(rid_val, bool)
+                        and rid_val in expected
+                    ):
                         if "error" in item and item["error"] is not None:
                             raise NormaProcessError(
                                 f"mcp batch rpc error (id={rid_val}): {item['error']}"

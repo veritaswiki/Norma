@@ -67,7 +67,28 @@ _FRAME_TAG_LINE_RE = re.compile(
 _NORM2_FACT_LINE_RE = re.compile(
     r"^\[([cb]3:[0-9a-f]+)\s+E[0-3]\]\s+(\S+)\s+=\s+\"(.*)\"$"
 )
+_NORM2_BLOB_LINE_RE = re.compile(
+    r'^\[([cb]3:[0-9a-f]+)\s+E[0-3]\s+BLOB\]\s+(\S+)\s+=>\s+@blob:(b3:[0-9a-f]+)\s+"(.*)"$'
+)
 _DOC_SLOT_RE = re.compile(r"^session:([^:]+):([^.]+)\.doc_(.+)$")
+_DEREF_BATCH_SIZE = 16
+_DEREF_MAX_BYTE_LIMIT = 16384
+_MIN_HYDRATE_BLOB_CAP = 65536
+
+
+def _is_transport_error(proc: NormaMcpProcess, exc: NormaProcessError) -> bool:
+    if not proc.is_alive():
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "mcp timeout",
+            "mcp eof",
+            "mcp write failed",
+            "mcp batch write failed",
+        )
+    )
 
 
 def _normalize_durability(raw: str) -> str:
@@ -271,6 +292,71 @@ def pack_documents_to_budget(
     return packed, used
 
 
+def _extract_claim_text_and_blob_id(claim: dict[str, Any]) -> tuple[str, str | None]:
+    """Extract readable text and optional blob_id from a full Norma v2 Claim dict."""
+    payload = claim.get("payload")
+    if not isinstance(payload, dict):
+        return "", None
+    if isinstance(payload.get("fact"), dict):
+        return str(payload["fact"].get("value") or "").strip(), None
+    if isinstance(payload.get("blob"), dict):
+        blob = payload["blob"]
+        bid = str(blob.get("blob_id") or "").strip()
+        if not bid:
+            blobs = claim.get("blobs")
+            if isinstance(blobs, list) and blobs and isinstance(blobs[0], str):
+                bid = blobs[0].strip()
+        hint = str(blob.get("hint") or "").strip()
+        return hint, (bid or None)
+    if isinstance(payload.get("rule"), dict):
+        rule = payload["rule"]
+        rule_text = str(rule.get("rule") or "").strip()
+        redirect = rule.get("redirect")
+        if isinstance(redirect, str) and redirect.strip():
+            redir = redirect.strip()
+            if rule.get("forbid"):
+                return (
+                    f"{rule_text} => USE {redir}" if rule_text else f"USE {redir}",
+                    None,
+                )
+            return (f"{rule_text} => {redir}" if rule_text else redir), None
+        return rule_text, None
+    if isinstance(payload.get("procedure"), dict):
+        proc = payload["procedure"]
+        parts: list[str] = []
+        steps = proc.get("steps")
+        if isinstance(steps, list):
+            joined = "; ".join(str(s).strip() for s in steps if str(s).strip())
+            if joined:
+                parts.append(f"do: {joined}")
+        expect = str(proc.get("expect") or "").strip()
+        if expect:
+            parts.append(f"expect: {expect}")
+        return " | ".join(parts), None
+    if isinstance(payload.get("retract"), dict):
+        reason = str(payload["retract"].get("reason") or "").strip()
+        return (f"RETRACT: {reason}" if reason else "RETRACT"), None
+    return "", None
+
+
+def _hits_need_deref(payload: dict[str, Any]) -> bool:
+    """Return True when mem_project returned compact hits lacking inline content."""
+    if payload.get("documents") or payload.get("items"):
+        return False
+    hits = payload.get("hits")
+    if not isinstance(hits, list) or not hits:
+        return False
+    saw_compact = False
+    for h in hits:
+        if not isinstance(h, dict):
+            continue
+        if any(h.get(k) for k in ("content", "text", "value", "claim")):
+            return False
+        if isinstance(h.get("id"), str) and h["id"].strip():
+            saw_compact = True
+    return saw_compact
+
+
 def _extract_item_content_and_meta(
     item: dict[str, Any], idx: int
 ) -> tuple[str, str, str | None, str | None, str | None, float, dict[str, Any]]:
@@ -280,9 +366,7 @@ def _extract_item_content_and_meta(
     ).strip()
     slot = str(item.get("slot") or (claim.get("slot") if claim else "") or "")
     if not content and claim is not None:
-        payload = claim.get("payload")
-        if isinstance(payload, dict) and isinstance(payload.get("fact"), dict):
-            content = str(payload["fact"].get("value") or "").strip()
+        content, _ = _extract_claim_text_and_blob_id(claim)
     doc_id = str(
         item.get("doc_id")
         or item.get("atom_id")
@@ -395,6 +479,7 @@ def _extract_documents_from_project_payload(payload: dict[str, Any]) -> list[Doc
         ):
             continue
         m_fact = _NORM2_FACT_LINE_RE.match(stripped)
+        m_blob = None if m_fact else _NORM2_BLOB_LINE_RE.match(stripped)
         if m_fact:
             short_id, slot, val = m_fact.group(1), m_fact.group(2), m_fact.group(3)
             m_slot = _DOC_SLOT_RE.match(slot)
@@ -411,6 +496,34 @@ def _extract_documents_from_project_payload(payload: dict[str, Any]) -> list[Doc
                 role=role,
                 score=hit_scores_by_slot.get(slot, 0.0),
                 metadata={"slot": slot, "claim_short_id": short_id},
+            )
+            norm2_by_slot[slot] = doc
+            ordered_lines.append(doc)
+        elif m_blob:
+            short_id, slot, blob_id, hint = (
+                m_blob.group(1),
+                m_blob.group(2),
+                m_blob.group(3),
+                m_blob.group(4),
+            )
+            m_slot = _DOC_SLOT_RE.match(slot)
+            doc_id = m_slot.group(3) if m_slot else short_id
+            session_id = m_slot.group(1) if m_slot else None
+            role = m_slot.group(2) if m_slot else None
+            m_lead = _LEADING_BRACKET_DATE_RE.match(hint)
+            iso = m_lead.group(1) if m_lead else None
+            doc = Document(
+                doc_id=doc_id,
+                content=hint,
+                timestamp=iso,
+                session_id=session_id,
+                role=role,
+                score=hit_scores_by_slot.get(slot, 0.0),
+                metadata={
+                    "slot": slot,
+                    "claim_short_id": short_id,
+                    "blob_id": blob_id,
+                },
             )
             norm2_by_slot[slot] = doc
             ordered_lines.append(doc)
@@ -481,7 +594,16 @@ class NormaMemoryProvider:
         self._proc: NormaMcpProcess | None = None
         self._initialized = False
 
+    def _reset_proc(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._initialized = False
+        if proc is not None:
+            proc.close()
+
     def _ensure_started(self) -> NormaMcpProcess:
+        if self._proc is not None and not self._proc.is_alive():
+            self._reset_proc()
         if self._proc is None:
             if self._process_factory is not None:
                 self._proc = self._process_factory(
@@ -498,8 +620,7 @@ class NormaMemoryProvider:
             try:
                 self._proc.initialize()
             except Exception:
-                self._proc.close()
-                self._proc = None
+                self._reset_proc()
                 raise
             self._initialized = True
         return self._proc
@@ -535,8 +656,181 @@ class NormaMemoryProvider:
                     },
                 )
             )
-        proc.call_tools_batch(calls)
+        try:
+            proc.call_tools_batch(calls)
+        except NormaProcessError as exc:
+            if _is_transport_error(proc, exc):
+                self._reset_proc()
+            raise
         return len(calls)
+
+    def _hydrate_hits_via_deref(
+        self,
+        proc: NormaMcpProcess,
+        *,
+        target_space: str,
+        payload: dict[str, Any],
+        effective_budget: int,
+    ) -> tuple[list[Document], bool]:
+        hits = payload.get("hits")
+        if not isinstance(hits, list):
+            return [], False
+
+        ordered_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for h in hits:
+            if not isinstance(h, dict):
+                continue
+            cid = h.get("id")
+            if isinstance(cid, str):
+                cid = cid.strip()
+                if cid and cid not in seen_ids:
+                    seen_ids.add(cid)
+                    ordered_ids.append(cid)
+
+        claims_by_id: dict[str, dict[str, Any]] = {}
+        not_found_ids: set[str] = set()
+        hydrated_truncated = False
+
+        def _fetch_claim_batch(chunk: list[str]) -> None:
+            nonlocal hydrated_truncated
+            if not chunk:
+                return
+            resp = proc.call_tool(
+                "mem_deref",
+                {"space": target_space, "ids": chunk},
+            )
+            returned_ids: set[str] = set()
+            for c in resp.get("claims") or []:
+                if isinstance(c, dict) and isinstance(c.get("id"), str):
+                    cid = c["id"]
+                    claims_by_id[cid] = c
+                    returned_ids.add(cid)
+            for nf in resp.get("not_found") or []:
+                if isinstance(nf, str):
+                    not_found_ids.add(nf)
+            missing = [
+                cid
+                for cid in chunk
+                if cid not in returned_ids and cid not in not_found_ids
+            ]
+            if missing and resp.get("truncated") and len(chunk) > 1:
+                step = max(1, min(len(missing), len(chunk) // 2))
+                for i in range(0, len(missing), step):
+                    _fetch_claim_batch(missing[i : i + step])
+            elif resp.get("truncated"):
+                hydrated_truncated = True
+
+        for i in range(0, len(ordered_ids), _DEREF_BATCH_SIZE):
+            _fetch_claim_batch(ordered_ids[i : i + _DEREF_BATCH_SIZE])
+
+        max_blob_bytes = max(effective_budget * 8, _MIN_HYDRATE_BLOB_CAP)
+        blob_cache: dict[str, tuple[str, bool]] = {}
+
+        def _fetch_blob_text(blob_id: str) -> tuple[str, bool]:
+            if blob_id in blob_cache:
+                return blob_cache[blob_id]
+            parts: list[bytes] = []
+            offset = 0
+            truncated = False
+            while offset < max_blob_bytes:
+                remaining = max_blob_bytes - offset
+                byte_limit = min(_DEREF_MAX_BYTE_LIMIT, remaining)
+                resp = proc.call_tool(
+                    "mem_deref",
+                    {
+                        "space": target_space,
+                        "ids": [blob_id],
+                        "byte_offset": offset,
+                        "byte_limit": byte_limit,
+                    },
+                )
+                blobs = resp.get("blobs") or []
+                if not blobs or not isinstance(blobs[0], dict):
+                    if resp.get("truncated"):
+                        truncated = True
+                    break
+                page = blobs[0]
+                text_utf8 = page.get("text_utf8")
+                try:
+                    page_len = int(page.get("byte_len") or 0)
+                except (TypeError, ValueError):
+                    page_len = 0
+                page_trunc = bool(page.get("truncated"))
+                if not isinstance(text_utf8, str):
+                    truncated = True
+                    break
+                parts.append(text_utf8.encode("utf-8"))
+                if page_trunc:
+                    if page_len <= 0:
+                        truncated = True
+                        break
+                    offset += page_len
+                    if offset >= max_blob_bytes:
+                        truncated = True
+                        break
+                    continue
+                break
+            full_text = b"".join(parts).decode("utf-8", errors="replace").strip()
+            blob_cache[blob_id] = (full_text, truncated)
+            return full_text, truncated
+
+        fallback_by_slot: dict[str, Document] = {}
+        fallback_by_short_id: dict[str, Document] = {}
+        if len(claims_by_id) < len(ordered_ids):
+            for fb_doc in _extract_documents_from_project_payload(payload):
+                fb_slot = fb_doc.metadata.get("slot")
+                if isinstance(fb_slot, str) and fb_slot:
+                    fallback_by_slot.setdefault(fb_slot, fb_doc)
+                fb_sid = fb_doc.metadata.get("claim_short_id")
+                if isinstance(fb_sid, str) and fb_sid:
+                    fallback_by_short_id.setdefault(fb_sid, fb_doc)
+
+        docs: list[Document] = []
+        for idx, hit in enumerate(hits):
+            if not isinstance(hit, dict):
+                continue
+            hit_id = str(hit.get("id") or "").strip()
+            claim = claims_by_id.get(hit_id)
+            if claim is None:
+                hit_slot = str(hit.get("slot") or "")
+                fb = fallback_by_slot.get(hit_slot)
+                if fb is None and hit_id:
+                    fb = fallback_by_short_id.get(hit_id[:11])
+                if fb is not None:
+                    docs.append(fb)
+                continue
+
+            content, blob_id = _extract_claim_text_and_blob_id(claim)
+            if blob_id:
+                blob_text, blob_trunc = _fetch_blob_text(blob_id)
+                if blob_trunc:
+                    hydrated_truncated = True
+                if blob_text:
+                    content = blob_text
+            if not content:
+                continue
+
+            enriched = dict(hit)
+            enriched["claim"] = claim
+            enriched["content"] = content
+            doc_id, resolved_content, iso, session_id, role, score, meta = (
+                _extract_item_content_and_meta(enriched, idx)
+            )
+            if blob_id:
+                meta["blob_id"] = blob_id
+            docs.append(
+                Document(
+                    doc_id=doc_id,
+                    content=resolved_content,
+                    timestamp=iso,
+                    session_id=session_id,
+                    role=role,
+                    score=score,
+                    metadata=meta,
+                )
+            )
+        return docs, hydrated_truncated
 
     def search(
         self,
@@ -562,10 +856,24 @@ class NormaMemoryProvider:
         if reference_timestamp_ms is not None:
             args["as_of_ms"] = int(reference_timestamp_ms)
 
-        payload = proc.call_tool("mem_project", args)
+        hydrated_truncated = False
+        try:
+            payload = proc.call_tool("mem_project", args)
+            if _hits_need_deref(payload):
+                parsed_docs, hydrated_truncated = self._hydrate_hits_via_deref(
+                    proc,
+                    target_space=target_space,
+                    payload=payload,
+                    effective_budget=effective_budget,
+                )
+            else:
+                parsed_docs = _extract_documents_from_project_payload(payload)
+        except NormaProcessError as exc:
+            if _is_transport_error(proc, exc):
+                self._reset_proc()
+            raise
         latency_ms = (time.monotonic() - t0) * 1000.0
 
-        parsed_docs = _extract_documents_from_project_payload(payload)
         packed_docs, retrieval_tokens = pack_documents_to_budget(
             parsed_docs, max_tokens=effective_budget
         )
@@ -584,6 +892,8 @@ class NormaMemoryProvider:
             "budget_tokens": effective_budget,
             "return_raw": self.config.return_raw,
         }
+        if payload.get("truncated") or hydrated_truncated:
+            meta["truncated"] = True
         if question_date is not None and question_date.strip():
             meta["question_date"] = extract_iso_date(question_date) or question_date.strip()
 
@@ -596,10 +906,7 @@ class NormaMemoryProvider:
         )
 
     def close(self) -> None:
-        if self._proc is not None:
-            self._proc.close()
-            self._proc = None
-        self._initialized = False
+        self._reset_proc()
         if self._owns_data_dir:
             shutil.rmtree(self._data_dir, ignore_errors=True)
 
