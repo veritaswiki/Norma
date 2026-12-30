@@ -6,6 +6,13 @@ The workspace builds **Norma 2.0.0** with Blood 0.0.26. The [published preview](
 
 On the first build, `bash scripts/fetch-blood-deps.sh` fetches and verifies the six dependencies in `package.lock`. Keep Blood's dependency cache outside the checkout. Subsequent checks and builds use `--frozen`. The engine runs locally with no inference service or external vocabulary. See the [verification tiers](../CONTRIBUTING.md#run-the-checks) and [retrieval controls](domain-recall.md).
 
+## Exercise the source build
+
+- Follow the [CLI walkthrough](../README.md#try-the-cli) to replace a claim, inspect a fork and arbitrate the competing tips.
+- Use [MCP](mcp.md) to check delta projections, historical reads, bounded blob pages and provenance. Omitting a hint on an inline blob derives one from the checked body.
+- [Exchange two stores offline](offline-sync.md) and check that both sides can retrieve the referenced attachments.
+- Run the [verification tiers](../CONTRIBUTING.md#run-the-checks) through L3 with `--include-perf` for G01–G25 and the simulated crash sweep. The tests use synthetic data and local processes.
+
 ## Test a local Linux candidate
 
 Use Linux x86-64, Bash, Python 3.11+, `jq`, `unzip`, `sha256sum` and the source build tools. Run these commands from the root of the checkout. The packaging script builds a Linux binary and places the same executable, lockfile and notices in both archives.

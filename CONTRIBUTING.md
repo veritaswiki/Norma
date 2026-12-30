@@ -16,28 +16,30 @@ Use synthetic data in disposable stores. Keep private values and paths out of di
 2. Keep each pull request focused. For a bug, add a regression test that fails before the fix and passes afterwards. For documentation, run the examples you touch and keep [README.md](README.md) and [README.zh-CN.md](README.zh-CN.md) in sync.
 3. [Choose checks by impact](#run-the-checks) and report exit codes and any skipped checks. For publication, follow the [release checklist](docs/preview-release.md).
 
-Keep pure Causal Merkle-DAG, redaction, concept/trigram, and `NORM/2` projection in `packages/norma_core` (`caps: []`); local 3-file persistence, `ReadOnlyFs`/`FaultFs`, and hybrid recall in `packages/norma_store` (`[.Fs, .Clock]`); 4-tool stdio MCP in `packages/norma_mcp` (`[.Fs, .Clock, .Stdio]`); 5-verb CLI in `packages/norma_cli` (`[.Fs, .Clock, .Env, .Stdio]`, independent of `norma_eval`); and benchmarks/gates in `packages/norma_eval`.
+Keep pure Causal Merkle-DAG, redaction, concept/trigram, and `NORM/2` projection in `packages/norma_core` (`caps: []`); local 3-file persistence, `ReadOnlyFs`/`FaultFs`/`MutationCountFs`, and hybrid recall in `packages/norma_store` (`[.Fs, .Clock]`); 4-tool stdio MCP in `packages/norma_mcp` (`[.Fs, .Clock, .Stdio]`); 5-verb CLI in `packages/norma_cli` (`[.Fs, .Clock, .Env, .Stdio]`, independent of `norma_eval`); and benchmarks/gates (`G01`–`G25`) in `packages/norma_eval`.
 
 ## Run the checks
 
-From the repository root, install Blood `0.0.26` (`blood --version`), Clang 16+, Python 3.11+ (with SQLite FTS5 for `verify-memory-value.py`), `jq`, and Bash.
+From the repository root, install Blood `0.0.26` (`blood --version`, or run `bash .agents/setup`), Clang 16+, Python 3.11+ (with SQLite FTS5 for `verify-memory-value.py`), `jq`, and Bash.
 
-After cloning, run `bash scripts/fetch-blood-deps.sh` once to populate the dependency cache and workspace receipt. Keep the cache outside the repository. The script checks that the fetch preserved `package.lock`. Run the same command in each clean checkout.
+The optional `bash .agents/setup` checks prerequisites, fetches the locked dependencies and runs a frozen check. It uses an existing Blood installation or installs the verified toolchain under `target/` and prints a command for the current shell. It leaves the login profile unchanged.
+
+For a manual setup after cloning, run `bash scripts/fetch-blood-deps.sh` once to populate the dependency cache and workspace receipt. Keep the cache outside the repository. The script checks that the fetch preserved `package.lock`. Run the same command in each clean checkout.
 
 Choose a tier in [the verifier](scripts/verify-norma.py) that covers the change. Each tier includes all lower tiers.
 
 | Tier | Coverage |
 | --- | --- |
-| `l0` | Architecture, frozen dependency check, lint, release and MCP parity, MCP documentation |
+| `l0` | Architecture, frozen dependency check, lint, Python hygiene, release and MCP parity, MCP documentation and Codex tool names |
 | `l1` | Package tests and seeded property tests |
-| `l2` | Frozen release builds, multi-client CLI/MCP tests, Truth-Decay, G01–G10, memory value, [bilingual domain recall](docs/domain-recall.md), state replay, [transcript retrieval](docs/session-eval.md) and MCP tool calling |
-| `l3` | Release property and evaluation package tests, G11–G21 and the simulated power-loss sweep |
+| `l2` | Frozen release builds, multi-client CLI/MCP tests, Truth-Decay, G01–G10, memory value, [bilingual domain recall](docs/domain-recall.md), state replay, [transcript retrieval](docs/session-eval.md), AMB adapter and MCP tool calling |
+| `l3` | Release property and evaluation package tests, G11–G25 and the simulated power-loss sweep |
 
 ```bash
 python3 -B scripts/verify-norma.py --tier l1 --json
 ```
 
-For a combined performance run on an idle machine, use `--tier l3 --include-perf` to run all 21 gates together.
+For a combined performance run on an idle machine, use `python3 -B scripts/verify-norma.py --tier l3 --include-perf --json` to run all 25 gates together. Follow the [independent review requirements](SECURITY.md#security-change-review-triggers) for security and persistence changes.
 
 For end-to-end checks, use the [CLI walkthrough](README.md#try-the-cli) for conflict handling, the [MCP examples](docs/mcp.md) for stdio, or the [v2 candidate instructions](docs/source-preview.md#test-a-local-linux-candidate) for packaging. The preview scripts are [package-linux.sh](scripts/package-linux.sh) and [test-preview.sh](scripts/test-preview.sh). Check release assets and the static site with `python3 -B scripts/check-release-parity.py --repo . --json`.
 

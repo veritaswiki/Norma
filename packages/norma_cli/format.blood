@@ -1,15 +1,5 @@
 namespace norma_cli
 
-@derive(Copy, Eq, Show, std.Json)
-priv struct BenchReport {
-    count: u64
-    claims_written: u64
-    elapsed_ms: u64
-    claims_per_sec: u64
-    project_tokens: u32
-    deref_claims: u64
-}
-
 pub fn emit_redacted_err(err: CliError, json_logs: bool) needs { std.sys.Stdio } {
     let raw = std.text.show(err)
     let r = norma_core.Redactor.compiled()
@@ -25,22 +15,42 @@ pub fn emit_redacted_err(err: CliError, json_logs: bool) needs { std.sys.Stdio }
     }
 }
 
-priv fn write_stdout_line(text: str) needs { std.sys.Stdio } fails { CliError } {
-    let out = text.clone()
-    out.push("\n")
-    write_stdout_bytes(std.bytes.of_str(out))?
-}
-
-priv fn write_stdout_bytes(data: [u8]) needs { std.sys.Stdio } fails { CliError } {
-    try { std.sys.Stdio.write_out_no_sigpipe(data)? } catch {
+priv fn write_stdout_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out_no_sigpipe(bytes)? } catch {
         std.sys.IoError { kind, .. } => {
             if kind != .BrokenPipe { fail CliError.Io { msg: "stdout write failed" } }
         }
     }
 }
 
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } fails { CliError } {
+    let out = text.clone()
+    out.push("\n")
+    write_stdout_bytes(std.bytes.of_str(out))?
+}
+
 priv fn emit_out<T: std.Json>(json_mode: bool, val: T, text: str) needs { std.sys.Stdio } fails { CliError } {
     write_stdout_line(if json_mode { std.json.encode(val) } else { text })?
+}
+
+priv fn emit_claim_out(json_mode: bool, r: norma_store.ClaimResponse) needs { std.sys.Stdio } fails { CliError } {
+    write_stdout_line(if json_mode { std.json.encode(r) } else { format_claim_text(r) })?
+}
+
+priv fn emit_project_out(json_mode: bool, r: norma_store.ProjectResponse) needs { std.sys.Stdio } fails { CliError } {
+    write_stdout_line(if json_mode { std.json.encode(r) } else { format_project_text(r) })?
+}
+
+priv fn emit_deref_out(json_mode: bool, r: norma_store.DerefResponse) needs { std.sys.Stdio } fails { CliError } {
+    write_stdout_line(if json_mode { std.json.encode(r) } else { format_deref_text(r) })?
+}
+
+priv fn emit_inspect_out(json_mode: bool, r: norma_store.InspectResponse) needs { std.sys.Stdio } fails { CliError } {
+    write_stdout_line(if json_mode { std.json.encode(r) } else { format_inspect_text(r) })?
+}
+
+priv fn emit_doctor_out(json_mode: bool, r: norma_store.DoctorReport) needs { std.sys.Stdio } fails { CliError } {
+    write_stdout_line(if json_mode { std.json.encode(r) } else { format_doctor_text(r) })?
 }
 
 priv fn usage_text() -> str {
@@ -132,10 +142,10 @@ Usage: norma admin <compact|export|import|sync|bench> [options]
 
 Subcommands:
   compact   Write chunked v3 snapshot, truncate WAL, and sweep unreferenced blobs
-  export    Export claims/blobs to jsonl, backup, or markdown
+  export    Export claims/blobs to jsonl (--out PATH|-), backup, or markdown (--out PATH|-)
   import    Import or verify a JSONL bundle
   sync      CRDT merge from a remote store directory (claims+blobs) or JSONL file
-  bench     Run a synthetic claim/project/deref benchmark against --data-dir
+  bench     Run a synthetic claim/project/deref benchmark (uses disposable temp dir unless --data-dir is set)
 """
         "admin_compact" => "Usage: norma admin compact [--dry-run] [--data-dir PATH] [--json]"
         "admin_export" => "Usage: norma admin export --out PATH|- [--format jsonl|markdown] [--space SPACE] [--json]\n       norma admin export --out NEW_DIR --format backup [--json]"
@@ -175,9 +185,14 @@ priv fn format_project_text(r: norma_store.ProjectResponse) -> str {
     if r.explanation is .Some(exp) {
         out.push("\n[EXPLAIN] space=${exp.space} candidates=${exp.total_candidates} selected=${exp.selected.len()} excluded=${exp.excluded.len()}")
         for c in exp.selected { out.push("\n  + ${c.claim_id} slot=${c.slot} score=${c.score_milli} reason=${c.reason}") }
+        for c in exp.excluded { out.push("\n  - ${c.claim_id} slot=${c.slot} reason=${c.reason}") }
     }
     if r.evidence is .Some(ev) {
         out.push("\n[EVIDENCE] sufficient=${ev.sufficient} contested=${ev.contested_count} drifted=${ev.drifted_count}")
+        if !ev.coverage_gaps.is_empty() { out.push(" gaps=${std.text.join(ev.coverage_gaps, ",")}") }
+        if !ev.unexpanded_blobs.is_empty() { out.push(" unexpanded_blobs=${std.text.join(ev.unexpanded_blobs, ",")}") }
+        if !ev.arbitration_slots.is_empty() { out.push(" arbitration=${ev.arbitration_slots.len()}") }
+        for a in ev.arbitration_slots { out.push("\n  ! slot=${a.slot} id=${a.conflict_id} tips=${a.tip_count}") }
     }
     out
 }
@@ -213,13 +228,21 @@ priv fn count_or_zero(m: Map<str, u64>, k: str) -> u64 {
 priv fn format_inspect_text(r: norma_store.InspectResponse) -> str {
     let sp = match r.space { .Some(v) => v, .None => "*" }
     let out = "space=$sp head_seq=${r.head_seq} claims=${r.total_claims} blobs=${r.total_blobs}"
+    if r.space.is_none() && !r.spaces.is_empty() { out.push(" spaces=${std.text.join(r.spaces, ",")}") }
     out.push(" active=${count_or_zero(r.counts, "active")} contested=${count_or_zero(r.counts, "contested")}")
     out.push(" tentative=${count_or_zero(r.counts, "tentative")} drifted=${count_or_zero(r.counts, "drifted")}")
     out.push(" historical=${count_or_zero(r.counts, "historical")}")
-    for c in r.contested { out.push("\n  [CONTESTED] slot=${c.slot} id=${c.conflict_id} tips=${c.tip_count}") }
+    for c in r.contested {
+        out.push("\n  [CONTESTED] slot=${c.slot} id=${c.conflict_id} tips=${c.tip_count}")
+        if !c.tip_ids.is_empty() { out.push(" tip_ids=${std.text.join(c.tip_ids, ",")}") }
+    }
     for c in r.tentative { out.push("\n  [TENTATIVE] ${c.id} slot=${c.slot} session=${c.session}") }
     for c in r.drifted { out.push("\n  [DRIFTED] ${c.id} slot=${c.slot}") }
-    for c in r.history { out.push("\n  [HISTORY] seq=${c.seq} ${c.id} slot=${c.slot} trust=${c.trust}") }
+    for c in r.history {
+        let summary = norma_core.format_claim_line(c)
+        out.push("\n  [HISTORY] seq=${c.seq} ${c.id} slot=${c.slot} trust=${c.trust}")
+        if !summary.is_empty() { out.push(" | $summary") }
+    }
     out
 }
 

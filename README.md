@@ -13,15 +13,15 @@ Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. W
 
 **[Source preview](docs/source-preview.md).** Use synthetic data in a disposable store on a trusted, single-user machine. Read [Security and privacy](SECURITY.md) before importing anything.
 
-## Source preview · December 29, 2026
+## Source preview · December 30, 2026
 
-The [v2.1 engineering update](https://github.com/veritaswiki/Norma/commit/693dbd9c0e5ddc4beaf8e870fcb9aecb74f297b5) advances the Blood-based v2 source preview (workspace version `2.0.0`); it is not a new published release.
+**The v2.2 engineering milestone still builds workspace version `2.0.0`.** It combines [retrieval and multi-client consistency work](https://github.com/veritaswiki/Norma/commit/cb8c213586d66d88e99e65ebdd51c5c372961728) with [v2.2 storage, MCP and evaluation changes](https://github.com/veritaswiki/Norma/commit/0253aad03eb8d4da2f1b048b7bf42b53d0ac0cf2).
 
-- **Incremental indexing and projection:** incrementally maintained index, delta context, point-in-time replay and cached active anchors.
-- **Storage and concurrency:** chunked v3 snapshots, read-only concurrent access, blob-aware CRDT synchronization and fail-closed recovery.
-- **Native MCP:** four flat-schema tools for claims, projection, provenance and inspection; the default read path remains local and model-free.
+- Causal writes replace the claims they name. Clients reject stale updates and preserve independent forks for arbitration.
+- The index supports incremental updates and historical replay. Readers can share a private store with a writer. Offline sync checks referenced blobs before appending.
+- Four local MCP tools write, project, dereference and inspect claims. Inline blobs pass through redaction before the store generates previews.
 
-**Release status:** source preview only. The project reports 21/21 local gates and 720 simulated crash-recovery checks in the results below. The [clean GitHub Actions run](https://github.com/veritaswiki/Norma/actions/runs/52507852019) stopped at frozen dependency verification before downstream tests; these local results have not yet been independently reproduced in that run. Historical Rust benchmark scores and the downloadable v0.4.4 preview are not v2 results. Use a fresh store; legacy stores are not migration-compatible.
+An [earlier main CI run](https://github.com/veritaswiki/Norma/actions/runs/52686649304) stopped at a missing dependency receipt. The build now verifies the compiler and fetches locked dependencies before frozen checks. The results below are local synthetic tests. Historical Rust scores are listed separately.
 
 **Choose the matching client.** The download below is the published 0.4.4 preview with seven tools and NMG1 storage. The CLI, four-tool MCP and evaluation examples use the 2.0.0 source tree. Start with a new directory and follow the [compatibility notes](docs/source-preview.md#compatibility-limits) for an existing store.
 
@@ -41,7 +41,7 @@ Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl, and sha256sum to veri
 
 ## Try the CLI
 
-To build Norma v2.0.0 from source, you need Git, Blood `0.0.26`, Clang 16+, Bash, and `jq`. The first fetch needs network access to the locked dependencies.
+To build Norma v2.0.0 from source, you need Git, Blood `0.0.26`, Clang 16+, Python 3.11+, Bash and `jq`. The first fetch needs network access to the locked dependencies.
 
 ```bash
 git clone https://github.com/veritaswiki/Norma.git
@@ -79,23 +79,25 @@ The following example replaces a port, creates a conflict, then merges both tips
 
 The three projections show `9090`, a value-free `!CONFLICT … ARBITRATION_REQUIRED` marker, then `9443`. The example assumes an independent check confirmed `9443`. Verify the actual value before merging all current tips. On `stale resurrection blocked`, project again and review the latest value and `head_seq`. See [two clients and a restart](docs/mcp.md#two-clients-and-a-restart).
 
-Other native v2 verbs: `norma deref <id> --provenance --json`, `norma inspect --doctor --json`, `norma project --since-seq <seq>` (causal delta projection), `norma project --as-of-ms <ms|ISO>` (point-in-time replay), `norma admin sync <other-dir-or.jsonl>` (blob-aware CRDT multi-agent convergence), `norma admin compact`, `norma admin export --format jsonl|backup|markdown --out <path>`, and `./scripts/package-linux.sh` (deterministic Linux `.pyz` + `.mcpb` packaging).
+Other native v2 verbs: `norma deref <id> --provenance --json`, `norma inspect --doctor --json`, `norma project --since-seq <seq>` (causal delta projection), `norma project --as-of-ms <ms|ISO>` (point-in-time replay), `norma admin sync <other-dir-or.jsonl>` (blob-aware CRDT multi-agent convergence), `norma admin compact`, `norma admin export --format jsonl|markdown --out <path|->`, `norma admin export --format backup --out <directory>`, `norma admin bench` (disposable store by default), and `./scripts/package-linux.sh` (deterministic Linux `.pyz` + `.mcpb` packaging).
 
 ## Connect over MCP
 
-Configure any local stdio MCP client to run `target/release/norma` with `["--data-dir", "/abs/path/to/store", "mcp"]` (supports `lazy_lock` multi-client coexistence, `--read-only` / `chmod 0500` stores, and `--workspace-dir` anchor confinement). Norma v2 exposes **4 flat-schema native tools** with property descriptions and enums: `mem_claim`, `mem_project`, `mem_deref`, and `mem_inspect`. See the [runnable Python MCP walkthrough](docs/mcp.md).
+Configure any local stdio MCP client to run `target/release/norma` with `["--data-dir", "/abs/path/to/store", "mcp"]` (supports 32-item JSON-RPC 2.0 batching, `lazy_lock` multi-client coexistence, `--read-only` / `chmod 0500` stores, `--durability normal|full|bulk`, and `--workspace-dir` anchor confinement). Norma v2 exposes **4 flat-schema native tools** with property descriptions and enums: `mem_claim`, `mem_project`, `mem_deref`, and `mem_inspect`. See the [runnable Python MCP walkthrough](docs/mcp.md).
 
 ## Architecture
+
+![Norma v2 pure-Blood Causal Merkle-DAG pipeline](docs/architecture.svg)
 
 Norma v2 collapses the engine into **5 Blood packages** with compiler-enforced capabilities (`0` `unsafe`, `0` FFI):
 
 | Package | `caps` | Role |
 | --- | --- | --- |
-| `packages/norma_core` | `[]` | Pure Causal Merkle-DAG (`fold_space`, `as_of_ms` time travel, `Anc_E0` anti-laundering, CRDT `merge_claim_logs`), lazy table-driven 28-class redactor, EN/ZH concept synsets & SymSpell/trigrams, `RegionDigest` anchors, scope-lattice shadowing, and KV-cached/delta `NORM/2` projector. |
-| `packages/norma_store` | `[.Fs, .Clock]` | Linear `Store`, `ReadOnlyFs` / `FaultFs`, 3-file persistence (`norma.log`, chunked zstd v3 `norma.snap`, `norma.blobs`), `lazy_lock` + seqlock RO concurrency, O(1) incremental index, stat-cached active anchors, and BM25F + weighted-graph + fuzzy + MMR recall. |
-| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | Bounded 256 KiB NDJSON stdio loop (`SIGPIPE`-safe), secret firewall, compact structured wire encoder (valid JSON up to 16K tokens), and 4 flat-schema MCP tools (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`). |
-| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 orthogonal verbs (`claim`, `project`, `deref`, `inspect`, `admin`) + `mcp`, wrapping all reads in `ReadOnlyFs` with per-subcommand `--help`. |
-| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | Truth-Decay + CRDT benchmark, G01–G21 gates, `std.Tape` property tests, and `SimFs` `sim_fs_cut_sweep()` crash matrix. |
+| `packages/norma_core` | `[]` | Pure Causal Merkle-DAG (`fold_space`, `as_of_ms` time travel, `Anc_E0` anti-laundering, unbiased CRDT `merge_claim_logs`), lazy 28-class redactor (`redact_claim_payload` split-secret firewall), 199 EN/ZH concept synsets & SymSpell/trigrams, `RegionDigest` anchors, scope-lattice shadowing, and KV-cached/delta `NORM/2` projector. |
+| `packages/norma_store` | `[.Fs, .Clock]` | Linear `Store`, `ReadOnlyFs` / `FaultFs` / `MutationCountFs`, 3-file persistence (`norma.log`, chunked zstd v3 `norma.snap`, `norma.blobs`), per-transaction writer locks and shared reader locks, incremental index with posting removal and ordered merging, stat-cached active anchors, and BM25F + weighted-graph + fuzzy + concept-aware MMR recall. |
+| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | Bounded 256 KiB NDJSON stdio loop (`SIGPIPE`-safe, 32-item JSON-RPC 2.0 batching), ingress/egress secret firewall, flat Draft 2020-12 schema sanitizer, bounded JSON tool payloads (32 KiB for projection and 16 KiB for other tools), and 4 native MCP tools (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`). |
+| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 orthogonal verbs (`claim`, `project`, `deref`, `inspect`, `admin`) + `mcp`, wrapping all reads (and `mcp --read-only`) in `ReadOnlyFs` with per-subcommand `--help`. |
+| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | Truth-Decay + CRDT benchmark, G01–G25 gates (`gates_core.blood`, `gates_strict.blood`), `std.Tape` property tests, and `SimFs` `sim_fs_cut_sweep()` crash matrix. |
 
 ## Reproduce the results
 
@@ -119,12 +121,13 @@ These local checks use a Linux release build with Blood `0.0.26` and synthetic d
 
 | Check | Result |
 | --- | --- |
-| CLI and stdio MCP processes | 21 tests covering concurrent updates, arbitration, read-only access, restarts, legacy rejection, paged reads and offline sync |
+| CLI and stdio MCP processes | 26 tests covering concurrent updates, arbitration, read-only access, restarts, legacy rejection, paged reads and offline sync |
+| Client protocol | All four v2 tools exercised through Codex with a restart check. 11 AMB adapter tests passed |
 | Memory value | 12/12 each for exact, anchor, paraphrase and translated queries. 6/6 hard checks |
 | [Domain retrieval](docs/domain-recall.md) | 48/48 first and visible. 0/16 false matches on negative queries. Fixed 256-token budget |
 | [State replay](docs/domain-recall.md) | 360/360 decisions in both projection modes. No ranking or context changes after restart. Separate phrasing controls scored 38/40 first and 40/40 in the top five |
 | Truth-Decay and CRDT | Zero stale hits after 500 updates. All 20 forks and merges passed |
-| G01–G21 and simulated power loss | 21/21 gates passed. 22 I/O edges and 720 recovery checks |
+| G01–G25 and simulated power loss | 25/25 gates passed. 22 I/O edges and 720 recovery checks |
 | [Local Linux candidate](docs/source-preview.md#test-a-local-linux-candidate) | Clean rebuilds on the same toolchain. Binary and dependency inventory checked across `.pyz` and `.mcpb` |
 
 ### Historical v0.4.3 Strict Fair Benchmarks (Rust baseline vs BM25)

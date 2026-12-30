@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Prepare the pinned Blood workspace without modifying a login profile.
+set -euo pipefail
+cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
+
+for tool in python3 jq clang; do
+  command -v "$tool" >/dev/null || { echo "Missing $tool. See CONTRIBUTING.md." >&2; exit 1; }
+done
+version=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' workspace.blood)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Missing workspace toolchain" >&2; exit 1; }
+
+compiler=${NORMA_BLOOD_BIN:-$(command -v blood || true)}
+local_path="$PWD/target/blood-$version"
+if [[ -n "$compiler" ]]; then
+  bash scripts/verify-blood-compiler.sh "$compiler" "$version"
+  bash scripts/fetch-blood-deps.sh "$compiler"
+else
+  # Share the pinned archive and executable verification used on CI.
+  mkdir -p target
+  if [[ ! -x "$local_path/blood" ]]; then
+    [[ ! -e "$local_path" && ! -L "$local_path" ]] || { echo "Incomplete local Blood toolchain" >&2; exit 1; }
+    runner=$(mktemp -d "$PWD/target/toolchain.XXXXXXXX")
+    trap 'rm -rf -- "$runner"' EXIT
+    RUNNER_TEMP="$runner" GITHUB_PATH="$runner/path" GITHUB_ENV="$runner/env" BLOOD_VERSION="v$version" \
+      bash scripts/ci-setup-blood.sh
+    installed=$(cat "$runner/path")
+    rm -- "$installed/blood-$version-"*.tar.gz
+    mv "$installed" "$local_path"
+  else
+    bash scripts/verify-blood-compiler.sh "$local_path/blood" "$version"
+    BLOOD_TOOLCHAIN=local bash scripts/fetch-blood-deps.sh "$local_path/blood"
+  fi
+  export BLOOD_TOOLCHAIN=local
+  compiler="$local_path/blood"
+  printf 'For this shell run  export BLOOD_TOOLCHAIN=local PATH=%q:"$PATH"\n' "$local_path"
+fi
+"$compiler" --db "${NORMA_BLOOD_DB:-$PWD/target/blood-db-setup}" check --frozen

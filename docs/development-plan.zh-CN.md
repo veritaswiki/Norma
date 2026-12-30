@@ -1,14 +1,40 @@
 # Norma 项目进展与开发计划
 
-更新于 2026-12-29 UTC　·　[英文路线图](../ROADMAP.md)　·　[本地构建](../README.zh-CN.md#命令行示例)　·　[发布清单](preview-release.md)
+更新于 2026-12-30 UTC　·　[英文路线图](../ROADMAP.md)　·　[本地构建](../README.zh-CN.md#命令行示例)　·　[发布清单](preview-release.md)
 
 **当前可在 Linux 上试用 2.0.0 源码候选版。公开下载仍为 0.4.4。** v2 改用五个 Blood 包、因果 DAG、四个 stdio MCP 工具和新存储格式。两代版本应保留独立的程序、注册名和数据目录。官网、注册表和公开包摘要继续指向已发布的字节。
+
+## 12 月 30 日合并进展
+
+| 来源 | 纳入的改动 |
+| --- | --- |
+| [主线 aa778c7](https://github.com/veritaswiki/Norma/commit/aa778c7f2125ef097f7a7bc3ed3c0c354708043d) | 在网站和中英文指南中区分 v2 源码与已发布的 0.4.4，保留两个版本的安装与恢复说明 |
+| [一致性分支 cb8c213](https://github.com/veritaswiki/Norma/commit/cb8c213586d66d88e99e65ebdd51c5c372961728) | 并发读写、因果更新、检索排序、附件分页与同步校验、重启回放、候选包和依赖锁校验 |
+| [v2.2 分支 0253aad](https://github.com/veritaswiki/Norma/commit/0253aad03eb8d4da2f1b048b7bf42b53d0ac0cf2) | 拆分写入、查询、同步、MCP Schema 和评测模块，扩展脱敏、锚点缓存、拼写修正、AMB 适配与 G22–G25 |
+
+v2.2 是工程里程碑，未改动发布版本号。合并后，附件先检查全文再生成摘要，检索区分已命中的前缀和需要纠错的词。长会话测试分别记录完整上下文可见的来源和增量区块中的来源。G22–G25 分别验证索引更新与重启一致、跨空间重试及严格同步、双语与短词纠错、MCP 脱敏与导出一致。
+
+[主线构建记录](https://github.com/veritaswiki/Norma/actions/runs/52686649304)显示新环境在首次冻结检查前缺少依赖记录。现有流程校验固定编译器，拉取六个锁定依赖，并确认 `package.lock` 保持原样。已在空用户目录中复跑。自动化结果和独立 L3 审阅分别记录。
+
+## 联合候选的本地验证
+
+本轮使用 Linux x86-64、Blood 0.0.26 和 Clang 21.1.8。以下为合成数据与本机进程测试。本地可执行文件 SHA-256 前 12 位为 `699d87879eb8`。独立审阅和发布复核仍须以对应提交为准。
+
+| 验证项 | 本轮记录 |
+| --- | --- |
+| 自动化验证 | 含性能检查的 L3 共 30 项全部通过。生产包 79 项、属性测试 9 项、Release 评测包 6 项通过。G01–G25 全过，SimFs 覆盖 22 个 I/O 切断点和 720 次恢复校验 |
+| [重启一致性](domain-recall.md#interleaved-writes-and-reads--交错读写) | 50 个临时库、7,000 次写入、250 次重新打开，8,750 对响应无差异 |
+| [四客户端负载](session-eval.md) | 共 45 组，36,750 次读和 8,250 次写全部成功，无超时或丢弃。每组日志位置、重启计数和导出键值一致 |
+| 负载波动 | 每秒调度 500 次请求且读写各半时，五组端到端 p99 分别为 3.22、4.37、6.00、89.00、33.25 毫秒。最慢一组排队 p99 为 78.68 毫秒，往返 p99 为 23.30 毫秒。这些分位数不能直接相加 |
+| 版本兼容 | 在隔离的 Codex 配置中分别调用 0.4.4 的七个工具与 v2 的四个工具，并重启读回。0.4.4 三个发布包及各自摘要与公开元数据一致 |
+
+复跑时使用[分层验证命令](../CONTRIBUTING.md#run-the-checks)、[候选包验收](source-preview.md#test-a-local-linux-candidate)及[离线交换演练](offline-sync.md)。独立审查要同时核对两个分支重叠的文件，优先顺序见[审阅入口](#审阅入口)。
 
 ## 进展总览
 
 | 工作 | 本轮实测 | 还需完成 |
 | --- | --- | --- |
-| 双客户端写入与恢复 | 25 项真实进程回归通过，覆盖冲突、跨进程写入、只读、重启、附件与同步 | 独立审计锁顺序、持久化、文件系统和 MCP 边界 |
+| 双客户端写入与恢复 | 26 项真实进程回归通过，覆盖冲突、跨进程写入、只读、重启、附件与同步 | 独立审计锁顺序、持久化、文件系统和 MCP 边界 |
 | Linux 候选包 | 相同工具链、独立目录和全新依赖缓存重建，程序、两种归档和摘要文件逐字节一致 | 另一台发布主机复核，确认签名与发布授权 |
 | macOS Apple Silicon | 已校验 0.4.4 下载摘要，更新 v2 原生构建流程，UUID 单测通过 | 在匹配的 macOS 镜像上完成两次原生构建、安装、重启、失败回退和卸载 |
 | 检索与状态 | 固定 256 token 的跨领域集首条命中 48/48。状态集 360 题两种投影方式全部通过 | 扩充独立样本，复测公开语料，保留预算、失败样本与上下文开销 |
@@ -37,6 +63,8 @@
 
 ## 检索与误差归因
 
+以下对照和性能样本来自 12 月 29 日的一致性分支。后续合并改变了实现，复测时应分别保存二进制摘要和逐项结果。
+
 [双语回归及复测命令](domain-recall.md)以 v2 修复前的 `d1410c5` 为参照。不同构建均报告 2.0.0，保留报告中的二进制摘要。内置词表扩至 199 组，不加载外部词表。8 个插入顺序种子均通过 64 项检查，重复使用同一批问题。
 
 | 测量 | 修复前 | 当前候选 |
@@ -58,7 +86,7 @@
 
 四个 stdio 进程共享一个临时库，45 组共 36,750 次读、8,250 次写全部成功。每组结束后，各客户端的日志位置、重启后记录数和导出键值均一致。每秒调度 500 次请求、一半为写入时，最终构建的五组端到端 p99 为 6.67–19.47 毫秒。最慢一组的排队 p99 为 10.41 毫秒，客户端调用 p99 为 15.01 毫秒。中间构建的相同负载曾出现 157.74 毫秒的端到端 p99。短时压力结果包含共享主机调度开销，发布前需要长时间复测。
 
-## 本地验收与复跑
+## 12 月 29 日一致性分支验收与复跑
 
 环境为 Linux x86-64、4 个可用 CPU、Blood 0.0.26 和 Clang 21.1.8。首次拉取锁定依赖需要联网。后续构建使用 `--frozen`。在仓库根目录执行，性能门禁应安排在主机空闲时。
 
@@ -76,7 +104,9 @@ python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
 
 ## G08 连续样本
 
-[测量实现](../packages/norma_eval/gates.blood)固定先批量写入 10,000 条记录，再做 100 次投影、100 次读取、50 次写入，使用 `Bulk` 模式。投影预算为 512 token，最多 8 条。p99 取排序后下标 `floor((n-1)×0.99)`。下表延迟单位为微秒，RSS 为采样时的进程常驻字节。v2 门槛保持投影 5 ms、读取 2 ms、写入 5 ms、RSS 32 MiB。0.4.4 期间的 2.417 ms 读取和 64.81 MiB 常驻内存是旧版超限记录，旧版内存门槛为 64 MiB。
+下表保留 12 月 29 日的一致性分支样本。
+
+[测量实现](../packages/norma_eval/gates_core.blood)固定先批量写入 10,000 条记录，再做 100 次投影、100 次读取、50 次写入，使用 `Bulk` 模式。投影预算为 512 token，最多 8 条。p99 取排序后下标 `floor((n-1)×0.99)`。下表延迟单位为微秒，RSS 为采样时的进程常驻字节。v2 门槛保持投影 5 ms、读取 2 ms、写入 5 ms、RSS 32 MiB。0.4.4 期间的 2.417 ms 读取和 64.81 MiB 常驻内存是旧版超限记录，旧版内存门槛为 64 MiB。
 
 ```bash
 (
@@ -132,8 +162,8 @@ A（22:17 UTC）和 B（22:24 UTC）使用同一中间构建，一分钟系统�
 
 | 顺序 | 优先阅读 | 复查重点 |
 | --- | --- | --- |
-| 1 | [存储](../packages/norma_store/store.blood)、[文件保护](../packages/norma_store/fs_guard.blood)、[快照与日志](../packages/norma_store/log_snap.blood) | 用独立临时库复核锁顺序、旧库拒绝、恢复、同步前验证和附件写入时机 |
-| 2 | [MCP 服务](../packages/norma_mcp/v2_server.blood)、[输出限制](../packages/norma_mcp/firewall.blood)、[双客户端测试](../scripts/test_client_consistency.py) | 核对过期与独立写入、因果前驱、空间选择、重试键、UTF-8 分页和溯源上限 |
+| 1 | [写入](../packages/norma_store/write.blood)、[读取](../packages/norma_store/query.blood)、[同步](../packages/norma_store/sync_admin.blood)、[文件保护](../packages/norma_store/fs_guard.blood)、[快照与日志](../packages/norma_store/log_snap.blood) | 用独立临时库复核锁顺序、旧库拒绝、恢复、同步前验证和附件写入时机 |
+| 2 | [MCP 服务](../packages/norma_mcp/v2_server.blood)、[工具参数](../packages/norma_mcp/schema.blood)、[脱敏](../packages/norma_core/redact.blood)、[输出限制](../packages/norma_mcp/firewall.blood)、[双客户端测试](../scripts/test_client_consistency.py) | 核对过期与独立写入、因果前驱、空间选择、重试键、UTF-8 分页和溯源上限 |
 | 3 | [词表](../packages/norma_core/concepts.blood)、[索引](../packages/norma_store/index.blood)、[检索](../packages/norma_store/recall.blood) | 先用固定种子比较同一临时库中的写入进程和新读进程，再检查双语误召回、裁剪和成本 |
 | 4 | [分层验证](../scripts/verify-norma.py)、[构建工作流](../.github/workflows/release-preview.yml)、[候选包检查](source-preview.md) | 核对锁定依赖、干净重建、归档内容、升级回退和发布版本隔离 |
 

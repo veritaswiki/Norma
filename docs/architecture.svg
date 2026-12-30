@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="660" height="330" viewBox="0 0 660 330" role="img" aria-labelledby="title desc">
-  <title id="title">Norma's local context pipeline</title>
-  <desc id="desc">A CLI or MCP client sends requests to norma-store. The store reads and writes local NMG1 data through norma-engine and sends selected evidence to norma-core. The compiler's NORM/1 context goes back to the client.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="360" viewBox="0 0 760 360" role="img" aria-labelledby="title desc">
+  <title id="title">Norma v2 pure-Blood Causal Merkle-DAG pipeline</title>
+  <desc id="desc">Local CLI (5 verbs) or stdio MCP (4 flat-schema tools) dispatches to norma_store ([.Fs, .Clock]). norma_store persists 3 local files (norma.log, chunked zstd v3 norma.snap, norma.blobs) and calls pure norma_core (caps: []) to fold the Causal Merkle-DAG, redact 28 secret classes, and compile KV-cached NORM/2 context.</desc>
   <defs>
     <marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto-start-reverse">
       <path d="M0 0 11 6 0 12Z" fill="#087368"/>
@@ -9,37 +9,41 @@
       <path d="M0 0 11 6 0 12Z" fill="#55687c"/>
     </marker>
   </defs>
-  <rect width="660" height="330" rx="14" fill="#f6f8fa"/>
+  <rect width="760" height="360" rx="14" fill="#f6f8fa"/>
   <g fill="white" stroke="#bcc9d5" stroke-width="1.5">
-    <rect x="21" y="20" width="238" height="93" rx="10"/>
-    <rect x="401" y="20" width="238" height="93" rx="10"/>
-    <rect x="401" y="217" width="238" height="93" rx="10"/>
-    <rect x="21" y="217" width="238" height="93" rx="10" fill="#e1f6ef" stroke="#249586"/>
+    <rect x="24" y="24" width="280" height="104" rx="10"/>
+    <rect x="456" y="24" width="280" height="104" rx="10"/>
+    <rect x="456" y="232" width="280" height="104" rx="10"/>
+    <rect x="24" y="232" width="280" height="104" rx="10" fill="#e1f6ef" stroke="#249586"/>
   </g>
-  <g font-family="system-ui, sans-serif" text-anchor="middle" fill="#182c40">
-    <g font-size="24" font-weight="650">
-      <text x="140" y="60">CLI or MCP</text>
-      <text x="520" y="60">norma-store</text>
-      <text x="520" y="257">norma-engine</text>
-      <text x="140" y="257" fill="#075f54">norma-core</text>
+  <g font-family="system-ui, -apple-system, sans-serif" text-anchor="middle" fill="#182c40">
+    <g font-size="21" font-weight="650">
+      <text x="164" y="58">norma_cli · norma_mcp</text>
+      <text x="596" y="58">norma_store</text>
+      <text x="596" y="266">3-File Local Store</text>
+      <text x="164" y="266" fill="#075f54">norma_core (caps: [])</text>
     </g>
-    <g font-size="20" fill="#44596d">
-      <text x="140" y="89">Agent client</text>
-      <text x="520" y="89">Scoped retrieval</text>
-      <text x="520" y="286">Local NMG1 files</text>
-      <text x="140" y="286" fill="#075f54">Context compiler</text>
+    <g font-size="14.5" fill="#44596d">
+      <text x="164" y="84">5 CLI verbs · 4 flat MCP tools</text>
+      <text x="164" y="106">ReadOnlyFs · Secret firewall</text>
+      <text x="596" y="84">caps: [.Fs, .Clock]</text>
+      <text x="596" y="106">SpaceIndex · Hybrid recall</text>
+      <text x="596" y="292">norma.log · zstd v3 norma.snap</text>
+      <text x="596" y="314">norma.blobs · lazy_lock (0700/0600)</text>
+      <text x="164" y="292" fill="#075f54">Causal Merkle-DAG · CRDT · Anc_E0</text>
+      <text x="164" y="314" fill="#075f54">28-class Redactor · EN/ZH · NORM/2</text>
     </g>
-    <g fill="none" stroke-width="3" stroke="#087368" marker-end="url(#arrow)">
-      <path d="M259 72H397"/>
-      <path d="M437 113V190H226V213"/>
-      <path d="M55 217V117"/>
-      <path d="M604 117V213" stroke="#55687c" marker-start="url(#io)" marker-end="url(#io)"/>
+    <g fill="none" stroke-width="2.8" stroke="#087368" marker-end="url(#arrow)">
+      <path d="M304 76H452"/>
+      <path d="M496 128V200H240V228"/>
+      <path d="M76 232V132"/>
+      <path d="M648 132V228" stroke="#55687c" marker-start="url(#io)" marker-end="url(#io)"/>
     </g>
-    <g font-size="20" font-weight="550" fill="#07675d">
-      <text x="330" y="58">Requests</text>
-      <text x="330" y="177">Evidence</text>
-      <text x="122" y="165">NORM/1</text>
-      <text x="520" y="165" fill="#44596d">Read / write</text>
+    <g font-size="16" font-weight="600" fill="#07675d">
+      <text x="380" y="62">Claim / Project / Deref</text>
+      <text x="372" y="188">Ranked Slice &amp; Anchors</text>
+      <text x="142" y="182">NORM/2</text>
+      <text x="582" y="182" fill="#44596d">Atomic I/O</text>
     </g>
   </g>
 </svg>

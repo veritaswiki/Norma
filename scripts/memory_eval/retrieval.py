@@ -101,12 +101,31 @@ def references(query, records):
         db.close()
 
 
+def _clean_env(home):
+    return {
+        'PATH': '/usr/bin:/bin',
+        'HOME': str(home),
+        'TMPDIR': str(home),
+        'LANG': 'C.UTF-8',
+        'LC_ALL': 'C.UTF-8',
+        'NO_COLOR': '1',
+        'NORMA_LEXICON_PATH': str(Path(home) / 'disabled'),
+        'RUST_BACKTRACE': '0',
+    }
+
+
 def invoke(binary, home, *args):
-    env = {'PATH': '/usr/bin:/bin', 'HOME': home, 'TMPDIR': home, 'LANG': 'C.UTF-8',
-           'NORMA_LEXICON_PATH': home + '/disabled', 'RUST_BACKTRACE': '0'}
-    proc = subprocess.run([binary, '--data-dir', home + '/db', *args], env=env, cwd=home,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          timeout=90)
+    env = _clean_env(home)
+    proc = subprocess.run(
+        [str(binary), '--data-dir', os.path.join(str(home), 'db'), *args],
+        env=env,
+        cwd=str(home),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=90,
+        encoding='utf-8',
+    )
     if proc.returncode:
         raise RuntimeError('cli_' + args[0])
     return json.loads(proc.stdout)

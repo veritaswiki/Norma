@@ -1,0 +1,253 @@
+namespace norma_store
+
+priv fn redact_field_cached(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>, slot: str, text: str, mode: norma_core.RedactMode) -> (str, Vec<norma_core.RedactHit>) fails { StoreError } {
+    let res: Result<(str, Vec<norma_core.RedactHit>), norma_core.CoreError> = cache.with_mutex { mut c =>
+        let r = match std.mem.replace(mut c.redactor, .None) { .Some(ex) => move ex, .None => norma_core.Redactor.compiled() }
+        let out = try r.redact_field(slot, text, mode); c.redactor = .Some(move r); out
+    }
+    match move res { .Ok(v) => move v, .Err(e) => fail core_err(e) }
+}
+
+priv fn redactor_self_test_cached(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>) -> bool {
+    cache.with_mutex { mut c =>
+        let r = match std.mem.replace(mut c.redactor, .None) { .Some(ex) => move ex, .None => norma_core.Redactor.compiled() }
+        let ok = r.self_test(); c.redactor = .Some(move r); ok
+    }
+}
+
+priv fn extractive_hint(clean_slot: str, value: str) -> str {
+    let b = std.text.Builder.with_capacity(384u64); b.push_str(clean_slot); b.push_str(": ")
+    let bs = std.bytes.of_str(value); let i: u64 = 0u64; let taken: u64 = 0u64
+    while i < bs.len() && taken < 180u64 {
+        let dec = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => { i += 1u64; continue } }
+        if dec.c == 10u32 || dec.c == 13u32 || dec.c == 9u32 { b.push_byte(' ') } else { b.push_char(dec.c) }
+        i += dec.len; taken += dec.len
+    }
+    let prefix = b.finish(); let pl = std.text.ascii_lower_str(prefix)
+    let out = std.text.Builder.with_capacity(512u64); out.push_str(prefix)
+    let seen: Set<str> = Set.new(); let cur_bytes = prefix.len(); let cur_toks = norma_core.estimate_tokens(prefix)
+    for t in norma_core.tokenize_terms(value) {
+        if t.len() < 4u64 || std.text.contains(pl, t) || !seen.insert(t.clone()) { continue }
+        let add_toks = norma_core.estimate_tokens(t) + 1u32
+        if cur_toks + add_toks > 150u32 || cur_bytes + t.len() + 1u64 > 760u64 { break }
+        out.push_byte(' '); out.push_str(t); cur_bytes += t.len() + 1u64; cur_toks += add_toks
+    }
+    out.finish()
+}
+
+// Use the same unambiguous (space, key) encoding in the store and MCP retry caches.
+pub fn scoped_idempotency_key(space: str, key: Option<str>) -> Option<str> {
+    if key is .Some(k) && !k.is_empty() { return .Some("${space.len()}:$space$k") }
+    .None
+}
+
+priv fn put_idempotency_bounded(mut idx: Map<str, u64>, key: str, val: u64) {
+    if idx.len() >= MAX_IDEMPOTENCY_ENTRIES { idx.clear() }
+    idx.insert(key.clone(), val)
+}
+
+priv struct CleanIngress { pub space: str, pub scope: norma_core.Scope, pub slot: str, pub session: str, pub evidence: str, pub payload: norma_core.Payload, pub causes: Vec<str>, pub anchors: Vec<norma_core.Anchor>, pub blobs: Vec<str>, pub hits: Vec<norma_core.RedactHit> }
+
+priv fn redact_str_acc(mut r: norma_core.Redactor, v: str, mode: norma_core.RedactMode, mut hits: Vec<norma_core.RedactHit>) -> str fails { norma_core.CoreError } {
+    let (cl, hs) = r.redact_text(v, mode)?; for h in move hs { hits.push(move h) }; cl
+}
+priv fn redact_opt_r(mut r: norma_core.Redactor, opt: Option<str>, mode: norma_core.RedactMode, mut hits: Vec<norma_core.RedactHit>) -> Option<str> fails { norma_core.CoreError } {
+    match opt { .Some(v) => .Some(redact_str_acc(mut r, v, mode, mut hits)?), .None => .None }
+}
+
+priv fn redact_claim_ingress_cached(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>, req: ClaimRequest, mode: norma_core.RedactMode) -> CleanIngress fails { StoreError } {
+    let res: Result<CleanIngress, norma_core.CoreError> = cache.with_mutex { mut c =>
+        let r = match std.mem.replace(mut c.redactor, .None) { .Some(ex) => move ex, .None => norma_core.Redactor.compiled() }
+        let out: Result<CleanIngress, norma_core.CoreError> = try {
+            let hits: Vec<norma_core.RedactHit> = []
+            let clean_space = redact_str_acc(mut r, req.space, mode, mut hits)?; let clean_slot = redact_str_acc(mut r, req.slot, mode, mut hits)?
+            let (payload, p_hits) = r.redact_claim_payload(clean_slot, req.payload, mode)?
+            for ph in move p_hits { hits.push(move ph) }
+            let clean_sess = redact_str_acc(mut r, req.session, mode, mut hits)?; let clean_ev = redact_str_acc(mut r, req.evidence, mode, mut hits)?
+            let clean_scope = norma_core.Scope { workspace: redact_opt_r(mut r, req.scope.workspace, mode, mut hits)?, repo: redact_opt_r(mut r, req.scope.repo, mode, mut hits)?, task: redact_opt_r(mut r, req.scope.task, mode, mut hits)?, session: redact_opt_r(mut r, req.scope.session, mode, mut hits)? }
+            let clean_causes: Vec<str> = Vec.with_capacity(req.causes.len()); for cid in req.causes { clean_causes.push(redact_str_acc(mut r, cid, mode, mut hits)?) }
+            let clean_blobs: Vec<str> = Vec.with_capacity(req.blobs.len()); for bid in req.blobs { clean_blobs.push(redact_str_acc(mut r, bid, mode, mut hits)?) }
+            let clean_anchors: Vec<norma_core.Anchor> = Vec.with_capacity(req.anchors.len())
+            for a in req.anchors {
+                clean_anchors.push(match a {
+                    .FileDigest { path, blake3_hex } => norma_core.Anchor.FileDigest { path: redact_str_acc(mut r, path, mode, mut hits)?, blake3_hex: blake3_hex.clone() }
+                    .RegionDigest { path, start_marker, end_marker, blake3_hex } => norma_core.Anchor.RegionDigest { path: redact_str_acc(mut r, path, mode, mut hits)?, start_marker: redact_str_acc(mut r, start_marker, mode, mut hits)?, end_marker: redact_str_acc(mut r, end_marker, mode, mut hits)?, blake3_hex: blake3_hex.clone() }
+                    .LeaseUntilMs { unix_ms } => norma_core.Anchor.LeaseUntilMs { unix_ms: unix_ms }
+                })
+            }
+            CleanIngress { space: move clean_space, scope: move clean_scope, slot: move clean_slot, session: move clean_sess, evidence: move clean_ev, payload: move payload, causes: move clean_causes, anchors: move clean_anchors, blobs: move clean_blobs, hits: move hits }
+        }
+        c.redactor = .Some(move r); out
+    }
+    match move res { .Ok(v) => move v, .Err(e) => fail core_err(e) }
+}
+
+priv fn verify_claim_strict_cached(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>, c: norma_core.Claim) fails { StoreError } {
+    let _ = redact_claim_ingress_cached(cache, ClaimRequest {
+        space: c.space.clone(), scope: c.scope.clone(), slot: c.slot.clone(), payload: c.payload.clone(),
+        trust: c.trust, session: c.session.clone(), evidence: c.evidence.clone(), causes: c.causes.clone(),
+        anchors: c.anchors.clone(), blobs: c.blobs.clone(),
+    }, .StrictReject)?
+}
+
+priv fn copy_slice_u8(data: [u8]) -> Vec<u8> { let out: Vec<u8> = Vec.with_capacity(data.len()); for b in data { out.push(b) }; out }
+priv fn blob_text(data: [u8]) -> str {
+    match try std.bytes.to_str(data) { .Ok(s) => s, .Err(_) => std.text.from_utf8_lossy(data) }
+}
+
+// Existing content is addressed by its digest. Rewriting it on a reference
+// would silently change the requested object, so reject an unsafe pairing.
+priv fn verify_blob_field(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>, slot: str, meta: norma_core.BlobMeta, bytes: [u8]) fails { StoreError } {
+    let _ = redact_field_cached(cache, slot, meta.hint, .StrictReject)?
+    let _ = redact_field_cached(cache, slot, blob_text(bytes), .StrictReject)?
+}
+
+priv fn verify_stored_blob_field(s: Store, slot: str, blob_id: str) needs { std.sys.Fs } fails { StoreError } {
+    let (meta, raw) = read_blob_raw_verified(s.data_dir, s.blobs, blob_id)?
+    verify_blob_field(s.cache, slot, meta, raw.view_of())?
+}
+
+pub fn derive_blob_hint(slot: str, preview: str) -> str {
+    let clean = std.text.trim(preview)
+    if clean.is_empty() { return "$slot: blob" }
+    let cut = std.text.floor_char_boundary(clean, if clean.len() < 80u64 { clean.len() } else { 80u64 })
+    let one_line = std.text.replace(std.text.replace(clean[0..cut].clone(), "\r", " "), "\n", " ")
+    "$slot: $one_line"
+}
+
+priv fn prepare_blob(s: Store, slot: str, kind: norma_core.BlobKind, hint: str, data: [u8], now_ms: i64, mut hits: Vec<norma_core.RedactHit>) -> PreparedBlob fails { StoreError } {
+    if data.len() > MAX_LOG_FRAME_BYTES { fail StoreError.InvalidInput { field: "data", reason: "blob exceeds max size" } }
+    // Never truncate raw bytes into a hint before checking the whole body.
+    let (text, body_hits) = redact_field_cached(s.cache, slot, blob_text(data), s.cfg.redact_mode)?
+    let clean_data = if body_hits.is_empty() { copy_slice_u8(data) } else { std.bytes.of_str(text) }
+    for h in move body_hits { hits.push(move h) }
+    let preview = if !slot.is_empty() && std.text.trim_view(hint).is_empty() { derive_blob_hint(slot, text) } else { hint.clone() }
+    let (clean_hint, hint_hits) = redact_field_cached(s.cache, slot, preview, s.cfg.redact_mode)?
+    for h in move hint_hits { hits.push(move h) }
+    if clean_data.len() > MAX_LOG_FRAME_BYTES { fail StoreError.InvalidInput { field: "data", reason: "redacted blob exceeds max size" } }
+    let meta = norma_core.BlobMeta {
+        blob_id: norma_core.compute_blob_id(clean_data.view_of()), kind: kind, byte_len: clean_data.len(),
+        est_tokens: norma_core.estimate_tokens_bytes(clean_data.view_of()), hint: move clean_hint, created_ms: now_ms,
+    }
+    PreparedBlob { meta: move meta, data: move clean_data }
+}
+
+priv fn persist_blob(mut s: Store, blob: PreparedBlob) -> norma_core.BlobMeta needs { std.sys.Fs } fails { StoreError } {
+    if s.blobs.metas.get_view_str(blob.meta.blob_id) is .Some(ex) { return ex.to_owned() }
+    append_blob_frame(s.data_dir, mut s.blobs, blob.meta, blob.data.view_of(), s.cfg.durability != .Bulk)?
+    s.disk_sig = current_disk_sig(s.data_dir)
+    blob.meta.clone()
+}
+
+priv fn claim_one(mut s: Store, req: ClaimRequest, sync_now: bool) -> ClaimResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    if std.text.trim_view(req.space).is_empty() { fail StoreError.InvalidInput { field: "space", reason: "must not be empty" } }
+    if std.text.trim_view(req.slot).is_empty() { fail StoreError.InvalidInput { field: "slot", reason: "must not be empty" } }
+    if std.text.trim_view(req.session).is_empty() { fail StoreError.InvalidInput { field: "session", reason: "must not be empty" } }
+    let now_ms = now_ms_or(req.now_ms)
+    let ing = redact_claim_ingress_cached(s.cache, req, s.cfg.redact_mode)?
+    let clean_space = move ing.space; let clean_scope = move ing.scope; let clean_slot = move ing.slot
+    let clean_sess = move ing.session; let clean_ev = move ing.evidence; let payload = move ing.payload
+    let blobs_vec = move ing.blobs; let clean_anchors = move ing.anchors; let hits = move ing.hits
+    let retry_key = scoped_idempotency_key(req.space, req.idempotency_key)
+    if retry_key is .Some(ikey) && s.idempotency_idx.get_view_str(ikey) is .Some(iv) {
+        let ex = s.claims[iv].clone(); let sl = collect_causal_slice(s, ex.space, ex.scope, ex.slot, [])
+        let fl = norma_core.fold_space(ex.space, sl.view_of(), norma_core.RealityCheck { now_ms: now_ms })
+        return ClaimResponse { claim: ex.clone(), status: fl.status_by_id.get_cloned_str(ex.id) ?? .Active, merged: true, superseded_ids: [], conflict_id: fl.conflict_by_id.get_cloned_str(ex.id), redact_hits: [] }
+    }
+    if req.read_cut_seq is .Some(cut) && cut > s.head {
+        fail StoreError.InvalidInput { field: "read_cut_seq", reason: "exceeds store head, project again before writing" }
+    }
+    let pending: Option<PreparedBlob> = .None
+    if req.inline_blob is .Some(input) {
+        let .Blob { blob_id, hint } = payload else { fail StoreError.InvalidInput { field: "blob_data", reason: "requires a blob claim" } }
+        if !blob_id.is_empty() { fail StoreError.InvalidInput { field: "blob_data", reason: "cannot also specify a blob ID" } }
+        pending = .Some(prepare_blob(s, clean_slot, input.0, hint, input.1.view_of(), now_ms, mut hits)?)
+    } else if req.auto_offload_blob && payload is .Fact { value, .. } && norma_core.estimate_tokens(value) > norma_core.MAX_CLAIM_TOKENS {
+        pending = .Some(prepare_blob(s, clean_slot, .Text, extractive_hint(clean_slot, value), std.bytes.of_str(value), now_ms, mut hits)?)
+    }
+    if pending is .Some(blob) {
+        blobs_vec.push(blob.meta.blob_id.clone())
+        payload = .Blob { blob_id: blob.meta.blob_id.clone(), hint: blob.meta.hint.clone() }
+    }
+    try {
+        norma_core.validate_payload(clean_slot, payload)?
+        norma_core.validate_anchors(clean_anchors.view_of())?
+    } catch { e => fail core_err(e) }
+    if pending.is_none() && payload is .Blob { blob_id, .. } {
+        verify_stored_blob_field(s, clean_slot, blob_id)?
+    }
+    let causes_raw = if ing.causes.is_empty() && req.read_cut_seq is .Some(cs) { resolve_read_cut_causes(s, clean_space, clean_scope, clean_slot, cs) } else { move ing.causes }
+    let cset: Set<str> = Set.new(); let causes: Vec<str> = []
+    for c_id in causes_raw { if !c_id.is_empty() && cset.insert(c_id.clone()) { causes.push(c_id.clone()) } }
+    causes.sort()
+    let phash = norma_core.compute_payload_hash(payload)
+    let cid = norma_core.compute_claim_id(clean_space, clean_scope, clean_slot, phash, req.trust, clean_sess, causes.view_of(), clean_anchors.view_of(), now_ms)
+    let chash = norma_core.compute_corroboration_hash(payload, phash)
+    let sh = slot_hash64(clean_space, clean_scope, clean_slot)
+    if causes.is_empty() && !s.slot_hist_first.contains(sh) && claim_idx_of(s, cid) is .None {
+        let nc = norma_core.Claim {
+            id: move cid, seq: s.head + 1u64, space: move clean_space, scope: move clean_scope, slot: move clean_slot,
+            payload: move payload, payload_hash: move phash, trust: req.trust, session: move clean_sess,
+            evidence: move clean_ev, causes: [], anchors: move clean_anchors, blobs: move blobs_vec, created_ms: now_ms,
+        }
+        let st = if nc.payload is .Retract { .. } { norma_core.DerivedStatus.Historical }
+            else if nc.trust == .Hypothesis { norma_core.DerivedStatus.Tentative }
+            else if is_claim_drifted_local(nc, now_ms, false, Map.new()) { norma_core.DerivedStatus.Drifted }
+            else { norma_core.DerivedStatus.Active }
+        append_claim_to_log(mut s, nc, pending, sync_now)?
+        if retry_key is .Some(ikey) { put_idempotency_bounded(mut s.idempotency_idx, ikey, s.claims.len() - 1u64) }
+        return ClaimResponse { claim: move nc, status: st, merged: false, superseded_ids: [], conflict_id: .None, redact_hits: move hits }
+    }
+    let slice = collect_causal_slice(s, clean_space, clean_scope, clean_slot, causes.view_of())
+    let pre = norma_core.fold_space(clean_space, slice.view_of(), norma_core.RealityCheck { now_ms: now_ms })
+    try { norma_core.check_stale_resurrection(pre, clean_scope, clean_slot, chash, causes.view_of(), req.override_stale)? } catch { e => fail core_err(e) }
+    if claim_idx_of(s, cid) is .Some(iv) {
+        let ex = s.claims[iv].clone()
+        if retry_key is .Some(ikey) { put_idempotency_bounded(mut s.idempotency_idx, ikey, iv) }
+        return ClaimResponse { claim: ex.clone(), status: pre.status_by_id.get_cloned_str(ex.id) ?? .Active, merged: true, superseded_ids: [], conflict_id: pre.conflict_by_id.get_cloned_str(ex.id), redact_hits: move hits }
+    }
+    let sup: Vec<str> = []
+    if pre.frontiers.get_view_str(norma_core.slot_key(clean_scope, clean_slot)) is .Some(fr) {
+        let ptips: Vec<norma_core.Claim> = match fr { .Active { tips } => tips.clone(), .Contested { tips, .. } => tips.clone(), .Tentative { tips } => tips.clone(), .Drifted { tips } => tips.clone(), _ => [] }
+        for pt in ptips { if cset.contains_str(pt.id) { sup.push(pt.id.clone()) } }
+    }
+    let nc = norma_core.Claim {
+        id: move cid, seq: s.head + 1u64, space: move clean_space, scope: move clean_scope, slot: move clean_slot,
+        payload: move payload, payload_hash: move phash, trust: req.trust, session: move clean_sess,
+        evidence: move clean_ev, causes: move causes, anchors: move clean_anchors, blobs: move blobs_vec, created_ms: now_ms,
+    }
+    append_claim_to_log(mut s, nc, pending, sync_now)?
+    if retry_key is .Some(ikey) { put_idempotency_bounded(mut s.idempotency_idx, ikey, s.claims.len() - 1u64) }
+    slice.push(nc.clone())
+    let post = norma_core.fold_space(nc.space, slice.view_of(), norma_core.RealityCheck { now_ms: now_ms })
+    ClaimResponse { claim: nc.clone(), status: post.status_by_id.get_cloned_str(nc.id) ?? .Active, merged: false, superseded_ids: move sup, conflict_id: post.conflict_by_id.get_cloned_str(nc.id), redact_hits: move hits }
+}
+
+pub fn Store.claim(mut s: Store, req: ClaimRequest) -> ClaimResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    let acq = acquire_tx_if_lazy(mut s)?
+    let res: Result<ClaimResponse, StoreError> = try { let r = claim_one(mut s, req, s.cfg.durability != .Bulk)?; checkpoint_if_needed(mut s, false)?; move r }
+    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => move v, .Err(e) => fail e }
+}
+
+pub fn Store.claim_batch(mut s: Store, reqs: Vec<ClaimRequest>) -> Vec<ClaimResponse> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    if reqs.len() > MAX_BATCH_CLAIMS { fail StoreError.InvalidInput { field: "batch", reason: "exceeds max 2048 claims" } }
+    let acq = acquire_tx_if_lazy(mut s)?
+    let res: Result<Vec<ClaimResponse>, StoreError> = try {
+        let out: Vec<ClaimResponse> = Vec.with_capacity(reqs.len()); for req in reqs { out.push(claim_one(mut s, req, s.cfg.durability == .Full)?) }
+        if s.cfg.durability == .Normal && !out.is_empty() && s.log_fd is .Some(fd) { try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "batch-sync") }; s.disk_sig = current_disk_sig(s.data_dir) }
+        checkpoint_if_needed(mut s, false)?; move out
+    }
+    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => move v, .Err(e) => fail e }
+}
+
+pub fn Store.put_blob(mut s: Store, req: PutBlobRequest) -> norma_core.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    let hits: Vec<norma_core.RedactHit> = []
+    let blob = prepare_blob(s, "", req.kind, req.hint, req.data.view_of(), now_ms_or(req.now_ms), mut hits)?
+    let acq = acquire_tx_if_lazy(mut s)?
+    let res = try persist_blob(mut s, blob)
+    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => move v, .Err(e) => fail e }
+}

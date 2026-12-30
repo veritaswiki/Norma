@@ -6,7 +6,7 @@
 
 The current source builds 2.0.0. The installation commands and literal digests on this page refer to published 0.4.4 downloads. Keep the website, registry URL and published digests unchanged while validating the [local candidate](source-preview.md#test-a-local-linux-candidate). Before distribution, complete the [independent review](../SECURITY.md) and document the source revision, build environment and signing status.
 
-1. Confirm the public source revision and version. Rebuild in two clean directories, compare digests and inspect notices. Check the executable's glibc symbols, architecture and dynamic dependencies. Run the preview tests with Codex in PATH. Test offline as a non-root user without Blood or a C compiler and with `/proc` mounted. Confirm a broken upgrade preserves the old executable and uninstall preserves real test data.
+1. Confirm the public source revision, all five package versions, the workspace toolchain and the dependency lock. Run [L3 and the independent audit](../SECURITY.md#security-change-review-triggers). Rebuild in two clean directories, compare digests and inspect notices. Check the executable's glibc symbols, architecture and dynamic dependencies. Run the preview tests with Codex in PATH. Test offline as a non-root user without Blood or a C compiler and with `/proc` mounted. Confirm a broken upgrade preserves the old executable and uninstall preserves real test data.
 2. With separate approval, attach the exact `.pyz`, its `.sha256` and the recording to the fixed GitHub Release. Publish the digest separately. Verify anonymously from a fresh machine **before** offering this command to users. If any bytes change, regenerate the digest and repeat verification. Never reuse a released tag for changed bytes.
 
 ```bash
@@ -74,6 +74,21 @@ python3 -B scripts/check-mcp-registry.py --bundle dist/*.mcpb --require-workspac
 For the existing 0.4.4 release, run `check-release-parity.py --artifacts-dir dist`
 without the workspace equality flag. The v2-only manifest checker cannot
 validate a seven-tool bundle against the current native source manifest.
+To check the seven-tool bundle against its matching source, put the verified
+0.4.4 files in `dist/` and run the release branch checker from a temporary
+directory. The commit below contains the published digest.
+
+```bash
+(
+  set -euo pipefail
+  src=$(mktemp -d)
+  trap 'rm -rf -- "$src"' EXIT
+  git archive 360ecda4db947064e4f2d1064e883dd1a6964e11 | tar -xf - -C "$src"
+  python3 -B scripts/check-release-parity.py --artifacts-dir dist --json
+  python3 -B "$src/scripts/check-mcp-registry.py" --repo "$src" --bundle dist/norma-0.4.4-linux-x64.mcpb --json
+)
+```
+
 Different compilers, linkers or system libraries may yield different binaries.
 If only documentation and checksums change, confirm that build inputs still
 match the tested revision. If packaging or code changes, rebuild before tagging.

@@ -98,9 +98,9 @@ For Codex follow the zipapp instructions above.
 
 ## Build and audit · 构建与核验
 
-The release uses GitHub's hosted Ubuntu x86-64 runner and Rust 1.95.0 with rust-docs. A second build on Debian 13 with GCC 14.2 and Python 3.12.14 checks portability. Compare clean builds on the same image. The published checksum applies to the hosted runner's archive. The packager reads the workspace version, locks Cargo dependencies and fixes ZIP order and timestamps. Keep `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `licenses/`, `Cargo.lock`, `dependencies.txt` and Rust library notices together in the archive. System glibc and libgcc_s are dynamically linked, not bundled. Review notices again before redistribution.
+The published `0.4.4` archives above were built on GitHub's hosted Ubuntu x86-64 and macOS 26 runners prior to the Norma v2 (`2.0.0`, Blood `0.0.26`) migration. On the current source branch, `scripts/package-linux.sh` and `scripts/package-macos.sh` dynamically read the package version and pinned toolchain from `packages/norma_cli/package.blood` and `workspace.blood`, verify `package.lock` with `--frozen`, and fix ZIP order and timestamps while bundling `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `licenses/`, `package.lock`, and `dependencies.txt`. System `libc` is dynamically linked, not bundled. Compare clean builds on the same host image and review notices again before redistribution.
 
-发行包由 GitHub 托管的 Ubuntu 构建机生成，另在 Debian 13 上验证。请在相同系统镜像与工具链中重复构建并比较摘要。跨系统构建的字节可能不同。版本取自工作区，依赖按锁文件构建，ZIP 顺序和时间戳固定。保留包内许可、依赖清单、内置数据与 Rust 标准库声明；系统动态库不随包分发。公开发布前再次核对实际内容。测试脚本在临时配置中运行，只有 PATH 中有 Codex 时才测注册。
+上方已发布的 `0.4.4` 预览包由 GitHub 托管的 Ubuntu 与 macOS 26 构建机在 Norma v2（纯 Blood `0.0.26`）迁移前生成。当前源码分支上的 `scripts/package-linux.sh` 与 `scripts/package-macos.sh` 动态读取 `packages/norma_cli/package.blood` 版本与 `workspace.blood` 工具链，按 `package.lock`（`--frozen`）构建，固定 ZIP 顺序和时间戳，并打包 `LICENSE`、`NOTICE`、`THIRD_PARTY.md`、`licenses/`、`package.lock` 与 `dependencies.txt`；系统 `libc` 动态链接不随包分发。公开发布前请在相同系统镜像上重复构建并核对实际内容。
 
 To rebuild 0.4.4 use its [tagged source](https://github.com/veritaswiki/Norma/tree/v0.4.4). To check an existing verified download from this checkout, put it in `target/` and run the commands below. The current packaging script builds v2.
 

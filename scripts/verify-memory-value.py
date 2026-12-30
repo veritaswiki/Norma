@@ -173,15 +173,22 @@ class McpSession:
         return payload
 
     def abort(self):
-        if self.proc is not None and self.proc.poll() is None:
-            try:
-                self.proc.kill()
-            except OSError:
-                pass
-            try:
-                self.proc.wait(timeout=5)
-            except Exception:
-                pass
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+                try:
+                    self.proc.wait(timeout=5)
+                except Exception:
+                    pass
+            for stream in (self.proc.stdin, self.proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     def close(self):
         if self.proc is None:
@@ -196,6 +203,11 @@ class McpSession:
         except subprocess.TimeoutExpired:
             self.abort()
             raise ProbeError("mcp_close_timeout")
+        if self.proc.stdout is not None:
+            try:
+                self.proc.stdout.close()
+            except OSError:
+                pass
         if returncode != 0:
             raise ProbeError("mcp_exit_nonzero")
 

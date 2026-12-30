@@ -14,7 +14,7 @@ import tempfile
 
 with tempfile.TemporaryDirectory() as store, subprocess.Popen(
     ["./target/release/norma", "--data-dir", store, "mcp"],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
 ) as server:
     def send(method, params, request_id=None):
         msg = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -67,12 +67,12 @@ The `NORM/2` output shows `svc:api.port = "9090"` and omits `"8080"`. Python clo
 
 | Tool | Purpose |
 | --- | --- |
-| `mem_claim` | Append a causal `fact`, `rule`, `procedure`, `blob`, or `retract` claim; supports `causes`, `scope_session`, and workspace-confined `anchor_file` / `region_start` / `region_end` anchors. |
+| `mem_claim` | Append a causal `fact`, `rule`, `procedure`, `blob`, or `retract` claim; supports `causes`, `read_cut_seq`, space-scoped `idempotency_key`, `scope_session`, and workspace-confined `anchor_file` / `region_start` / `region_end` anchors. |
 | `mem_project` | Project deterministic KV-cached or delta (`since_seq`) `NORM/2` context within `max_tokens` (`64..=16384`) using compact structured JSON (`verbose: true` for full structs), optional `known_prefix_hash`, `as_of_ms` time travel, `include_evidence`, and `explain`. |
 | `mem_deref` | Read claims, blob slices and causal parents by ID within a 16 KiB response. Explicit requests take precedence over ancestors. |
 | `mem_inspect` | Inspect space counts (`active`, `contested`, `tentative`, `historical`, `drifted`), conflict/drift lists, `as_of_ms` point-in-time views, slot history, and store `doctor` health (including torn-tail & orphan-temp diagnostics). |
 
-All 4 tool schemas are flat Draft 2020-12 JSON Schema objects with property descriptions and enums, zero `$ref`, `$defs`, `oneOf`, `anyOf`, or `allOf`, and reject unknown fields (`-32602`). `norma mcp` uses `lazy_lock` by default so multiple MCP/CLI clients can coexist and read-only tools serve `chmod 0500/0400` stores cleanly (`--read-only` forces strictly read-only mode; `--workspace-dir` confines file/region anchors).
+All 4 tool schemas are flat Draft 2020-12 JSON Schema objects with property descriptions and enums, zero `$ref`, `$defs`, `oneOf`, `anyOf`, or `allOf`, and reject unknown fields (`-32602`). The stdio loop supports JSON-RPC 2.0 batch arrays up to 32 requests per NDJSON line (`<= 256 KiB`), rejects `notifications/*` carrying an `id` (`-32600`), and runs `Redactor.redact_claim_payload` across `(slot, payload)` to stop split-secret leaks on both ingress and egress. `norma mcp` uses `lazy_lock` by default so multiple MCP/CLI clients can coexist and read-only tools serve `chmod 0500/0400` stores cleanly (`--read-only` wraps the entire session in `ReadOnlyFs`; `--durability normal|full|bulk` tunes fsync policy; `--workspace-dir` confines file/region anchors).
 
 ## Configure a client
 
@@ -156,5 +156,7 @@ Use the observed claim IDs in `causes`, or the observed `head_seq` in `read_cut_
 Retry keys are scoped to a space and held in bounded memory. Recheck current state after a restart. Each trust boundary needs its own store. A space filters claims and their returned provenance, while blob IDs refer to the store-wide content catalog.
 
 The compact `mem_project` JSON payload has a 32 KiB ceiling. If a large ranked list does not fit, the server returns its leading hits with `truncated: true`. A very large context can itself be shortened. Retry with a lower `limit`, smaller `max_tokens` or less metadata. Never treat an empty, truncated result as proof that no evidence exists. Use CLI `project --json` for a complete local ranking.
+
+For an inline blob, pass `kind: "blob"` and `blob_data`. An omitted hint is derived after checking the full body. To reuse a blob, supply the existing `b3:` ID in `value`. The server rejects a reference if the field and content together fail the secret check. Submit only synthetic data in a disposable test store.
 
 For `mem_deref`, request up to 20 IDs and a positive `byte_limit` up to 16384. This limit applies to blob bytes. On `truncated`, continue with fewer IDs or advance a blob's `byte_offset` by its **returned** `byte_len`. A UTF-8 page ends at a complete scalar. If a tiny budget yields zero bytes, retry with at least four bytes available. Binary slices can omit `text_utf8`. For a long chain, request the next parent IDs separately.

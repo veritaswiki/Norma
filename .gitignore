@@ -1,5 +1,10 @@
 /target/
 .blood/
+.norma/
+norma.log
+norma.snap
+norma.blobs
+norma.lock
 *.profraw
 **/__pycache__/
 .local_cache/

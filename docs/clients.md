@@ -142,13 +142,19 @@ With 0.4.2, Codex 0.179.0 app-server, Pi 1.10.0 (built-in MCP) and VS Code 1.151
 
 0.4.2 上，Codex 0.179.0 app-server、Pi 1.10.0 内置 MCP 和 VS Code 1.151.1 各跑通七项工具，Pi 无需第三方桥接。另一次测试用同一临时目录，前一个客户端退出后才启动下一个：Codex 写入 8080，Pi 按返回的 ID 替换为 9090，VS Code 独立写入 7070。三者重启后都读到冲突。这验证了顺序交接，不代表并发编辑、网络同步或模型自主选工具。Claude Code 两次健康检查通过，agy 只验证了配置保留。
 
+### Published 0.4.4 · 七工具验收
+
 1. Call `mem_status` with `{"space_id":"default"}`. A tool list is insufficient. 调用工具，不能只看列表。
 2. Follow the [0.4.4 port example](https://github.com/veritaswiki/Norma/blob/v0.4.4/docs/mcp.md). Use the first returned ID as `supersedes_id` for 9090. Check that 8080 disappears. 按示例用首次返回的 ID 显式替换，确认旧值消失。
 3. Write 7070 independently without `supersedes_id`, `frame_id` or `read_cut_seq`. Restart on the same store. `mem_compile` should show `!CONFLICT` and `ARBITRATION_REQUIRED`. 独立写入 7070，重启后在同一库和空间确认冲突。不要把冲突当作端口探测结果。
 
-Use a positive `byte_limit` (1–16384) or omit it. Unlike 0.4.1, 0.4.2 rejects explicit zero for both `byte_limit` and `deref_byte_limit`, and corrects `action` and `verdict` hints. Stop clients and remove registrations before [uninstalling](linux-preview.md). Data stays on disk.
+### Norma v2 (`2.0.0` source build) 4-tool verification · Norma v2 四工具验收
 
-请传正数 `byte_limit`（1–16384）或省略。0.4.1 传零可能返回默认长度；0.4.2 拒绝显式为零的 `byte_limit` 和 `deref_byte_limit`，并修正了 `action` 和 `verdict` 提示。先停客户端、移除注册，再[卸载](linux-preview.md)，数据保留。
+When running a Norma v2 (`2.0.0`, Blood `0.0.26`) binary over stdio MCP (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`):
+
+1. Call `mem_inspect` with `{"space":"default","include_doctor":true}`. Confirm `"healthy": true`. A tool list alone is insufficient. 先调用 `mem_inspect` 验证健康状态，不能只看工具列表。
+2. Follow the [port example](mcp.md). Pass the first returned `claim.id` in `causes` when writing `9090`. Check that `8080` disappears from `mem_project`. 按示例将首次返回的 `claim.id` 放入 `causes` 替换旧记录，确认旧值从上下文消失。
+3. Write `7070` independently without `causes` or `read_cut_seq`. Restart on the same store. `mem_project` must emit value-free `!CONFLICT ... => ARBITRATION_REQUIRED`. Pass a positive `byte_limit` (`1..=16384`) or omit it on `mem_deref`. Stop clients and remove registrations before [uninstalling](linux-preview.md); data stays on disk. 独立写入 `7070`，重启后在同一库确认 `mem_project` 输出无冲突值的 `!CONFLICT ... => ARBITRATION_REQUIRED`。卸载前先停客户端并移除注册，数据目录保留。
 
 For the seven-tool protocol use the [0.4.4 source](https://github.com/veritaswiki/Norma/tree/v0.4.4). The replay command at the top of this page exercises v2.
 

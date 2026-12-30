@@ -2,6 +2,7 @@ namespace norma_store
 
 pub const WAL_CHECKPOINT_BYTES: u64 = 2_097_152u64
 pub const MAX_LOG_FRAME_BYTES: u64 = 67_108_864u64
+pub const MAX_CLAIM_FRAME_BYTES: u64 = 4_194_304u64
 pub const MAX_SNAP_CHUNK_BYTES: u64 = 16_777_216u64
 pub const SNAP_CHUNK_CLAIMS: u64 = 1_024u64
 pub const MAX_FILE_ANCHOR_BYTES: u64 = 4_194_304u64
@@ -38,14 +39,14 @@ impl std.Show for StoreError {
     fn show(x: StoreError, mut s: str) {
         match x {
             .Core(e) => s.push("$e")
-            .RebuildRequired { reason } => s.push("corrupt or incompatible store ($reason): rebuild required")
+            .RebuildRequired { reason } => s.push("corrupt or incompatible store ($reason): rebuild required (run 'norma admin doctor' or restore from backup)")
             .PermissionDenied { reason } => s.push("permission denied: $reason")
             .Io { kind, label } => s.push("io error ($label): $kind")
             .InvalidInput { field, reason } => s.push("invalid $field: $reason")
-            .NotFound { kind, id } => s.push("$kind not found: $id")
-            .StaleResurrectionBlocked { slot } => s.push("stale resurrection blocked for slot $slot")
-            .SecretRejected { rule_id } => s.push("secret rejected by rule $rule_id")
-            .ReadOnlyStore => s.push("store opened read-only")
+            .NotFound { kind, id } => s.push("$kind not found: $id (use 'norma project' or 'norma inspect' to list active handles)")
+            .StaleResurrectionBlocked { slot } => s.push("stale resurrection blocked for slot $slot (cite current frontier tips in causes or pass override_stale=true)")
+            .SecretRejected { rule_id } => s.push("secret rejected by rule $rule_id (remove raw secret before storing)")
+            .ReadOnlyStore => s.push("store opened read-only (drop --read-only to permit writes)")
         }
     }
 }

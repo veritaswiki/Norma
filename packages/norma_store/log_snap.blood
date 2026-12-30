@@ -86,7 +86,7 @@ priv fn compute_chunk_hash(raw_len: u32, zlen: u32, zbytes: [u8]) -> [u8; 32] {
 
 priv fn encode_log_frame(claim: norma_core.Claim, prev: [u8; 32]) -> (Vec<u8>, [u8; 32]) fails { StoreError } {
     let json = std.json.encode(claim); let payload = std.bytes.of_str(json)
-    if payload.len() > MAX_LOG_FRAME_BYTES { fail StoreError.InvalidInput { field: "claim", reason: "encoded frame exceeds max size" } }
+    if payload.len() > MAX_CLAIM_FRAME_BYTES { fail StoreError.InvalidInput { field: "claim", reason: "encoded claim frame exceeds 4 MiB bound; offload large values as blobs" } }
     let plen = payload.len().to_u32(); let crc = std.hash.crc32c(payload); let fhash = compute_log_hash(claim.seq, plen, crc, prev, payload)
     let b = std.bytes.Bytes.with_capacity(LOG_HDR_LEN + payload.len())
     b.push_bytes(LOG_MAGIC); b.push_u32_le(STORE_FORMAT_VER); b.push_u64_le(claim.seq)
@@ -112,16 +112,18 @@ priv fn write_atomic_durable(path: str, data: [u8], mode: u32, sync_mode: std.os
 }
 
 priv fn ensure_dir_0700(dir: str) needs { std.sys.Fs } fails { StoreError } {
-    let _clean = walk_no_symlinks(dir, "store directory", true)?
-    if (try { std.sys.Fs.exists(dir)? } catch { e => fail io_err(e, "exists-dir") }) { return }
-    if std.path.parent_view(dir) is .Some(p) && !p.is_empty() && p != "/" {
-        let ps = p.to_owned()
-        if !(try { std.sys.Fs.exists(ps)? } catch { e => fail io_err(e, "exists-parent") }) {
-            try { std.sys.Fs.make_dir_all(ps)? } catch { e => fail io_err(e, "mkdir-parent") }
+    let clean = walk_no_symlinks(dir, "store directory", true)?
+    if (try { std.sys.Fs.exists(clean)? } catch { e => fail io_err(e, "exists-dir") }) { return }
+    let is_abs = std.path.is_abs(clean)
+    let cur = if is_abs { "/" } else { "" }
+    for part in std.text.split(clean, "/") {
+        if part.is_empty() || part == "." { continue }
+        cur = if cur.is_empty() { part.clone() } else if cur == "/" { "/$part" } else { std.path.join(cur, part) }
+        if !(try { std.sys.Fs.exists(cur)? } catch { e => fail io_err(e, "exists-parent") }) {
+            let _ = try { std.sys.Fs.create_dir_mode(cur, 0o700u32)?; true } catch { std.sys.IoError { kind: .Exists, .. } => false, e => fail io_err(e, "mkdir") }
         }
     }
-    let _ = try { std.sys.Fs.create_dir_mode(dir, 0o700u32)?; true } catch { std.sys.IoError { kind: .Exists, .. } => false, e => fail io_err(e, "mkdir") }
-    if std.path.parent_view(dir) is .Some(p) && !p.is_empty() {
+    if std.path.parent_view(clean) is .Some(p) && !p.is_empty() {
         try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p.to_owned()))? } catch { e => fail io_err(e, "sync-parent-dir") }
     }
 }
@@ -318,7 +320,9 @@ priv fn load_blobs_catalog(data_dir: str) -> BlobCatalog needs { std.sys.Fs } fa
 
 priv fn append_blob_frame(data_dir: str, mut cat: BlobCatalog, meta: norma_core.BlobMeta, raw_data: [u8], sync_disk: bool) needs { std.sys.Fs } fails { StoreError } {
     let mjson = std.json.encode(meta); let mbytes = std.bytes.of_str(mjson); let zbytes = std.compress.zstd.compress(raw_data)
-    if mbytes.len() + zbytes.len() > MAX_LOG_FRAME_BYTES { fail StoreError.InvalidInput { field: "data", reason: "encoded blob exceeds max size" } }
+    if mbytes.len() + zbytes.len() > MAX_LOG_FRAME_BYTES {
+        fail StoreError.InvalidInput { field: "data", reason: "encoded blob frame exceeds 64 MiB bound" }
+    }
     let body = std.bytes.Bytes.with_capacity(mbytes.len() + zbytes.len()); body.push_bytes(mbytes); body.push_bytes(zbytes.view_of())
     let crc = std.hash.crc32c(body.view_of()); let frame = std.bytes.Bytes.with_capacity(BLOB_HDR_LEN + body.len())
     frame.push_bytes(BLOB_MAGIC); frame.push_u32_le(mbytes.len().to_u32()); frame.push_u32_le(zbytes.len().to_u32())

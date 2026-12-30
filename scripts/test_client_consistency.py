@@ -1,6 +1,7 @@
 """Exercise real CLI and stdio processes sharing only a private, synthetic store."""
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import hashlib
 import json
 import os
@@ -34,8 +35,8 @@ class ClientConsistency(unittest.TestCase):
         self.store.mkdir(mode=0o700)
         self.env = sanitized_env(tmp.name)
 
-    def mcp(self, *, read_only=False):
-        return McpStdioClient(BIN, str(self.store), self.env, 10, read_only=read_only)
+    def mcp(self, *, read_only=False, strict_secrets=False):
+        return McpStdioClient(BIN, str(self.store), self.env, 10, read_only=read_only, strict_secrets=strict_secrets)
 
     def cli(self, *args, store=None, error=None):
         proc = subprocess.run(
@@ -259,9 +260,10 @@ class ClientConsistency(unittest.TestCase):
                 self.call(writer, "mem_claim", space="set", slot="roster", value=f"child{i}", cardinality="set")
                 if i == 65:
                     project(writer, "set", "ros")
-            with self.subTest(space="set"):
-                frame = compare(writer, "set", "ros", limit=100)
-                self.assertEqual(len(frame["hits"]), 64)
+            for prefix in ("ros", "rost", "roste"):
+                with self.subTest(space="set", prefix=prefix):
+                    frame = compare(writer, "set", prefix, limit=100)
+                    self.assertEqual(len(frame["hits"]), 64)
 
             for i in reversed(range(40)):
                 self.call(writer, "mem_claim", space="ideas", slot=f"acorn{i:03d}.port", value="client",
@@ -342,7 +344,8 @@ class ClientConsistency(unittest.TestCase):
         before = fingerprint(self.store)
         with self.mcp() as client:
             args = dict(slot=SLOT, kind="blob", blob_data="uncommitted payload")
-            self.call(client, "mem_claim", **args, error="hint")
+            self.call(client, "mem_claim", **{**args, "slot": "bad|slot"}, error="slot")
+            self.call(client, "mem_claim", **args, causes=[first], error="stale resurrection blocked")
             self.call(client, "mem_claim", **args, hint="test", read_cut_seq=3, error="read_cut_seq")
             self.call(client, "mem_claim", **args, hint="test", causes=[first], error="stale resurrection blocked")
             self.call(client, "mem_claim", slot=SLOT, value="long note " * 600, causes=[first],
@@ -350,6 +353,44 @@ class ClientConsistency(unittest.TestCase):
             self.assertEqual(self.call(client, "mem_inspect")["total_blobs"], 0)
         self.cli("claim", "--slot", SLOT, "--kind", "blob", "--hint", "test", "--blob-data", "uncommitted",
                  "--causes", first, error="stale resurrection blocked")
+        self.assertEqual(fingerprint(self.store), before)
+
+    def test_blob_previews_and_content_share_the_same_redaction(self):
+        sample = "Ab12Cd34" + "Ef56Gh78"
+        cli_args = ("claim", "--slot", "api_key", "--kind", "blob", "--blob-data", sample)
+        rpc_args = dict(slot="api_key", kind="blob", blob_data=sample)
+        self.cli(*cli_args, "--strict-secrets", "--hint", "build", error="GENERIC_SECRET_KV")
+        with self.mcp(strict_secrets=True) as client:
+            self.call(client, "mem_claim", **rpc_args, error="GENERIC_SECRET_KV")
+            stats = self.call(client, "mem_inspect")
+            self.assertEqual((stats["total_claims"], stats["total_blobs"]), (0, 0))
+
+        first = self.cli(*cli_args)
+        with self.mcp() as client:
+            second = self.call(client, "mem_claim", **rpc_args, space="other", hint="build")
+            third = self.call(client, "mem_claim", kind="blob", slot="note", blob_data="first line\nsecond")
+            self.assertIn("note: first line", json.dumps(third))
+            self.assertIn("[REDACTED:", json.dumps(first))
+            for response in (first, second):
+                self.assertNotIn(sample, json.dumps(response))
+                blob_id, = response["claim"]["blobs"]
+                result = self.call(client, "mem_deref", ids=[blob_id])
+                self.assertEqual(result["blobs"][0]["text_utf8"], "[REDACTED:GENERIC_SECRET_KV]")
+        export = self.store.parent / "scrubbed.jsonl"
+        self.cli("admin", "export", "--out", export)
+        self.assertNotIn(sample, export.read_text())
+        blobs = [base64.b64decode(row["data_b64"], validate=True)
+                 for row in map(json.loads, export.read_text().splitlines()) if row.get("_norma_blob")]
+        self.assertIn(b"[REDACTED:GENERIC_SECRET_KV]", blobs)
+        self.assertNotIn(sample.encode(), b"".join(blobs))
+
+        ref = self.cli("claim", "--slot", "doc", "--kind", "blob",
+                       "--hint", "build", "--blob-data", sample)["claim"]["blobs"][0]
+        before = fingerprint(self.store)
+        for strict in (False, True):
+            with self.mcp(strict_secrets=strict) as client:
+                self.call(client, "mem_claim", slot="api_key", kind="blob", value=ref,
+                          hint="build", error="GENERIC_SECRET_KV")
         self.assertEqual(fingerprint(self.store), before)
 
     def test_utf8_blob_pages_are_bounded_and_lossless(self):

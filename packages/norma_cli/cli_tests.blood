@@ -1,50 +1,5 @@
 namespace norma_cli
 
-@derive(Copy)
-priv struct WriteCountState {
-    writes: u64 = 0u64
-}
-
-priv fn bump_writes(state: std.sync.Shared<std.sync.Mutex<WriteCountState>>) {
-    state.with { m => m.with { mut s => s.writes += 1u64 } }
-}
-
-priv layer WriteSpyFs(state: std.sync.Shared<std.sync.Mutex<WriteCountState>>): std.sys.Fs needs { std.sys.Fs } {
-    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        match how {
-            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => {}
-            _ => bump_writes(state)
-        }
-        std.sys.Fs.open(path, how)?
-    }
-    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
-        bump_writes(state)
-        std.sys.Fs.write(path, bytes)?
-    }
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        bump_writes(state)
-        std.sys.Fs.write_all(fd, bytes)?
-    }
-    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        bump_writes(state)
-        std.sys.Fs.write_at(fd, at, bytes)?
-    }
-    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
-        bump_writes(state)
-        std.sys.Fs.create_dir_mode(path, mode)?
-    }
-    fn make_dir_all(path: str) fails { std.sys.IoError } {
-        bump_writes(state)
-        std.sys.Fs.make_dir_all(path)?
-    }
-    fn rename(from: str, to: str) fails { std.sys.IoError } {
-        bump_writes(state)
-        std.sys.Fs.rename(from, to)?
-    }
-    ..
-}
-
 priv fn assert_cli_ok_json(args: Vec<str>) -> std.json.Value
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl }
     fails { std.Malformed, std.json.Bad }
@@ -93,9 +48,9 @@ test "v2 CLI --version, --help, exit codes, and redacted stderr logs" {
 }
 
 test "v2 CLI 5 verbs end-to-end with --json, --flag=val, XDG resolution, and ReadOnlyFs enforcement" {
-    let spy = std.sync.Shared.new_mutex(WriteCountState {})
+    let spy = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move spy)
-    provide { std.sys.MemFs, WriteSpyFs(spy), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, norma_store.MutationCountFs(spy), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg")
 
         // 1. claim fact, rule, procedure, blob
@@ -132,7 +87,7 @@ test "v2 CLI 5 verbs end-to-end with --json, --flag=val, XDG resolution, and Rea
         assert b1.get_view("claim").is_some()
 
         // Reset spy counter and verify ZERO mutations across ALL read-only commands!
-        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+        spy.with_mutex { mut n => n = 0u64 }
 
         // 2. project (ReadOnlyFs enforced)
         let proj = assert_cli_ok_json([
@@ -170,14 +125,15 @@ test "v2 CLI 5 verbs end-to-end with --json, --flag=val, XDG resolution, and Rea
         let .Some(h_v) = doc.get_view("healthy") else { assert false; return }
         assert h_v.as_bool() == .Some(true)
 
-        // 5. admin export --format jsonl --out - (ReadOnlyFs enforced)
+        // 5. admin export --format jsonl --out - (ReadOnlyFs enforced, includes _norma_blob!)
         std.sys.Stdio.Capture.clear_stdout()
         assert run_cli_args(["admin", "export", "--format", "jsonl", "--out", "-"]) == EXIT_OK
         let exported_lines = std.sys.Stdio.Capture.stdout_text()?
         assert std.text.contains(exported_lines, "svc:api.port")
+        assert std.text.contains(exported_lines, "\"_norma_blob\"")
 
         // Verify ZERO writes occurred across project, deref, inspect, doctor, and stdout export!
-        let ro_writes = spy.with { m => m.with { mut s => s.writes } }
+        let ro_writes = spy.with_mutex { n => n }
         assert ro_writes == 0u64
     }
 }
@@ -278,12 +234,12 @@ test "v2 CLI admin export, import, compact, bench, CRDT sync, and mcp verb" {
 }
 
 test "v2 CLI dry-run/verify-only create zero files on empty dir and blob redacts/strict-rejects secrets" {
-    let spy = std.sync.Shared.new_mutex(WriteCountState {})
+    let spy = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move spy)
-    provide { std.sys.MemFs, WriteSpyFs(spy), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, norma_store.MutationCountFs(spy), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
         std.sys.Fs.create_dir_mode("/empty-ro", 0o700u32)?
         std.sys.Fs.write("/empty.jsonl", b"")?
-        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+        spy.with_mutex { mut n => n = 0u64 }
 
         let cmp = assert_cli_ok_json(["--data-dir", "/empty-ro", "--json", "admin", "compact", "--dry-run"])?
         assert cmp.get_view("dry_run") == .Some(.Bool { value: true })
@@ -292,7 +248,7 @@ test "v2 CLI dry-run/verify-only create zero files on empty dir and blob redacts
         let imp_d = assert_cli_ok_json(["--data-dir", "/empty-ro", "--json", "admin", "import", "--dry-run", "/empty.jsonl"])?
         assert imp_d.get_view("dry_run") == .Some(.Bool { value: true })
 
-        let ro_writes = spy.with { m => m.with { mut s => s.writes } }
+        let ro_writes = spy.with_mutex { n => n }
         assert ro_writes == 0u64
 
         // P0-1: blob --strict-secrets rejects raw secret; default .Redact persists redacted blob
@@ -319,9 +275,9 @@ test "v2 CLI dry-run/verify-only create zero files on empty dir and blob redacts
 }
 
 test "v2.1 CLI subcommand --help issues zero writes (non-destructive admin bench/compact --help)" {
-    let spy = std.sync.Shared.new_mutex(WriteCountState {})
+    let spy = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move spy)
-    provide { std.sys.MemFs, WriteSpyFs(spy), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, norma_store.MutationCountFs(spy), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
         let help_cmds: Vec<Vec<str>> = [
             ["--data-dir", "/never-created", "admin", "bench", "--help"],
             ["--data-dir", "/never-created", "admin", "compact", "--help"],
@@ -341,15 +297,15 @@ test "v2.1 CLI subcommand --help issues zero writes (non-destructive admin bench
             let out = std.sys.Stdio.Capture.stdout_text()?
             assert std.text.contains(out, "Usage: norma")
         }
-        assert spy.with { m => m.with { mut s => s.writes } } == 0u64
+        assert spy.with_mutex { n => n } == 0u64
         assert !std.sys.Fs.exists("/never-created")?
     }
 }
 
 test "v2.1 CLI multi-word query, --since-seq, --region-start/--region-end, --as-of-ms, blob dir sync, and mcp flags" {
-    let spy = std.sync.Shared.new_mutex(WriteCountState {})
+    let spy = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move spy)
-    provide { std.sys.MemFs, WriteSpyFs(spy), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, norma_store.MutationCountFs(spy), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/cli-ws")?
         std.sys.Fs.write("/cli-ws/pool.conf", std.bytes.of_str("# start\nPOOL_MAX = 128\n# tail\n"))?
 
@@ -445,13 +401,143 @@ test "v2.1 CLI multi-word query, --since-seq, --region-start/--region-end, --as-
         ]) == EXIT_ERROR
 
         // mcp --read-only --workspace-dir issues ZERO writes!
-        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+        spy.with_mutex { mut n => n = 0u64 }
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"query\":\"db ver\"}}}\n")
         assert run_cli_args(["--data-dir", "/cli-time", "mcp", "--read-only", "--workspace-dir", "/cli-ws"]) == EXIT_OK
         let mcp_out = std.sys.Stdio.Capture.stdout_text()?
         assert std.text.contains(mcp_out, "pg16")
-        assert spy.with { m => m.with { mut s => s.writes } } == 0u64
+        assert spy.with_mutex { n => n } == 0u64
     }
 }
 
+test "v2.2 CLI stdout blob/markdown export, self-clobber guard, disposable bench, blob auto-hint, and mcp --read-only guard" {
+    let spy = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { std.sys.MemFs, norma_store.MutationCountFs(spy), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg-untouched")
+        std.sys.Env.Test.set("HOME", "/home-untouched")
+
+        // 1. admin bench WITHOUT --data-dir uses disposable temp dir and leaves XDG/HOME/.norma untouched!
+        let brep = assert_cli_ok_json(["--json", "admin", "bench", "--count=4"])?
+        assert brep.get_view("claims_written") == .Some(.Number { value: std.json.Number { text: "4" } })
+        assert !std.sys.Fs.exists("/xdg-untouched")?
+        assert !std.sys.Fs.exists("/home-untouched")?
+        assert !std.sys.Fs.exists(".norma")?
+
+        // 2. claim --kind=blob WITHOUT --hint auto-derives a crisp non-empty hint
+        let bclaim = assert_cli_ok_json([
+            "--data-dir", "/v22-db", "--json", "claim", "--kind=blob",
+            "--slot=runbook.incident", "--blob-data=Restart envoy sidecar and check upstream TLS\ndetails...",
+        ])?
+        let .Some(bc_obj) = bclaim.get_view("claim") else { assert false; return }
+        assert std.text.contains(std.json.Value.encode(bc_obj.clone()), "runbook.incident: Restart envoy sidecar")
+        let .Some(b_arr) = bc_obj.get_view("blobs") else { assert false; return }
+        let .Some(bid_v) = b_arr.at_view(0u64) else { assert false; return }
+        let .Some(bid) = bid_v.as_str() else { assert false; return }
+
+        // 3. admin export --format jsonl --out - preserves _norma_blob and round-trips into a fresh store
+        spy.with_mutex { mut n => n = 0u64 }
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_args(["--data-dir", "/v22-db", "admin", "export", "--format", "jsonl", "--out", "-"]) == EXIT_OK
+        let jsonl_stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(jsonl_stdout, "\"_norma_blob\"")
+
+        // 4. admin export --format markdown --out - writes markdown to stdout with zero mutations
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_args(["--data-dir", "/v22-db", "admin", "export", "--format", "markdown", "--out", "-"]) == EXIT_OK
+        let md_stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(md_stdout, "# Norma Memory Export")
+        assert std.text.contains(md_stdout, "runbook.incident")
+
+        // 5. admin export --format backup --out - rejects '-' cleanly with EXIT_INVALID_ARG
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/v22-db", "admin", "export", "--format", "backup", "--out", "-"]) == EXIT_INVALID_ARG
+        assert spy.with_mutex { n => n } == 0u64
+
+        // Round-trip import of stdout JSONL bundle recovers the blob in a brand-new store!
+        std.sys.Fs.write("/stdout-bundle.jsonl", std.bytes.of_str(jsonl_stdout))?
+        let imp = assert_cli_ok_json(["--data-dir", "/v22-restored", "--json", "admin", "import", "/stdout-bundle.jsonl"])?
+        assert imp.get_view("claims_imported") == .Some(.Number { value: std.json.Number { text: "1" } })
+        let dr = assert_cli_ok_json(["--data-dir", "/v22-restored", "--json", "deref", bid])?
+        assert std.text.contains(std.json.Value.encode(dr), "Restart envoy sidecar")
+
+        // 6. Self-clobber guard: --out <data_dir>/norma.log is rejected without corrupting store!
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/v22-db", "admin", "export", "--format", "jsonl", "--out", "/v22-db/norma.log"]) == EXIT_INVALID_ARG
+        assert run_cli_args(["--data-dir", "/v22-db", "admin", "export", "--format", "backup", "--out", "/v22-db/sub"]) == EXIT_INVALID_ARG
+        let doc = assert_cli_ok_json(["--data-dir", "/v22-db", "--json", "inspect", "--doctor"])?
+        assert doc.get_view("healthy") == .Some(.Bool { value: true })
+
+        // 7. mcp --read-only rejects mem_claim over stdio with -32003 and zero filesystem writes
+        spy.with_mutex { mut n => n = 0u64 }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"ro.write\",\"value\":\"nope\"}}}\n")
+        assert run_cli_args(["--data-dir", "/v22-db", "mcp", "--read-only"]) == EXIT_OK
+        let ro_mcp = std.json.Value.parse(std.text.trim(std.sys.Stdio.Capture.stdout_text()?))?
+        let .Some(ro_err) = ro_mcp.get_view("error") else { assert false; return }
+        let .Some(ro_code) = ro_err.get_view("code") else { assert false; return }
+        assert ro_code.as_i64() == .Some(-32003i64)
+        assert spy.with_mutex { n => n } == 0u64
+    }
+}
+
+test "CLI/store audit fixes: redacted bench Io error, 0700 export dir check, _norma_blob claim text, and blob byte_len check" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        // 1. make_disposable_bench_dir never leaks raw TMPDIR path in CliError.Io
+        let secret_tmp = "/private/user/secret-tmpdir-canary"
+        std.sys.Fs.make_dir_all("/private/user")?
+        std.sys.Fs.write(secret_tmp, b"not-a-dir".to_vec())?
+        std.sys.Env.Test.set("TMPDIR", secret_tmp)
+        let leaked = match try make_disposable_bench_dir() {
+            .Ok(_) => { assert false; false }
+            .Err(e) => std.text.contains(std.text.show(e), secret_tmp)
+        }
+        assert !leaked
+
+        // 2. Relative self-clobber guard catches rel store + rel target
+        let _ = assert_cli_ok_json(["--data-dir", "rel-store", "--json", "claim", "--slot", "k", "--value", "v"])?
+        assert run_cli_args(["--data-dir", "rel-store", "admin", "export", "--format", "jsonl", "--out", "rel-store/norma.log"]) == EXIT_INVALID_ARG
+
+        // 3. Claim whose text mentions "_norma_blob" exports and re-imports cleanly
+        let _ = assert_cli_ok_json([
+            "--data-dir", "/nb-src", "--json", "claim",
+            "--slot", "doc.format", "--value", "uses \"_norma_blob\" marker in jsonl",
+        ])?
+        let _ = assert_cli_ok_json([
+            "--data-dir", "/nb-src", "--json", "claim", "--kind=blob",
+            "--slot", "doc.blob", "--blob-data", "hello-blob-123", "--hint", "b",
+        ])?
+        let _ = assert_cli_ok_json([
+            "--data-dir", "/nb-src", "--json", "admin", "export", "--format", "jsonl", "--out", "/nb.jsonl",
+        ])?
+        let imp = assert_cli_ok_json(["--data-dir", "/nb-dst", "--json", "admin", "import", "/nb.jsonl"])?
+        assert imp.get_view("claims_imported") == .Some(.Number { value: std.json.Number { text: "2" } })
+
+        // 4. Crafted blob record with mismatched meta.byte_len is rejected on import
+        let good_raw = std.sys.Fs.read_text("/nb.jsonl")?
+        let bad_raw = std.text.replace(good_raw, "\"byte_len\":14", "\"byte_len\":999")
+        assert bad_raw != good_raw
+        std.sys.Fs.write("/nb-bad.jsonl", std.bytes.of_str(bad_raw))?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/nb-bad-dst", "admin", "import", "--verify-only", "/nb-bad.jsonl"]) == EXIT_ERROR
+    }
+}
+
+test "CLI export backup/markdown fails closed on pre-existing 0755 directory (SystemFs)" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("norma-cli-exp-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = std.path.join(tmp.path(), "db")
+        let wide_bak = std.path.join(tmp.path(), "wide-bak")
+        let wide_md = std.path.join(tmp.path(), "wide-md")
+        let _ = assert_cli_ok_json(["--data-dir", db.clone(), "--json", "claim", "--slot", "k", "--value", "v"])?
+        std.sys.Fs.create_dir_mode(wide_bak, 0o755u32)?
+        std.sys.Fs.create_dir_mode(wide_md, 0o755u32)?
+        assert (std.sys.Fs.stat(wide_bak)?.mode & 0o077u16) != 0u16
+        assert (std.sys.Fs.stat(wide_md)?.mode & 0o077u16) != 0u16
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", db.clone(), "admin", "export", "--format", "backup", "--out", wide_bak]) == EXIT_ERROR
+        assert run_cli_args(["--data-dir", db, "admin", "export", "--format", "markdown", "--out", wide_md]) == EXIT_ERROR
+    }
+}

@@ -1,0 +1,181 @@
+namespace norma_eval
+
+@derive(Eq, Show, std.Json)
+pub struct GateResult {
+    pub id: str
+    pub name: str
+    pub passed: bool
+    pub duration_ms: u64
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EvalScorecard {
+    pub ok: bool
+    pub passed: bool
+    pub all_passed: bool
+    pub version: str
+    pub seed: u64
+    pub passed_count: u64
+    pub total_count: u64
+    pub total_duration_ms: u64
+    pub norma_binary: str
+    pub gates: Vec<GateResult>
+}
+
+priv fn synthetic_canaries() -> Vec<(str, str)> {
+    let p_gh = "ghp"
+    let p_pat = "github_pat"
+    let p_gl = "glpat"
+    let p_aws = "AKIA"
+    let p_ali = "LTAI"
+    let p_tc = "AKID"
+    let p_gcp = "AIza"
+    let p_oai = "sk"
+    let p_ant = "sk-ant"
+    let p_slk = "xoxb"
+    let p_str = "sk_live"
+    let p_hf = "hf"
+    let p_grq = "gsk"
+    let p_xai = "xai"
+    let p_npm = "npm"
+    let p_pyp = "pypi"
+    let p_cf = "cfat"
+    let p_jwt = "eyJ"
+    let pem_h = "-----BEGIN PRIVATE"
+    let pem_f = "-----END PRIVATE"
+    [
+        ("PEM_PRIVATE_KEY", "$pem_h KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n$pem_f KEY-----"),
+        ("CREDENTIAL_URI", "postgres://admin:S3cr3tPass99@db.internal:5432/app"),
+        ("AUTH_HEADER", "Authorization: Bearer ${p_jwt}0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.${p_jwt}zdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+        ("AUTH_HEADER", "Bearer aB3dE6gH9jK2mN"),
+        ("AUTH_HEADER", "Authorization: Basic dXNlcjpzZWNyZXRwYXNz"),
+        ("COOKIE_HEADER", "Cookie: session_id=s3cr3tC00k1eV4lu3XYZ987654"),
+        ("AWS_ACCESS_KEY", "${p_aws}IOSFODNN7EXAMPLE"),
+        ("ALIBABA_ACCESS_KEY", "${p_ali}5tAbCdEfGhIjKlMnOpQr"),
+        ("TENCENT_SECRET_ID", "${p_tc}1234567890abcdefABCDEF1234567890"),
+        ("GCP_API_KEY", "${p_gcp}SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"),
+        ("GITHUB_TOKEN", "${p_gh}_1234567890abcdefghijklmnopqrstuvwxyz"),
+        ("GITHUB_TOKEN", "${p_pat}_11AAAAAA0123456789ABCD_abcdefghijklmnopqrstuvwxyz0123456789"),
+        ("GITLAB_TOKEN", "${p_gl}-AbCdEfGhIjKlMnOpQrSt"),
+        ("OPENAI_ANTHROPIC_KEY", "${p_oai}-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCD"),
+        ("OPENAI_ANTHROPIC_KEY", "${p_ant}-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        ("SLACK_TOKEN", "${p_slk}-aBcDeFgHiJ"),
+        ("STRIPE_KEY", "${p_str}_51AbCdEfGhIjKlMnOpQrStUvWx"),
+        ("TELEGRAM_BOT_TOKEN", "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1"),
+        ("HUGGINGFACE_TOKEN", "${p_hf}_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        ("GROQ_API_KEY", "${p_grq}_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEFGH123456"),
+        ("XAI_API_KEY", "${p_xai}-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEFGH"),
+        ("NPM_TOKEN", "${p_npm}_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        ("PYPI_TOKEN", "${p_pyp}-aaaaaaaaaaaaaaaaaaaa"),
+        ("CLOUDFLARE_TOKEN", "${p_cf}_AbCdEfGhIjKlMnOpQrStUvWx"),
+        ("JWT", "${p_jwt}hbGciOiJIUzI1NiJ9.${p_jwt}zdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"),
+        ("GENERIC_SECRET_KV", "api_secret=SuperSecretTokenValue99887766"),
+        ("GENERIC_SECRET_KV", "accesskey=SecretAccessKeyVal9988"),
+        ("GENERIC_SECRET_KV", "密码=SuperSecretCnPass887766"),
+        ("CN_ID", "11010519491231002X"),
+        ("PAYMENT_CARD", "4532-0151-1283-0366"),
+        ("US_SSN", "123-45-6789"),
+        ("EMAIL", "alice.ops@corp-internal.example"),
+        ("UNRESOLVED_SECRET_PLACEHOLDER", "@secret:prod_db_password"),
+        ("HIGH_ENTROPY", "k9XmP2vQ8zL4nW7rT5bY3cJ6hF1aD0eG9"),
+    ]
+}
+
+priv fn hits_has_rule(hits: [norma_core.RedactHit], want: str) -> bool {
+    for h in hits { if h.rule_id == want { return true } }
+    false
+}
+
+priv fn opt_bytes_str(opt: Option<Vec<u8>>) -> str {
+    if opt is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+}
+
+priv fn hits_contain_val(hits: [norma_store.QueryHit], want: str) -> bool {
+    for h in hits {
+        if claim_fact_value(h.claim) is .Some(v) && v == want { return true }
+    }
+    false
+}
+
+priv fn mcp_project_valid_json(resp_str: str) -> bool {
+    let outer = try { std.json.Value.parse(resp_str)? } catch { std.json.Bad { .. } => return false }
+    let .Some(res) = outer.get_view("result") else { return false }
+    let .Some(content) = res.get_view("content") else { return false }
+    let .Some(first) = content.at_view(0u64) else { return false }
+    let .Some(txt_v) = first.get_view("text") else { return false }
+    let .Some(txt) = txt_v.as_str() else { return false }
+    let inner = try { std.json.Value.parse(txt)? } catch { std.json.Bad { .. } => return false }
+    inner.get_view("full_text").is_some()
+        && inner.get_view("prefix_hash").is_some()
+        && inner.get_view("frontier_hash").is_some()
+        && inner.get_view("tokens_used").is_some()
+}
+
+priv fn dispatch_gate(id: str, root: str, norma_bin: str) -> (str, bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if id == "G01" { let (ok, d) = gate_g01(root); return ("budget_wire", ok, d) }
+    if id == "G02" { let (ok, d) = gate_g02(root); return ("kv_prefix", ok, d) }
+    if id == "G03" { let (ok, d) = gate_g03(root); return ("supersession_dag", ok, d) }
+    if id == "G04" { let (ok, d) = gate_g04(root); return ("tentative_retract", ok, d) }
+    if id == "G05" { let (ok, d) = gate_g05(root); return ("forks_crdt", ok, d) }
+    if id == "G06" { let (ok, d) = gate_g06(root); return ("redaction_28", ok, d) }
+    if id == "G07" { let (ok, d) = gate_g07(root); return ("crash_rebuild", ok, d) }
+    if id == "G08" { let (ok, d) = gate_g08(root); return ("latency_rss_10k", ok, d) }
+    if id == "G09" { let (ok, d) = gate_g09(root, norma_bin); return ("mcp_e2e_schema", ok, d) }
+    if id == "G10" { let (ok, d) = gate_g10(root); return ("fs_perms_backup", ok, d) }
+    if id == "G11" { let (ok, d) = gate_g11(root); return ("exact_120_vs_2048", ok, d) }
+    if id == "G12" { let (ok, d) = gate_g12(root); return ("bilingual_typo_space", ok, d) }
+    if id == "G13" { let (ok, d) = gate_g13(root); return ("multihop_blobs", ok, d) }
+    if id == "G14" { let (ok, d) = gate_g14(root); return ("lease_guards_bait", ok, d) }
+    if id == "G15" { let (ok, d) = gate_g15(root); return ("tentative_hygiene_520", ok, d) }
+    if id == "G16" { let (ok, d) = gate_g16(root); return ("security_1020_fp", ok, d) }
+    if id == "G17" { let (ok, d) = gate_g17(root); return ("budget_100_kv_matrix", ok, d) }
+    if id == "G18" { let (ok, d) = gate_g18(root); return ("mixed_rw_and_anchors_perf", ok, d) }
+    if id == "G19" { let (ok, d) = gate_g19(root); return ("ood_multihop_scope_crdt", ok, d) }
+    if id == "G20" { let (ok, d) = gate_g20(root); return ("delta_kv_and_16k_mcp", ok, d) }
+    if id == "G21" { let (ok, d) = gate_g21(root, norma_bin); return ("v3_snap_lazy_security", ok, d) }
+    if id == "G22" { let (ok, d) = gate_g22(root); return ("index_churn_warm_cold_parity", ok, d) }
+    if id == "G23" { let (ok, d) = gate_g23(root); return ("cross_space_idemp_and_strict_sync", ok, d) }
+    if id == "G24" { let (ok, d) = gate_g24(root); return ("bilingual_3char_typo_and_postmortem_recall", ok, d) }
+    if id == "G25" { let (ok, d) = gate_g25(root); return ("mcp_split_secret_all_payloads_and_export_parity", ok, d) }
+    ("unknown_gate", false, "unknown gate id: $id")
+}
+
+pub fn run_gates(gate_ids: [str], seed: u64, norma_bin: str) -> EvalScorecard
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let t_total = std.perf.now_ns()
+    let resolved_bin = if !norma_bin.is_empty() {
+        norma_bin.clone()
+    } else if std.sys.Env.var_non_empty("NORMA_BIN") is .Some(p) {
+        p
+    } else {
+        ""
+    }
+    let root = try { eval_mk_dir("gates", seed)? } catch {
+        std.sys.IoError { .. } => {
+            return EvalScorecard {
+                ok: false, passed: false, all_passed: false, version: norma_core.NORMA_VERSION,
+                seed: seed, passed_count: 0u64, total_count: gate_ids.len, total_duration_ms: 0u64,
+                norma_binary: resolved_bin, gates: [],
+            }
+        }
+    }
+    let results: Vec<GateResult> = Vec.with_capacity(gate_ids.len)
+    let passed_count: u64 = 0u64
+    for id in gate_ids {
+        let gt0 = std.perf.now_ns()
+        let (name, ok, detail) = dispatch_gate(id, root, resolved_bin)
+        let dur_ms = (std.perf.now_ns() - gt0) / 1_000_000u64
+        if ok { passed_count += 1u64 }
+        results.push(GateResult { id: id.clone(), name: name, passed: ok, duration_ms: dur_ms, detail: detail })
+    }
+    let _ = eval_rm_dir(root)
+    let total_ms = (std.perf.now_ns() - t_total) / 1_000_000u64
+    let all_ok = passed_count == gate_ids.len && gate_ids.len > 0u64
+    EvalScorecard {
+        ok: all_ok, passed: all_ok, all_passed: all_ok, version: norma_core.NORMA_VERSION,
+        seed: seed, passed_count: passed_count, total_count: gate_ids.len,
+        total_duration_ms: total_ms, norma_binary: resolved_bin, gates: move results,
+    }
+}

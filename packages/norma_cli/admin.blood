@@ -1,0 +1,237 @@
+namespace norma_cli
+
+priv const MAX_BENCH_COUNT: u64 = 100_000u64
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct BenchReport {
+    count: u64
+    claims_written: u64
+    elapsed_ms: u64
+    claims_per_sec: u64
+    project_tokens: u32
+    deref_claims: u64
+}
+
+priv fn reject_cli_export_inside_store(data_dir: str, out_path: str) needs { std.sys.Fs } fails { CliError } {
+    if norma_store.is_same_or_inside_dir(data_dir, out_path) {
+        fail CliError.InvalidArgument { msg: "--out must not equal or lie inside store data directory" }
+    }
+}
+
+priv fn make_disposable_bench_dir() -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { CliError }
+{
+    let tmp_root = match std.sys.Env.var_non_empty("TMPDIR") { .Some(t) => t, .None => "/tmp" }
+    try { std.sys.Fs.make_dir_all(tmp_root)? } catch {
+        e => fail CliError.Io { msg: "failed to prepare bench temp root: ${e.kind}" }
+    }
+    let stamp_wall = std.time.wall_ns()
+    let stamp_perf = std.perf.now_ns()
+    for attempt in 0u64..16u64 {
+        let cand = std.path.join(tmp_root, "norma-bench-$stamp_wall-$stamp_perf-$attempt")
+        match try std.sys.Fs.create_dir_mode(cand, 0o700u32) {
+            .Ok(()) => return cand
+            .Err(e) => if e.kind != .Exists {
+                fail CliError.Io { msg: "failed to create bench temp dir: ${e.kind}" }
+            }
+        }
+    }
+    fail CliError.Io { msg: "failed to allocate unique disposable bench dir" }
+}
+
+priv fn cmd_admin_export(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { CliError, norma_store.StoreError }
+{
+    let fmt = "jsonl"
+    let out_path: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len {
+        let (flag, inline) = split_flag(args[i])
+        if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+        if flag == "--format" { fmt = take_val(args, mut i, flag, inline)? }
+        else if flag == "--out" { out_path = .Some(take_val(args, mut i, flag, inline)?) }
+        else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for admin export (see 'norma admin export --help')" } }
+        i += 1u64
+    }
+    if g.help { write_stdout_line(usage_for("admin_export"))?; return }
+    let .Some(out) = out_path else { fail CliError.InvalidArgument { msg: "admin export requires --out <path>" } }
+    let data_dir = resolve_data_dir(g.data_dir)
+    let f = std.text.ascii_lower_str(std.text.trim(fmt))
+    if out == "-" {
+        if f == "jsonl" {
+            let raw: Vec<u8> = provide { norma_store.ReadOnlyFs } {
+                let store = norma_store.Store.open_ro(data_dir)?
+                defer norma_store.Store.close(move store)
+                let (bytes, _rep) = store.export_jsonl_bytes(g.space)?
+                bytes
+            }
+            write_stdout_bytes(raw.view_of())?
+            return
+        }
+        if f == "markdown" || f == "md" {
+            let md: str = provide { norma_store.ReadOnlyFs } {
+                let store = norma_store.Store.open_ro(data_dir)?
+                defer norma_store.Store.close(move store)
+                let (txt, _rep) = store.export_markdown_text(g.space)
+                txt
+            }
+            write_stdout_bytes(std.bytes.of_str(md))?
+            return
+        }
+        if f == "backup" || f == "snapshot" {
+            fail CliError.InvalidArgument { msg: "backup export requires a directory path (cannot write to '-')" }
+        }
+        fail CliError.InvalidArgument { msg: "invalid --format (expected jsonl|backup|markdown)" }
+    }
+    if (f == "backup" || f == "snapshot") && g.space.is_some() {
+        fail CliError.InvalidArgument { msg: "backup covers all spaces, use --format jsonl with --space" }
+    }
+    if f == "jsonl" && norma_store.is_reserved_store_filename(out) {
+        fail CliError.InvalidArgument { msg: "--out uses a reserved store filename" }
+    }
+    reject_cli_export_inside_store(data_dir, out)?
+    let store = provide { norma_store.ReadOnlyFs } { norma_store.Store.open_ro(data_dir)? }
+    defer norma_store.Store.close(move store)
+    let rep = if f == "jsonl" { store.export_jsonl(out, g.space)? }
+    else if f == "backup" || f == "snapshot" { store.export_backup(out)? }
+    else if f == "markdown" || f == "md" { store.export_markdown(out, g.space)? }
+    else { fail CliError.InvalidArgument { msg: "invalid --format (expected jsonl|backup|markdown)" } }
+    let text = "export format=${rep.format} claims=${rep.claims_exported} blobs=${rep.blobs_exported} digest=${rep.digest_hex}"
+    emit_out(g.json, rep, text)?
+}
+
+priv fn cmd_admin_bench(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { CliError, norma_store.StoreError }
+{
+    let count = 100u64
+    let i: u64 = 0u64
+    while i < args.len {
+        let (flag, inline) = split_flag(args[i])
+        if try_parse_global(args, mut i, flag, inline, mut g)? { i += 1u64; continue }
+        if flag == "--count" { count = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
+        else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for admin bench (see 'norma admin bench --help')" } }
+        i += 1u64
+    }
+    if g.help { write_stdout_line(usage_for("admin_bench"))?; return }
+    if count == 0u64 || count > MAX_BENCH_COUNT {
+        fail CliError.InvalidArgument { msg: "--count must be between 1 and $MAX_BENCH_COUNT" }
+    }
+    let explicit_dir: Option<str> = match g.data_dir {
+        .Some(d) => if !d.is_empty() { .Some(d.clone()) } else { std.sys.Env.var_non_empty("NORMA_DATA_DIR") }
+        .None => std.sys.Env.var_non_empty("NORMA_DATA_DIR")
+    }
+    let (bench_dir, cleanup_tmp) = match explicit_dir {
+        .Some(d) => (d, false)
+        .None => (make_disposable_bench_dir()?, true)
+    }
+    defer {
+        if cleanup_tmp { let _ = try std.sys.Fs.remove_tree(bench_dir) }
+    }
+    let space = opt_space_or(g, "bench")
+    let store = norma_store.Store.open(bench_dir, norma_store.StoreConfig { durability: .Normal })?
+    defer norma_store.Store.close(move store)
+    let t0 = std.perf.now_ns()
+    let last_id = ""
+    for n in 0u64..count {
+        let resp = store.claim(norma_store.ClaimRequest {
+            space: space.clone(), slot: "bench.slot_$n",
+            payload: .Fact { value: "val_$n", value_type: .Text, cardinality: .Single },
+            trust: .Verified, session: "bench", evidence: "bench",
+        })?
+        last_id = resp.claim.id
+    }
+    let proj = store.project(norma_store.ProjectRequest { space: space.clone(), query: "bench slot_0", max_tokens: 512u32 })?
+    let deref = store.deref(norma_store.DerefRequest { space: .Some(space), ids: [last_id], include_provenance: true })?
+    let t1 = std.perf.now_ns()
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let rep = BenchReport {
+        count: count, claims_written: count, elapsed_ms: elapsed_ns / 1_000_000u64,
+        claims_per_sec: (count * 1_000_000_000u64) / elapsed_ns,
+        project_tokens: proj.tokens_used, deref_claims: deref.claims.len(),
+    }
+    let text = "bench count=${rep.count} written=${rep.claims_written} elapsed_ms=${rep.elapsed_ms} ops_sec=${rep.claims_per_sec} project_tokens=${rep.project_tokens} deref=${rep.deref_claims}"
+    emit_out(g.json, rep, text)?
+}
+
+priv fn cmd_admin(args: [str], mut g: GlobalOpts)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { CliError, norma_store.StoreError }
+{
+    if g.help { write_stdout_line(usage_for("admin"))?; return }
+    if args.is_empty() { fail CliError.InvalidArgument { msg: "admin requires subcommand (compact|export|import|sync|bench)" } }
+    let sub = args[0]
+    let rest = slice_from(args, 1u64)
+    if sub == "-h" || sub == "--help" { write_stdout_line(usage_for("admin"))?; return }
+    if sub == "export" { cmd_admin_export(rest, mut g)?; return }
+    if sub == "bench" { cmd_admin_bench(rest, mut g)?; return }
+    if sub == "compact" {
+        let dry_run = false; let i: u64 = 0u64
+        while i < rest.len() {
+            let (flag, inline) = split_flag(rest[i])
+            if try_parse_global(rest, mut i, flag, inline, mut g)? { i += 1u64; continue }
+            if flag == "--dry-run" { no_inline(flag, inline)?; dry_run = true }
+            else { fail CliError.InvalidArgument { msg: "unknown flag '$flag' for admin compact (see 'norma admin compact --help')" } }
+            i += 1u64
+        }
+        if g.help { write_stdout_line(usage_for("admin_compact"))?; return }
+        let data_dir = resolve_data_dir(g.data_dir)
+        let rep = if dry_run {
+            provide { norma_store.ReadOnlyFs } {
+                let store = norma_store.Store.open_ro(data_dir)?; defer norma_store.Store.close(move store)
+                store.compact(true)?
+            }
+        } else {
+            let store = norma_store.Store.open(data_dir, norma_store.StoreConfig {})?; defer norma_store.Store.close(move store)
+            store.compact(false)?
+        }
+        emit_out(g.json, rep, "compact dry_run=${rep.dry_run} before=${rep.before_bytes} after=${rep.after_bytes} swept_blobs=${rep.swept_blobs} claims=${rep.total_claims}")?
+        return
+    }
+    if sub == "import" {
+        let in_path: Option<str> = .None; let mode = norma_store.ImportMode.Apply; let i: u64 = 0u64
+        while i < rest.len() {
+            let (flag, inline) = split_flag(rest[i])
+            if try_parse_global(rest, mut i, flag, inline, mut g)? { i += 1u64; continue }
+            if flag == "--verify-only" { no_inline(flag, inline)?; mode = .VerifyOnly }
+            else if flag == "--dry-run" { no_inline(flag, inline)?; if mode != .VerifyOnly { mode = .DryRun } }
+            else if flag == "--in" { in_path = .Some(take_val(rest, mut i, flag, inline)?) }
+            else if !std.text.starts_with(rest[i], "-") && in_path.is_none() { in_path = .Some(rest[i].clone()) }
+            else { fail CliError.InvalidArgument { msg: "unknown argument '${rest[i]}' for admin import (see 'norma admin import --help')" } }
+            i += 1u64
+        }
+        if g.help { write_stdout_line(usage_for("admin_import"))?; return }
+        let .Some(path) = in_path else { fail CliError.InvalidArgument { msg: "admin import requires <path>" } }
+        let data_dir = resolve_data_dir(g.data_dir)
+        let rep = if mode != .Apply {
+            provide { norma_store.ReadOnlyFs } {
+                let store = norma_store.Store.open_ro(data_dir)?; defer norma_store.Store.close(move store)
+                store.import_jsonl_in_space(path, mode, g.space)?
+            }
+        } else {
+            let store = norma_store.Store.open(data_dir, norma_store.StoreConfig {})?; defer norma_store.Store.close(move store)
+            store.import_jsonl_in_space(path, mode, g.space)?
+        }
+        emit_out(g.json, rep, "import verify_only=${rep.verify_only} dry_run=${rep.dry_run} imported=${rep.claims_imported} skipped=${rep.skipped} head_seq=${rep.head_seq}")?
+        return
+    }
+    if sub == "sync" {
+        let remote_path: Option<str> = .None; let i: u64 = 0u64
+        while i < rest.len() {
+            let (flag, inline) = split_flag(rest[i])
+            if try_parse_global(rest, mut i, flag, inline, mut g)? { i += 1u64; continue }
+            if !std.text.starts_with(rest[i], "-") && remote_path.is_none() { remote_path = .Some(rest[i].clone()) }
+            else { fail CliError.InvalidArgument { msg: "unknown argument '${rest[i]}' for admin sync (see 'norma admin sync --help')" } }
+            i += 1u64
+        }
+        if g.help { write_stdout_line(usage_for("admin_sync"))?; return }
+        let .Some(path) = remote_path else { fail CliError.InvalidArgument { msg: "admin sync requires <path>" } }
+        let is_dir = try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+        let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig { lazy_lock: is_dir })?
+        defer norma_store.Store.close(move store)
+        let rep = if is_dir { store.sync_from_dir(path, g.space)? } else { store.sync_from_jsonl_in_space(path, g.space)? }
+        emit_out(g.json, rep, "sync local_before=${rep.local_before} remote_seen=${rep.remote_seen} added=${rep.merged_added} blobs_synced=${rep.blobs_synced} head_seq=${rep.head_seq} contested=${rep.contested_slots}")?
+        return
+    }
+    fail CliError.InvalidArgument { msg: "unknown admin subcommand '$sub' (expected compact|export|import|sync|bench)" }
+}

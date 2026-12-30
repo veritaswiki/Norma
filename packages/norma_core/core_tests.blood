@@ -788,7 +788,7 @@ test "v2.1 Lazy Redactor compilation count, is_safe_handle_token, and redact_pay
     assert b_hits.is_empty() && b_out.contains("550e8400") && compiled_regex_count(r) == 0u64
 
     assert r.self_test()
-    assert compiled_regex_count(r) <= 2u64
+    assert compiled_regex_count(r) == 3u64
 
     assert is_safe_handle_token("@claim:c3:4f49892f")
     assert is_safe_handle_token("@blob:b3:0123456789ab")
@@ -923,4 +923,178 @@ test "property: DAG as_of_ms time-travel matches manual pre-filter" (seed: u64, 
     let f_asof = fold_space("default", all.view_of(), RealityCheck { now_ms: cutoff, as_of_ms: .Some(cutoff) })
     let f_manual = fold_space("default", manual.view_of(), RealityCheck { now_ms: cutoff })
     assert f_asof == f_manual
+}
+
+test "v2.2 Redactor KV hardening, stemmer silent-e/acronyms/CamelCase bigrams, anchor validation, and CRDT tie-break" {
+    let r = Redactor.compiled()
+    let kv_hex = "api_key="; kv_hex.push("0123456789abcdef0123456789abcdef")
+    let kv_dice = "password="; kv_dice.push("correct-horse-battery-staple")
+    let kv_under = "api_key="; kv_under.push("live_key_994827162")
+    let kv_go = "api_key := \""; kv_go.push("K9mP2xQ7vL4nR8wT\"")
+    let kv_zh_go = "密钥 := "; kv_zh_go.push("SuperSecretKey123")
+    let tilde_ent = "tok "; tilde_ent.push("q9Lm~Vx8Kp2Zr~Nw5Ht1Jc~Yb0Fd3Qs")
+    for s in [kv_hex, kv_dice, kv_under, kv_go, kv_zh_go] {
+        let (red, hits) = r.redact_text(s, .Redact)?
+        assert !hits.is_empty() && red.contains("[REDACTED:GENERIC_SECRET_KV]")
+    }
+    let (rt, ht) = r.redact_text(tilde_ent, .Redact)?
+    assert !ht.is_empty() && rt == "tok [REDACTED:HIGH_ENTROPY]"
+
+    // Benign KV placeholders, paths, digests, and equality comparisons must NOT false-positive
+    for b in [
+        "api_key=$$API_KEY",
+        "api_key=<your-api-key>",
+        "private_key=/etc/norma/tls/server.key",
+        "token=b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "password=none",
+        "if api_key==expected_api_key_value",
+    ] {
+        let (out, hits) = r.redact_text(b, .Redact)?
+        assert hits.is_empty() && out == b
+    }
+
+    // Stemmer silent-e restoration, -ied -> -y, protected acronyms, CamelCase bigrams, and CJK stop-unigrams
+    assert !extract_concepts("cache").is_empty() && extract_concepts("caching") == extract_concepts("cache")
+    assert !extract_concepts("route").is_empty() && extract_concepts("routing") == extract_concepts("route")
+    assert !extract_concepts("queue").is_empty() && extract_concepts("queued") == extract_concepts("queue")
+    assert !extract_concepts("throttle").is_empty() && extract_concepts("throttled") == extract_concepts("throttle")
+    assert !extract_concepts("isolate").is_empty() && extract_concepts("isolated") == extract_concepts("isolate")
+    assert !extract_concepts("retry").is_empty() && extract_concepts("retried") == extract_concepts("retry")
+    assert count_shared_u16(extract_concepts("rateLimit").view_of(), extract_concepts("rate limit").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("circuitBreaker").view_of(), extract_concepts("circuit breaker").view_of()) >= 1u64
+    assert count_shared_u16(extract_concepts("deadLetter").view_of(), extract_concepts("dead letter").view_of()) >= 2u64
+    let acro = tokenize_terms("nats https postgres mtls redis prometheus k8s cors dns tls")
+    assert acro.contains("nats") && acro.contains("https") && acro.contains("postgres") && acro.contains("redis") && acro.contains("prometheus") && acro.contains("tls")
+    assert tokenize_terms("是 在 的 了 和 与 或").is_empty()
+    let zh_toks = tokenize_terms("网关的超时")
+    assert !zh_toks.contains("的") && zh_toks.contains("网关") && zh_toks.contains("超时")
+
+    // Anchor & digest validation
+    assert normalize_b3_hex("  B3:0123ABCD  ") == "0123abcd"
+    let h64 = validate_blake3_hex_64("B3:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef")?
+    assert h64.len() == 64u64 && h64.starts_with("0123456789abcdef")
+    let bad_h64: Option<CoreError> = try { let _ = validate_blake3_hex_64("abcd")?; .None } catch { e => .Some(e) }
+    assert bad_h64 is .Some(.InvalidClaim { .. })
+    validate_anchors([
+        Anchor.FileDigest { path: "Cargo.toml", blake3_hex: "b3:0123456789abcdef" },
+        Anchor.RegionDigest { path: "src/lib.rs", start_marker: "re:^pub fn", end_marker: "}", blake3_hex: "abcd" },
+        Anchor.LeaseUntilMs { unix_ms: 1000i64 },
+    ])?
+    let bad_anc_re: Option<CoreError> = try {
+        validate_anchors([Anchor.RegionDigest { path: "src/lib.rs", start_marker: "re:[unclosed", end_marker: "", blake3_hex: "abcd" }])?
+        .None
+    } catch { e => .Some(e) }
+    assert bad_anc_re is .Some(.InvalidClaim { .. })
+    let bad_anc_hex: Option<CoreError> = try {
+        validate_anchors([Anchor.FileDigest { path: "src/lib.rs", blake3_hex: "zzzz" }])?
+        .None
+    } catch { e => .Some(e) }
+    assert bad_anc_hex is .Some(.InvalidClaim { .. })
+
+    // Trimmed corroboration_hash blocks whitespace-padded stale resurrection
+    let v1 = mk_fact_claim(1u64, "db.host", "old.db", .Verified, "s1", [], [], 100i64)
+    let v2 = mk_fact_claim(2u64, "db.host", "new.db", .Verified, "s1", [v1.id.clone()], [], 200i64)
+    let folded = fold_space("default", [v1, v2.clone()], RealityCheck { now_ms: 500i64 })
+    let padded_p = Payload.Fact { value: "  old.db \n", value_type: .Text, cardinality: .Single }
+    let padded_ch = compute_corroboration_hash(padded_p, compute_payload_hash(padded_p))
+    let padded_err: Option<CoreError> = try {
+        check_stale_resurrection(folded, Scope.global(), "db.host", padded_ch, [v2.id], false)?
+        .None
+    } catch { e => .Some(e) }
+    assert padded_err is .Some(.StaleResurrectionBlocked { .. })
+
+    // Colliding claim IDs with differing local seq values merge strictly commutatively
+    let c_seq10 = mk_fact_claim(10u64, "crdt.k", "v", .Verified, "s1", [], [], 100i64)
+    let c_seq99 = Claim { seq: 99u64, evidence: "z_alt", ..c_seq10.clone() }
+    assert merge_claim_logs([c_seq10.clone()], [c_seq99.clone()]) == merge_claim_logs([c_seq99], [c_seq10])
+}
+
+test "property: TokenCounter monoid across multi-byte UTF-8 boundary splits" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let samples: Vec<str> = ["svc.port=9090 ", "é", "中文网关超时", "🚀", "a1..b2"]
+    let full = std.text.Builder.new()
+    let count = random.uint_span(1u64, 8u64)
+    for _ in 0u64..count { full.push_str(samples[random.pick(samples.len())]) }
+    let s = full.finish()
+    let bs = std.bytes.of_str(s)
+    let cut1 = random.uint_span(0u64, bs.len())
+    let cut2 = random.uint_span(cut1, bs.len())
+    let ca = TokenCounter.new(); ca.extend_bytes(bs[0..cut1])
+    let cb = TokenCounter.new(); cb.extend_bytes(bs[cut1..cut2])
+    let cc = TokenCounter.new(); cc.extend_bytes(bs[cut2..bs.len()])
+    let left = TokenCounter.merge(TokenCounter.merge(ca, cb), cc)
+    let right = TokenCounter.merge(ca, TokenCounter.merge(cb, cc))
+    assert left == right
+    assert left.tokens() == estimate_tokens_bytes(bs)
+}
+
+test "v2.2.1 Redactor strict KV exemptions, quoted split-secret tokens, and CJK stopword 从/介" {
+    let r = Redactor.compiled()
+
+    // Tightened is_secret_kv_placeholder must REDACT bypasses (both .Redact and .StrictReject)
+    let b_sha256 = "api_key="; b_sha256.push("sha256:RealSecret")
+    let b_sha1 = "api_key="; b_sha1.push("sha1:RealSecret")
+    let b_blake3 = "api_key="; b_blake3.push("blake3:RealSecret")
+    let b_short_hex = "api_key="; b_short_hex.push("sha256:0123456789abcdef")
+    let b_fake_ts = "api_key="; b_fake_ts.push("2026-01-01TSuperSecret99")
+    let b_alpha_ts = "api_key="; b_alpha_ts.push("abcd-ef-ghT12:34:56Z")
+    let b_slash = "api_key="; b_slash.push("/liveTokenNoPlusEq")
+    let b_dslash = "api_key="; b_dslash.push("//liveTokenNoPlusEq")
+    let b_tslash = "api_key="; b_tslash.push("/liveTokenNoPlusEq/")
+    let b_url_q = "api_key="; b_url_q.push("https://hook.example/?key=RealSecret")
+    let b_url_h = "api_key="; b_url_h.push("https://hook.example/#tok=RealSecret")
+    let b_url_at = "api_key="; b_url_at.push("https://user:RealSecret@hook.example/v1")
+
+    for s in [b_sha256, b_sha1, b_blake3, b_short_hex, b_fake_ts, b_alpha_ts, b_slash, b_dslash, b_tslash, b_url_q, b_url_h, b_url_at] {
+        let (red, hits) = r.redact_text(s, .Redact)?
+        assert !hits.is_empty() && !red.contains("RealSecret") && !red.contains("SuperSecret99") && !red.contains("liveTokenNoPlusEq")
+        let (red2, hits2) = r.redact_text(red, .Redact)?
+        assert red2 == red && hits2.is_empty()
+        let rej: Option<CoreError> = try { let _ = r.redact_text(s, .StrictReject)?; .None } catch { e => .Some(e) }
+        assert rej is .Some(.SecretRejected { .. })
+    }
+
+    // Benign strict digests, ISO timestamps, plausible paths, and plain endpoint URLs stay unredacted
+    for benign in [
+        "api_key=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "api_key=sha1:0123456789abcdef0123456789abcdef01234567",
+        "api_key=blake3:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        "api_key=2026-12-28T23:56:32Z",
+        "api_key=2026-12-28T23:56:32.250+02:00",
+        "api_key=/etc/norma/config.yaml",
+        "api_key=/norma.sock",
+        "api_key=/api/v1/health",
+        "api_key=https://api.example.com/v1",
+        "api_key=https://api.example.com/v1/health",
+    ] {
+        let (out, hits) = r.redact_text(benign, .Redact)?
+        assert hits.is_empty() && out == benign
+    }
+
+    // Quoted split-secret tokens in redact_claim_payload / redact_slot_token
+    let q_lead = "\""; q_lead.push("SuperSecret99")
+    let q_both = "\""; q_both.push("SuperSecret99\"")
+    let q_single = "'"; q_single.push("SuperSecret99'")
+    let q_inner = "ab\""; q_inner.push("SuperSecret99")
+    for qv in [q_lead, q_both, q_single, q_inner] {
+        let pl = Payload.Fact { value: qv.clone(), value_type: .Text, cardinality: .Single }
+        let (p_red, q_hits) = r.redact_claim_payload("api_key", pl, .Redact)?
+        assert !q_hits.is_empty() && p_red is .Fact { value, .. } && value == "[REDACTED:GENERIC_SECRET_KV]"
+        let (p_red2, q_hits2) = r.redact_claim_payload("api_key", p_red, .Redact)?
+        assert p_red2 == p_red && q_hits2.is_empty()
+        let q_rej: Option<CoreError> = try { let _ = r.redact_claim_payload("api_key", pl, .StrictReject)?; .None } catch { e => .Some(e) }
+        assert q_rej is .Some(.SecretRejected { rule_id }) && rule_id == "GENERIC_SECRET_KV"
+    }
+    // Benign quoted placeholders/paths stay unredacted in secret slots
+    for bq in ["\"placeholder\"", "\"/etc/norma/config.yaml\""] {
+        let bpl = Payload.Fact { value: bq.clone(), value_type: .Text, cardinality: .Single }
+        let (bp_out, bp_hits) = r.redact_claim_payload("api_key", bpl, .Redact)?
+        assert bp_hits.is_empty() && bp_out == bpl
+    }
+
+    // CJK stopword fix: 从 (U+4ECE) is filtered as stop unigram, 介 (U+4ECB) is preserved
+    assert tokenize_terms("从").is_empty()
+    assert tokenize_terms("介").contains("介")
+    let cjk_mix = tokenize_terms("从介质")
+    assert !cjk_mix.contains("从") && cjk_mix.contains("介") && cjk_mix.contains("介质")
 }

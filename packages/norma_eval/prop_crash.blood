@@ -150,7 +150,3 @@ pub fn run_crash_sweep_report() -> CrashSweepReport
         }
     }
 }
-
-pub fn run_crash_sweep_summary() -> bool needs { std.sim.Disk, std.sim.CutSweepTarget } {
-    run_crash_sweep_report().ok
-}

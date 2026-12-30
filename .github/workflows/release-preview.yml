@@ -83,7 +83,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+      - name: Install and verify Blood toolchain (${{ env.BLOOD_VERSION }})
         shell: bash
         run: bash scripts/ci-setup-blood.sh
 

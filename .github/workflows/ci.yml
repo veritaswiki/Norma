@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       run_perf_gates:
-        description: "Run the full release --ultra-strict suite (G01-G21) in addition to l3"
+        description: "Run the full release --ultra-strict suite (G01-G25) in addition to l3"
         required: false
         type: boolean
         default: false
@@ -26,7 +26,7 @@ env:
 
 jobs:
   release-parity:
-    name: Release Parity & Site Integrity Gate
+    name: Release Parity, Python Hygiene & Site Integrity Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -34,9 +34,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run release parity and MCP registry unit tests
+      - name: Run release parity, MCP registry, Python hygiene, and AMB adapter unit tests
         run: |
           python3 -B -m unittest -v scripts/test_release_parity.py scripts/test_macos_uuid.py scripts/test_mcp_registry.py
+          python3 -B -m unittest discover -s packaging/amb-adapter -p "test_*.py" -v
+          python3 -B scripts/check-python-hygiene.py --self-test
           python3 -B scripts/check-python-hygiene.py
 
       - name: Verify release parity and MCP registry manifest
@@ -53,7 +55,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+      - name: Install and verify Blood toolchain (${{ env.BLOOD_VERSION }})
         run: bash scripts/ci-setup-blood.sh
 
       - name: Run l0 verification (arch-check, blood check --frozen, blood lint = 0 findings, parity, MCP docs)
@@ -69,7 +71,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+      - name: Install and verify Blood toolchain (${{ env.BLOOD_VERSION }})
         run: bash scripts/ci-setup-blood.sh
 
       - name: Run unified verification (l2 on pull requests)
@@ -80,7 +82,7 @@ jobs:
         if: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true) }}
         run: python3 -B scripts/verify-norma.py --tier l3 --json
 
-      - name: Run unified verification (l3 + full G01-G21 ultra-strict)
+      - name: Run unified verification (l3 + full G01-G25 ultra-strict)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true }}
         run: |
           echo "Host vCPUs: $(nproc)"

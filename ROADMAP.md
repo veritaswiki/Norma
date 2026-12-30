@@ -2,12 +2,13 @@
 
 [中文进度与验收记录](docs/development-plan.zh-CN.md) · [Source preview](docs/source-preview.md) · [Verification tiers](CONTRIBUTING.md#run-the-checks)
 
-## Where the project stands · 2026-12-29
+## Where the project stands · 2026-12-30
 
 **The workspace builds 2.0.0. The [published preview](docs/linux-preview.md) is 0.4.4.** They use different stores and MCP contracts. Keep the published checksums, registry and website tied to the downloadable bytes until a release is approved. Use a fresh data directory for v2. There is no automatic NMG1 conversion.
 
 | Workstream | What is working locally | Next acceptance step |
 | --- | --- | --- |
+| v2.2 integration | Store writes, queries and transfer logic have separate modules. G22–G25 exercise index churn, scoped retries, strict sync, bilingual recall, redaction and exports. | Run [independent L3 review](SECURITY.md#security-change-review-triggers) on the combined revision. |
 | Causal updates and storage | Two clients can reject a stale replacement, preserve an independent fork, restart and arbitrate all tips. The [process suite](scripts/test_client_consistency.py) also checks read-only and interrupted stores, pagination, scoped transfer and simultaneous two-way sync. | Independent review of persistence, locking, filesystem guards and MCP boundaries under [SECURITY.md](SECURITY.md). |
 | Linux candidate | Build a frozen Blood executable, zipapp and four-tool native MCPB. Check the same binary and dependencies in both. [Test the installer](docs/source-preview.md#test-a-local-linux-candidate) in disposable homes alongside the old preview. | Repeat on a separate release host. Retain the build record, signatures and exact archive digests. |
 | macOS Apple Silicon | Pinned compiler bootstrap, staging, deterministic UUID and ad hoc signing checks are in the [manual workflow](.github/workflows/release-preview.yml). | Run two clean native builds on a matching runner image. Test install, restart, failed upgrade, rollback and uninstall. Verify signing identity separately. |

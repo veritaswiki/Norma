@@ -57,6 +57,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+resolve_abs() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$PWD" "$1" ;;
+  esac
+}
+
+if [[ -n "$BINARY_PATH" ]]; then
+  BINARY_PATH="$(resolve_abs "$BINARY_PATH")"
+fi
+if [[ -n "$OUTPUT_PATH" ]]; then
+  OUTPUT_PATH="$(resolve_abs "$OUTPUT_PATH")"
+fi
+if [[ -n "$DEPS_PATH" ]]; then
+  DEPS_PATH="$(resolve_abs "$DEPS_PATH")"
+fi
+
 cd -P "$REPO_ROOT"
 
 if [[ -n "$BINARY_PATH" ]]; then
@@ -77,6 +94,7 @@ fi
 
 HOST_OS_ARCH="$(uname -sm)"
 BLOOD_BIN="${NORMA_BLOOD_BIN:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
+BLOOD_DB="${NORMA_BLOOD_DB:-/tmp/blood-db-pkg-macos}"
 TARGET_DIR="${NORMA_TARGET_DIR:-$PWD/target}"
 
 if [[ -z "$BINARY_PATH" && "$DRY_RUN" -eq 0 && "$HOST_OS_ARCH" != "Darwin arm64" ]]; then
@@ -89,7 +107,10 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   if [[ -n "$BINARY_PATH" ]]; then
     MODE="prebuilt-binary"
   fi
-  echo "mode=$MODE host='$HOST_OS_ARCH' blood_bin='$BLOOD_BIN' binary='${BINARY_PATH:-$TARGET_DIR/release/norma}' output='${OUTPUT_PATH:-auto}'"
+  VERSION=$(python3 -B -c 'from pathlib import Path; from scripts.package_preview import read_workspace_version; print(read_workspace_version(Path(".")))')
+  TOOLCHAIN=$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)".*/\1/p' workspace.blood)
+  [[ -n "$TOOLCHAIN" ]] || { echo "Missing Blood toolchain" >&2; exit 1; }
+  echo "mode=$MODE version='$VERSION' toolchain='v${TOOLCHAIN#v}' blood_db='$BLOOD_DB' host='$HOST_OS_ARCH' blood_bin='$BLOOD_BIN' binary='${BINARY_PATH:-$TARGET_DIR/release/norma}' output='${OUTPUT_PATH:-auto}'"
   exit 0
 fi
 
@@ -102,8 +123,8 @@ PACKAGER_ARGS=(
 if [[ -z "$BINARY_PATH" ]]; then
   mkdir -p "$TARGET_DIR/release"
   bash scripts/fetch-blood-deps.sh "$BLOOD_BIN"
-  "$BLOOD_BIN" check --frozen
-  "$BLOOD_BIN" build --frozen --release norma_cli.main -o "$TARGET_DIR/release/norma"
+  "$BLOOD_BIN" --db "$BLOOD_DB" check --frozen
+  "$BLOOD_BIN" --db "$BLOOD_DB" build --frozen --release norma_cli.main -o "$TARGET_DIR/release/norma"
   staging=$(mktemp -d)
   trap 'rm -rf -- "$staging"' EXIT
   BINARY_PATH="$staging/norma"

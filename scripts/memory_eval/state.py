@@ -171,7 +171,7 @@ def candidate(session, space, query, report):
     # The v2 prefix includes unrelated active facts. A decision uses only the
     # first ranked record, and only if its ID, slot and value are visible.
     hits = response['hits']
-    if not hits or (report and not hints['sufficient']):
+    if '[!INCOMPLETE]' in lines or not hits or (report and not hints['sufficient']):
         return 'unknown', [], diagnostic
     first = hits[0]
     for line in lines:

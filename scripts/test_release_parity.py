@@ -39,6 +39,7 @@ class ReleaseParityTests(unittest.TestCase):
             "packages/norma_eval/package.blood",
             "README.md",
             "README.zh-CN.md",
+            "ROADMAP.md",
             "docs/linux-preview.md",
             "docs/preview-release.md",
             "docs/clients.md",
@@ -130,7 +131,8 @@ class ReleaseParityTests(unittest.TestCase):
         for name in ("site/public/index.html", "packaging/mcp-registry/server.json"):
             path = tmp / name
             path.write_text(path.read_text().replace(metadata["mcpb_sha256"], digest))
-        self.assertTrue(MOD.check_repo(tmp, tmp)["ok"])
+        verified = MOD.check_repo(tmp, tmp)
+        self.assertTrue(verified["ok"], verified["errors"])
         bundle.write_bytes(b"modified bundle")
         errors = MOD.check_repo(tmp, tmp)["errors"]
         self.assertEqual(len(errors), 1)

@@ -95,11 +95,13 @@ class McpStdioClient:
     """Minimal line-delimited JSON-RPC 2.0 client over Norma v2 MCP stdio."""
 
     def __init__(
-        self, binary: str, data_dir: str, env: dict[str, str], timeout: float, *, read_only: bool = False
+        self, binary: str, data_dir: str, env: dict[str, str], timeout: float, *,
+        read_only: bool = False, strict_secrets: bool = False,
     ) -> None:
         self.binary = binary
         self.data_dir = data_dir
         self.read_only = read_only
+        self.strict_secrets = strict_secrets
         self.env = env
         self.timeout = timeout
         self.proc: subprocess.Popen[str] | None = None
@@ -110,6 +112,8 @@ class McpStdioClient:
         command = [self.binary, "--data-dir", self.data_dir, "mcp"]
         if self.read_only:
             command.append("--read-only")
+        if self.strict_secrets:
+            command.append("--strict-secrets")
         try:
             self.proc = subprocess.Popen(
                 command,

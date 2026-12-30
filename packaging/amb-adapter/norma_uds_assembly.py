@@ -24,6 +24,15 @@ except ImportError:
 
 
 def hit_atom_id(hit: dict[str, Any]) -> str | None:
+    slot = hit.get("slot")
+    if not isinstance(slot, str) or not slot:
+        claim = hit.get("claim")
+        if isinstance(claim, dict):
+            slot = claim.get("slot")
+    if isinstance(slot, str) and slot:
+        tail = slot.rsplit(".", 1)[-1]
+        if tail.startswith("amb_"):
+            return tail
     aid = hit.get("atom_id")
     if isinstance(aid, str) and aid:
         return aid

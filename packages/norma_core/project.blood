@@ -134,13 +134,12 @@ pub fn resolve_winning_scopes(entries: [SlotScopeEntry], target_scope: Scope) ->
 }
 
 pub fn scope_is_winner(winners: Map<str, Vec<Scope>>, slot: str, scope: Scope) -> bool {
+    if winners.is_empty() { return true }
     let .Some(ws) = winners.get_view_str(slot) else { return false }
     for s in ws { if s == scope { return true } }
     false
 }
 
-priv fn is_pinned_priority(c: Claim) -> bool { c.trust == .Axiom || match c.payload { .Rule { pin, .. } => pin, _ => false } }
-priv fn is_set_payload(p: Payload) -> bool { match p { .Fact { cardinality, .. } => cardinality == .Set, _ => false } }
 priv fn tc_str(s: str) -> TokenCounter { let c = TokenCounter.new(); c.extend_bytes(std.bytes.of_str(s)); c }
 priv fn tc_line(s: str) -> TokenCounter { TokenCounter.merge(tc_str(s), tc_str("\n")) }
 priv fn push_overflow(mut ov: Vec<str>, handle: str) { if ov.len() < 64u64 { ov.push(handle.clone()) } }
@@ -152,18 +151,7 @@ priv fn filter_and_sort_truths(truths: [Claim], target: Scope, winners: Map<str,
         if !is_set_payload(c.payload) && !scope_is_winner(winners, c.slot, c.scope) { continue }
         sorted_in.push(c.clone())
     }
-    sorted_in.sort_by { a, b =>
-        let pa = is_pinned_priority(a); let pb = is_pinned_priority(b)
-        if pa != pb { return if pa { .Less } else { .Greater } }
-        let sa = a.scope.specificity(); let sb = b.scope.specificity()
-        if sa != sb { return if sa > sb { .Less } else { .Greater } }
-        let sc = std.text.cmp(a.slot, b.slot)
-        if sc != .Equal { return sc }
-        let ta = effective_trust(a, corroborated_ids.contains_str(a.id))
-        let tb = effective_trust(b, corroborated_ids.contains_str(b.id))
-        if ta != tb { return if ta > tb { .Less } else { .Greater } }
-        std.text.cmp(a.id, b.id)
-    }
+    sorted_in.sort_by { a, b => cmp_truth_priority(a, b, corroborated_ids) }
     let picked: Vec<Claim> = []; let seen_single: Set<str> = Set.new()
     for c in move sorted_in {
         if is_set_payload(c.payload) { picked.push(move c) }
@@ -175,10 +163,13 @@ priv fn filter_and_sort_truths(truths: [Claim], target: Scope, winners: Map<str,
 pub fn compile_prefix(
     truths: [Claim], target_scope: Scope, budget_tokens: u32, shadowed: [SlotScopeEntry], corroborated_ids: Set<str>,
 ) -> CompiledPrefix {
-    let combined: Vec<SlotScopeEntry> = Vec.with_capacity(shadowed.len() + truths.len())
-    for e in shadowed { combined.push(e.clone()) }
-    for c in truths { if !is_set_payload(c.payload) { combined.push(SlotScopeEntry { slot: c.slot.clone(), scope: c.scope.clone(), kind: .Active }) } }
-    let winners = resolve_winning_scopes(combined.view_of(), target_scope)
+    let has_non_global = !shadowed.is_empty() || target_scope.specificity() > 0u8 || (for c in truths { if c.scope.specificity() > 0u8 { break true } } else { false })
+    let winners = if !has_non_global { Map.new() } else {
+        let combined: Vec<SlotScopeEntry> = Vec.with_capacity(shadowed.len() + truths.len())
+        for e in shadowed { combined.push(e.clone()) }
+        for c in truths { if !is_set_payload(c.payload) { combined.push(SlotScopeEntry { slot: c.slot.clone(), scope: c.scope.clone(), kind: .Active }) } }
+        resolve_winning_scopes(combined.view_of(), target_scope)
+    }
     let picked = filter_and_sort_truths(truths, target_scope, winners, corroborated_ids)
     let header_dummy = "=== NORM/2 prefix_hash=b3:0000000000000000 ===\n"
     let delta_open = "[SCOPED_DELTA]\n"; let delta_close = "[/SCOPED_DELTA]"
@@ -226,17 +217,29 @@ priv fn format_delta_line(d: FrontierDelta, reveal_contested: bool, corroborated
     }
 }
 
+priv fn has_non_global_input(input: ProjectInput) -> bool {
+    if !input.shadowed_slots.is_empty() || input.target_scope.specificity() > 0u8 { return true }
+    for c in input.truth_table { if c.scope.specificity() > 0u8 { return true } }
+    for n in input.contested { if n.tips.get_view(0u64) is .Some(t0) && t0.scope.specificity() > 0u8 { return true } }
+    for rc in input.ranked_delta { if rc.claim.scope.specificity() > 0u8 { return true } }
+    false
+}
+
 pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
     if input.budget_tokens < MIN_BUDGET_TOKENS || input.budget_tokens > MAX_BUDGET_TOKENS {
         fail CoreError.BudgetOutOfRange { tokens: input.budget_tokens }
     }
     let budget = input.budget_tokens
-    let all_entries: Vec<SlotScopeEntry> = Vec.with_capacity(input.shadowed_slots.len() + input.truth_table.len() + input.contested.len() + input.ranked_delta.len())
-    for e in input.shadowed_slots { all_entries.push(e.clone()) }
-    for c in input.truth_table { if !is_set_payload(c.payload) { all_entries.push(SlotScopeEntry { slot: c.slot.clone(), scope: c.scope.clone(), kind: .Active }) } }
-    for n in input.contested { if n.tips.get_view(0u64) is .Some(t0) { all_entries.push(SlotScopeEntry { slot: n.slot.clone(), scope: t0.scope.clone(), kind: .Contested }) } }
-    for rc in input.ranked_delta { if !is_set_payload(rc.claim.payload) { all_entries.push(SlotScopeEntry { slot: rc.claim.slot.clone(), scope: rc.claim.scope.clone(), kind: .Active }) } }
-    let winners = resolve_winning_scopes(all_entries.view_of(), input.target_scope)
+    let need_scope_lattice = has_non_global_input(input)
+    let all_entries: Vec<SlotScopeEntry> = if !need_scope_lattice { [] } else {
+        let ae: Vec<SlotScopeEntry> = Vec.with_capacity(input.shadowed_slots.len() + input.truth_table.len() + input.contested.len() + input.ranked_delta.len())
+        for e in input.shadowed_slots { ae.push(e.clone()) }
+        for c in input.truth_table { if !is_set_payload(c.payload) { ae.push(SlotScopeEntry { slot: c.slot.clone(), scope: c.scope.clone(), kind: .Active }) } }
+        for n in input.contested { if n.tips.get_view(0u64) is .Some(t0) { ae.push(SlotScopeEntry { slot: n.slot.clone(), scope: t0.scope.clone(), kind: .Contested }) } }
+        for rc in input.ranked_delta { if !is_set_payload(rc.claim.payload) { ae.push(SlotScopeEntry { slot: rc.claim.slot.clone(), scope: rc.claim.scope.clone(), kind: .Active }) } }
+        move ae
+    }
+    let winners = if !need_scope_lattice { Map.new() } else { resolve_winning_scopes(all_entries.view_of(), input.target_scope) }
     let cp = match input.precompiled_prefix {
         .Some(pre) => pre.clone()
         .None => compile_prefix(input.truth_table.view_of(), input.target_scope, budget, all_entries.view_of(), input.corroborated_ids)
@@ -256,10 +259,13 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
     let tc_nl = tc_str("\n"); let tc_do = tc_str(delta_open); let tc_dc = tc_str(delta_close)
     let tc_empty_delta = TokenCounter.merge(tc_do, tc_dc)
 
-    let prefix_unchanged = input.since_seq.is_some() || match input.known_prefix_hash { .Some(kh) => kh == prefix_hash || kh == short_hash, .None => false }
+    let kh_matched = match input.known_prefix_hash { .Some(kh) => kh == prefix_hash || kh == short_hash, .None => false }
+    let prefix_unchanged = input.since_seq.is_some() || kh_matched
     let emitted_prefix = if prefix_unchanged { "" } else { cp.prefix_block.clone() }
     let emitted_claim_ids: Vec<str> = []; let emitted_set: Set<str> = Set.new()
-    for id in cp.pref_ids { if emitted_set.insert(id.clone()) && !prefix_unchanged { emitted_claim_ids.push(id.clone()) } }
+    if !prefix_unchanged || kh_matched {
+        for id in cp.pref_ids { if emitted_set.insert(id.clone()) && !prefix_unchanged { emitted_claim_ids.push(id.clone()) } }
+    }
 
     let tc_before = tc_str(header_line); let before_bytes = header_line.len()
     if !emitted_prefix.is_empty() { tc_before = TokenCounter.merge(tc_before, TokenCounter.merge(cp.prefix_tc, tc_nl)); before_bytes += cp.prefix_bytes + 1u64 }

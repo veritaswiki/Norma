@@ -60,15 +60,43 @@ priv fn bm25f_term_score(total_docs: u64, df: u64, in_slot: bool, doc_terms: u32
     if sc < 300u64 { 300u64 } else { sc }
 }
 
+priv fn is_ascii_raw_tok_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == ':' || b == '.' || b == '/' || b == '@'
+}
+
+priv fn push_raw_query_tok(raw: str, mut out: Vec<str>, mut seen: Set<str>) {
+    let t = std.text.trim_matches(raw, "?!.,;:'\"()[]{}")
+    if !t.is_empty() && seen.insert(t.clone()) { out.push(move t) }
+}
+
 priv fn extract_query_tokens_raw(query: str, entities: [str]) -> Vec<str> {
     let out: Vec<str> = []; let seen: Set<str> = Set.new()
-    for w in std.text.split_whitespace(std.text.ascii_lower_str(query)) {
-        let t = std.text.trim_matches(w, "?!.,;:'\"()[]{}")
-        if !t.is_empty() && seen.insert(t.clone()) { out.push(t) }
+    let ql = std.text.ascii_lower_str(query)
+    let bs = std.bytes.of_str(ql); let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 0x80u8 {
+            if is_ascii_raw_tok_char(b) {
+                let lo = i
+                while i < bs.len() && bs[i] < 0x80u8 && is_ascii_raw_tok_char(bs[i]) { i += 1u64 }
+                push_raw_query_tok(ql[lo..i].clone(), mut out, mut seen)
+            } else { i += 1u64 }
+        } else {
+            let dec = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => { i += 1u64; continue } }
+            i += dec.len
+            if (dec.c >= 0x4E00u32 && dec.c <= 0x9FFFu32) || (dec.c >= 0x3400u32 && dec.c <= 0x4DBFu32) {
+                let lo = i - dec.len
+                while i < bs.len() && bs[i] >= 0x80u8 {
+                    let nd = try { std.bytes.decode_utf8_at(bs, i)? } catch { std.Malformed => break }
+                    if (nd.c >= 0x4E00u32 && nd.c <= 0x9FFFu32) || (nd.c >= 0x3400u32 && nd.c <= 0x4DBFu32) { i += nd.len } else { break }
+                }
+                push_raw_query_tok(ql[lo..i].clone(), mut out, mut seen)
+            }
+        }
     }
     for e in entities {
         let el = std.text.ascii_lower_str(std.text.trim(e))
-        if !el.is_empty() && seen.insert(el.clone()) { out.push(el) }
+        if !el.is_empty() && seen.insert(el.clone()) { out.push(move el) }
     }
     out
 }
@@ -113,7 +141,7 @@ priv fn score_contested_match(claims: [norma_core.Claim], ce: ContestedEntry, ql
         for a in claims[ti.to_u64()].anchors {
             if norma_core.anchor_path(a) is .Some(path) {
                 let pl = std.text.ascii_lower_str(path)
-                for tok in raw_toks { if tok == pl || std.text.ends_with(pl, tok) { return true } }
+                for tok in raw_toks { if tok == pl || (tok.len() >= 4u64 && std.text.ends_with(pl, tok)) { return true } }
             }
         }
     }
@@ -134,7 +162,7 @@ priv fn doc_eligible(d: DocEntry, c: norma_core.Claim, req: ProjectRequest) -> b
 priv fn slot_scope_wins(winners: Map<str, Vec<norma_core.Scope>>, slot: str, scope: norma_core.Scope) -> bool {
     match winners.get_view_str(slot) {
         .None => true
-        .Some(ws) => { for s in ws { if s == scope { return true } }; false }
+        .Some(ws) => for s in ws { if s == scope { break true } } else { false }
     }
 }
 
@@ -176,7 +204,7 @@ priv fn ordered_candidates(
         if doc_eligible(d, c, req) && doc_scope_ok(c, winners) { ids.push(did) }
     }
     if ids.len() > prefix_len {
-        ids.sort_by { a, b => cmp_doc_order(idx.docs.view_of(), claims, a, b) }
+        ids.sort_by { a, b => cmp_doc_order(idx, claims, a, b) }
         let end = cap
         if keep_pinned { while end < ids.len() && idx.docs[ids[end].to_u64()].is_pinned_rule { end += 1u64 } }
         if ids.len() > end { ids.truncate(end) }
@@ -214,14 +242,14 @@ priv fn compute_frontier_hash_for(idx: SpaceIndex, claims: [norma_core.Claim], t
 priv fn probe_symspell_terms(idx: SpaceIndex, q_terms: [str], raw_toks: [str], mut cands: bitmap.Roaring) -> Vec<str> {
     let matched: Vec<str> = []; let seen: Set<str> = Set.new()
     for qt in q_terms {
-        if qt.len() < 4u64 || qt.len() > 24u64 || idx.term_postings.get_view_str(qt) is .Some(_) { continue }
+        if qt.len() < 3u64 || qt.len() > 24u64 || idx.term_postings.get_view_str(qt) is .Some(_) { continue }
         // Avoid a second lossy transform on a short derived stem (failed -> fail -> mail).
-        if qt.len() == 4u64 {
+        if qt.len() <= 4u64 {
             let typed = for tok in raw_toks { if tok == qt { break true } } else { false }
-            if !typed { continue }
+            if !typed || norma_core.is_known_concept_key(qt) { continue }
         }
         let per_qt: u64 = 0u64; let hashes: Vec<u64> = [std.hash.xxh64(std.bytes.of_str(qt), 0u64)]
-        for dh in norma_core.delete1_hashes(qt) { hashes.push(dh) }
+        if qt.len() >= 4u64 { for dh in norma_core.delete1_hashes(qt) { hashes.push(dh) } }
         for h in hashes {
             if per_qt >= 6u64 { break }
             if idx.sym_vocab.get_view(h) is .Some(vs) {
@@ -241,6 +269,13 @@ priv fn probe_symspell_terms(idx: SpaceIndex, q_terms: [str], raw_toks: [str], m
     matched
 }
 
+priv fn docs_have_same_top_concepts(a: DocEntry, b: DocEntry) -> bool {
+    if a.top_concepts_len == 0u8 || a.top_concepts_len != b.top_concepts_len { return false }
+    let n = a.top_concepts_len.to_u64()
+    for i in 0u64..n { if a.top_concepts[i] != b.top_concepts[i] { return false } }
+    true
+}
+
 priv fn run_recall(
     req: ProjectRequest, claims: [norma_core.Claim], id_first: Map<u64, u64>, id_dups: Map<u64, Vec<u64>>,
     mut cs: CachedSpace, blobs: BlobCatalog, now_ms: i64,
@@ -249,7 +284,8 @@ priv fn run_recall(
     let avg_dl = if alive_docs == 0u64 { 10.0 } else { std.f64.max(4.0, cs.index.total_terms_sum.to_f64() / alive_docs.to_f64()) }
     let lim = if req.limit == 0u64 { 12u64 } else { req.limit }
     let has_query = !std.text.trim_view(req.query).is_empty() || !req.active_entities.is_empty()
-    let ql = std.text.ascii_lower_str(req.query); let raw_toks = extract_query_tokens_raw(req.query, req.active_entities.view_of())
+    let ql = std.text.ascii_lower_str(std.text.trim(req.query))
+    let raw_toks = extract_query_tokens_raw(req.query, req.active_entities.view_of())
     let combined_q = req.query.clone(); for e in req.active_entities { combined_q.push(" "); combined_q.push(e) }
     let qa = if has_query { norma_core.analyze_query(combined_q) } else { norma_core.TextAnalysis { terms: [], concepts: [], trigrams: [] } }
     let weak = norma_core.weak_query_concepts(qa)
@@ -267,7 +303,8 @@ priv fn run_recall(
             cs.frontier_hash_cache.insert(scope_key.clone(), fh.clone()); fh
         }
     }
-    let pkey = "$scope_key|${req.max_tokens}|${req.include_tentative}|${if req.include_tentative { req.session } else { "" }}"
+    let sess_part = if req.include_tentative { req.session } else { "" }
+    let pkey = "${scope_key.len()}:$scope_key|${req.max_tokens}|${req.include_tentative}|${sess_part.len()}:$sess_part"
     let precompiled: norma_core.CompiledPrefix = match cs.prefix_cache.get_cloned_str(pkey) {
         .Some(cp) => cp
         .None => {
@@ -304,16 +341,19 @@ priv fn run_recall(
         }
     } else {
         let cands = bitmap.Roaring.new(); let pfx_hits = bitmap.Roaring.new(); let broad_keys: Vec<str> = []; let has_unknown_tok = false
+        let prefix_terms: Set<str> = Set.new()
         for tok in raw_toks {
             let matched_tok = false
             if cs.index.entity_postings.get_view_str(tok) is .Some(p) { matched_tok = true; if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { broad_keys.push(tok.clone()) } }
             if cs.index.anchor_postings.get_view_str(tok) is .Some(p) { matched_tok = true; if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } }
+            if cs.index.evidence_postings.get_view_str(tok) is .Some(p) { matched_tok = true; if posting_len(p) <= 256u64 { posting_union_into(p, mut cands) } }
             if tok.len() >= 3u64 {
                 cs.index.slot_trie.for_each_prefix(std.bytes.of_str(tok), { _k, p =>
                     matched_tok = true
+                    let _ = prefix_terms.insert(tok.clone())
                     if p is .Many(r) && r.len() > 64u64 {
                         let ids = r.to_vec()
-                        ids.sort_by { a, b => cmp_doc_order(cs.index.docs.view_of(), claims, a, b) }
+                        ids.sort_by { a, b => cmp_doc_order(cs.index, claims, a, b) }
                         for i in 0u64..64u64 { let _ = cands.insert(ids[i]); let _ = pfx_hits.insert(ids[i]) }
                     } else {
                         posting_union_into(p, mut cands); posting_union_into(p, mut pfx_hits)
@@ -324,12 +364,14 @@ priv fn run_recall(
         }
         for qt in q_terms {
             if cs.index.term_postings.get_view_str(qt) is .Some(p) { if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { broad_keys.push(qt.clone()) } }
-            else if qt.len() >= 4u64 { has_unknown_tok = true }
+            // A slot prefix already has a deterministic posting cap. Fuzzy
+            // fallback is only needed for genuinely unknown query terms.
+            else if qt.len() >= 3u64 && !prefix_terms.contains_str(qt) { has_unknown_tok = true }
         }
-        let fuzzy_terms = if has_unknown_tok && cands.len() < lim { probe_symspell_terms(cs.index, q_terms.view_of(), raw_toks.view_of(), mut cands) } else { [] }
+        let fuzzy_terms = if has_unknown_tok { probe_symspell_terms(cs.index, q_terms.view_of(), raw_toks.view_of(), mut cands) } else { [] }
         for qc in q_concepts { if cs.index.concept_postings.get_view(qc) is .Some(p) && posting_len(p) <= 1024u64 { posting_union_into(p, mut cands) } }
         let tri_cnt: Map<u32, u32> = Map.new(); let min_tri = if q_tris.len() <= 2u64 { 1u32 } else { 2u32 }
-        if cands.is_empty() || (has_unknown_tok && cands.len() < lim && fuzzy_terms.is_empty()) {
+        if cands.is_empty() || (has_unknown_tok && fuzzy_terms.is_empty() && cands.len() < lim * 4u64) {
             for qg in q_tris {
                 if cs.index.trigram_postings.get_view(qg) is .Some(p) && posting_len(p) <= 2048u64 {
                     match p {
@@ -358,7 +400,7 @@ priv fn run_recall(
         let date_ms = detect_query_date_ms(raw_toks.view_of()); let recency = has_recency_cue(ql)
         let base_map: Map<u32, ScoredDoc> = Map.new(); let seeds: Vec<(u32, u64)> = []
         let cand_ids = cands.to_vec(); total_cands = cand_ids.len()
-        if req.explain { cand_ids.sort_by { a, b => cmp_doc_order(cs.index.docs.view_of(), claims, a, b) } }
+        if req.explain { cand_ids.sort_by { a, b => cmp_doc_order(cs.index, claims, a, b) } }
         for did in cand_ids {
             if did.to_u64() >= cs.index.docs.len() { continue }
             let d = cs.index.docs[did.to_u64()]; if !d.alive { continue }
@@ -370,19 +412,25 @@ priv fn run_recall(
                 }
                 continue
             }
-            let slot_lower = std.text.ascii_lower_str(c.slot); let (subj_lower, key_lower) = split_slot_parts(slot_lower)
-            let chans: Vec<str> = []; let s1: u64 = 0u64; let exact_h = ql == slot_lower; let slot_h = false; let ent_h = false
+            let sp = lower_slot_parts(c.slot)
+            let chans: Vec<str> = []; let s1: u64 = 0u64; let exact_h = ql == sp.slot_lower; let slot_h = false; let ent_h = false; let ev_h = false
             for tok in raw_toks {
-                if tok == slot_lower { exact_h = true }
-                if tok == subj_lower || (!key_lower.is_empty() && tok == key_lower) { slot_h = true }
+                if tok == sp.slot_lower { exact_h = true }
+                if tok == sp.subj_lower || (!sp.key_lower.is_empty() && tok == sp.key_lower) { slot_h = true }
                 if tok.len() >= 4u64 && (std.text.contains(tok, "-") || std.text.contains(tok, ":") || std.text.contains(tok, "_")) {
                     if cs.index.entity_postings.get_view_str(tok) is .Some(ep) && posting_contains(ep, did) { ent_h = true }
+                }
+                if tok.len() >= 4u64 && cs.index.evidence_postings.get_view_str(tok) is .Some(evp) && posting_contains(evp, did) && posting_len(evp) <= 256u64 {
+                    ev_h = true
                 }
             }
             for ae in req.active_entities {
                 let ael = std.text.ascii_lower_str(std.text.trim(ae))
-                if ael == slot_lower { exact_h = true }
+                if ael == sp.slot_lower { exact_h = true }
                 if cs.index.entity_postings.get_view_str(ael) is .Some(ep) && posting_contains(ep, did) { ent_h = true }
+                if ael.len() >= 4u64 && cs.index.evidence_postings.get_view_str(ael) is .Some(evp) && posting_contains(evp, did) && posting_len(evp) <= 256u64 {
+                    ev_h = true
+                }
             }
             if exact_h { s1 += 12_000u64; chans.push("exact") }
             if slot_h { s1 += 4_500u64; chans.push("slot") }
@@ -392,7 +440,7 @@ priv fn run_recall(
             for qt in q_terms {
                 if cs.index.term_postings.get_view_str(qt) is .Some(tp) && posting_contains(tp, did) {
                     t_hits += 1u64
-                    s2_lex += bm25f_term_score(alive_docs, posting_len(tp), term_in_slot_or_triggers(c, slot_lower, qt), d.term_count, avg_dl)
+                    s2_lex += bm25f_term_score(alive_docs, posting_len(tp), term_in_slot_or_triggers(c, sp, qt), d.term_count, avg_dl)
                 }
             }
             if t_hits > 0u64 { if t_hits >= 2u64 && !q_terms.is_empty() { s2_lex += (t_hits * 1_600u64) / q_terms.len() }; chans.push("surface") }
@@ -400,7 +448,7 @@ priv fn run_recall(
             for ft in fuzzy_terms {
                 if cs.index.term_postings.get_view_str(ft) is .Some(tp) && posting_contains(tp, did) {
                     f_hits += 1u64
-                    s2_fuz += (bm25f_term_score(alive_docs, posting_len(tp), term_in_slot_or_triggers(c, slot_lower, ft), d.term_count, avg_dl) * 85u64) / 100u64
+                    s2_fuz += (bm25f_term_score(alive_docs, posting_len(tp), term_in_slot_or_triggers(c, sp, ft), d.term_count, avg_dl) * 85u64) / 100u64
                 }
             }
             if f_hits > 0u64 { chans.push("fuzzy") }
@@ -425,7 +473,8 @@ priv fn run_recall(
                 let prec = (c_hits * 2_000u64) / (if d.concept_count == 0u32 { 1u64 } else { d.concept_count.to_u64() })
                 s3 += if c_hits >= 2u64 || q_concepts.len() == 1u64 { cov + prec } else { cov / 2u64 }; chans.push("concept")
             }
-            let s4: u64 = if claim_matches_anchor(c, raw_toks.view_of()) { chans.push("anchor"); 4_000u64 } else { 0u64 }
+            let s4: u64 = (if claim_matches_anchor(c, raw_toks.view_of()) { chans.push("anchor"); 4_000u64 } else { 0u64 })
+                + (if ev_h { chans.push("evidence"); 3_000u64 } else { 0u64 })
             let base = s1 + s2_lex + s2_fuz + s2_tri + s3 + s4
             if base == 0u64 || (chans.len() == 1u64 && chans[0] == "trigram" && s2_tri < 600u64) { continue }
             let guard_rel = s1 > 0u64 || s4 > 0u64 || t_hits >= 2u64 || c_hits >= 2u64 || (t_hits == 1u64 && q_terms.len() <= 2u64) || (c_hits == 1u64 && q_concepts.len() <= 1u64) || base >= 3_500u64
@@ -441,7 +490,7 @@ priv fn run_recall(
             if s1 + s2_lex + s2_fuz + s3 + s4 >= 1_200u64 { seeds.push((did, total)) }
             base_map.insert(did, ScoredDoc { doc_id: did, score_milli: total, channels: move chans, trust_r: tr, created_ms: c.created_ms, claim_id: c.id.clone(), exact_or_slot: exact_h || slot_h })
         }
-        seeds.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { cmp_doc_order(cs.index.docs.view_of(), claims, a.0, b.0) } }
+        seeds.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { cmp_doc_order(cs.index, claims, a.0, b.0) } }
         let top_seeds: Vec<(u32, u64)> = []; let scap = if seeds.len() < 12u64 { seeds.len() } else { 12u64 }
         for i in 0u64..scap { top_seeds.push(seeds[i]) }
         if !top_seeds.is_empty() {
@@ -469,10 +518,16 @@ priv fn run_recall(
     let selected: Vec<ScoredDoc> = []; let deferred: Vec<ScoredDoc> = []; let tmpl_counts: Map<str, u64> = Map.new()
     for sd in move scored {
         if selected.len() < lim {
-            let c = claims[cs.index.docs[sd.doc_id.to_u64()].claim_idx.to_u64()]
+            let d = cs.index.docs[sd.doc_id.to_u64()]
+            let c = claims[d.claim_idx.to_u64()]
             let tmpl = normalize_slot_template(std.text.ascii_lower_str(c.slot))
             let cnt = match tmpl_counts.get_view_str(tmpl) { .Some(v) => v, .None => 0u64 }
-            if sd.exact_or_slot || cnt < 2u64 { tmpl_counts.insert(tmpl.clone(), cnt + 1u64); selected.push(move sd) } else { deferred.push(move sd) }
+            let concept_clone = cnt >= 1u64 && selected.len() >= 2u64 && (for prev in selected {
+                if docs_have_same_top_concepts(d, cs.index.docs[prev.doc_id.to_u64()]) { break true }
+            } else { false })
+            if sd.exact_or_slot || (cnt < 2u64 && !concept_clone) {
+                tmpl_counts.insert(tmpl.clone(), cnt + 1u64); selected.push(move sd)
+            } else { deferred.push(move sd) }
         } else { deferred.push(move sd) }
     }
     let di_idx: u64 = 0u64

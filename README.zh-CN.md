@@ -13,15 +13,15 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 
 **[源码预览版](docs/source-preview.md)**：请在可信的单用户机器上使用临时目录与合成数据试用。导入数据前请阅读[安全与隐私说明](SECURITY.md)。
 
-## 源码预览进展 · 2026 年 12 月 29 日
+## 源码预览进展 · 2026 年 12 月 30 日
 
-[v2.1 工程增强提交](https://github.com/veritaswiki/Norma/commit/693dbd9c0e5ddc4beaf8e870fcb9aecb74f297b5) 更新了基于 Blood 的 v2 源码预览（工作区版本 `2.0.0`），并非新的正式发布版本。
+**v2.2 是工程里程碑，工作区版本仍为 `2.0.0`。** 本轮把[检索与多客户端一致性改动](https://github.com/veritaswiki/Norma/commit/cb8c213586d66d88e99e65ebdd51c5c372961728)与 [v2.2 存储、MCP 和评测改动](https://github.com/veritaswiki/Norma/commit/0253aad03eb8d4da2f1b048b7bf42b53d0ac0cf2)合到同一份源码中。
 
-- **增量索引与投影：** 增量维护索引、差量上下文、历史时间点回放与活跃锚点缓存。
-- **存储与并发：** 分块 v3 快照、并发只读访问、含 Blob 的 CRDT 同步与损坏时拒绝开启。
-- **原生 MCP：** 四个扁平 Schema 工具完成声明、投影、溯源和检查，默认读取路径保持本地化且无需模型。
+- 记录可按因果关系替换。多客户端同时更新时，先检测过期写入，再保留需要人工仲裁的独立分叉。
+- 索引支持增量更新和历史回放。只读进程可以与写入进程共享私有库，离线同步会先检查引用的附件。
+- 四个本地 MCP 工具支持写入、投影、溯源和检查。内联附件经脱敏检查后再生成摘要。
 
-**发布状态：** 目前仅为源码预览。下方 21/21 本地门禁与 720 次模拟崩溃恢复校验为项目报告结果；[干净环境 GitHub Actions](https://github.com/veritaswiki/Norma/actions/runs/52507852019) 在锁定依赖校验阶段停止，尚未执行后续测试，未独立复现这些结果。历史 Rust 基准和已发布的 v0.4.4 二进制包不代表 v2。请使用新建临时库；旧版存储格式不能直接迁移。
+[此前的主线 CI](https://github.com/veritaswiki/Norma/actions/runs/52686649304) 在冻结校验时缺少依赖记录。当前构建先校验工具链并获取锁定依赖。下方数字来自本地合成测试，历史 Rust 成绩单独列出。
 
 **版本边界**　下方下载链接指向已发布的 0.4.4，使用七个工具和 NMG1 存储。本文的 CLI、四工具 MCP 和评测对应 2.0.0 源码。请使用新目录，旧库的处理方法见[兼容性说明](docs/source-preview.md#compatibility-limits)。
 
@@ -41,7 +41,7 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 
 ## 命令行示例
 
-从源码构建 Norma 2.0.0 需要 Git、Blood `0.0.26`、Clang 16+、Bash 和 `jq`。首次构建需要联网获取锁定依赖。
+从源码构建 Norma 2.0.0 需要 Git、Blood `0.0.26`、Clang 16+、Python 3.11+、Bash 和 `jq`。首次构建需要联网获取锁定依赖。
 
 ```bash
 git clone https://github.com/veritaswiki/Norma.git
@@ -79,23 +79,25 @@ blood build --frozen --release norma_cli.main -o target/release/norma
 
 三次投影依次显示 `9090`、隐藏分支值的 `!CONFLICT … ARBITRATION_REQUIRED`、`9443`。这里的 `9443` 是示例中已核实的结果。真实冲突要先核实，再把所有当前分支 ID 传给 `--causes`。收到 `stale resurrection blocked` 时，重新投影并核对最新值与 `head_seq`。见[两个客户端交错写入与重启](docs/mcp.md#two-clients-and-a-restart)。
 
-其他原生 v2 命令：`norma deref <id> --provenance --json`、`norma inspect --doctor --json`、`norma project --since-seq <seq>`（因果增量投影）、`norma project --as-of-ms <ms|ISO>`（历史时间点回放）、`norma admin sync <dir-or.jsonl>`（含 Blob 的多智能体 CRDT 收敛）、`norma admin compact`、`norma admin export --format jsonl|backup|markdown --out <path>`，以及 `./scripts/package-linux.sh`（确定性 Linux `.pyz` 与 `.mcpb` 打包）。
+其他原生 v2 命令：`norma deref <id> --provenance --json`、`norma inspect --doctor --json`、`norma project --since-seq <seq>`（因果增量投影）、`norma project --as-of-ms <ms|ISO>`（历史时间点回放）、`norma admin sync <dir-or.jsonl>`（含 Blob 的多智能体 CRDT 收敛）、`norma admin compact`、`norma admin export --format jsonl|markdown --out <path|->`、`norma admin export --format backup --out <directory>`、`norma admin bench`（默认在临时目录运行不污染生产库），以及 `./scripts/package-linux.sh`（确定性 Linux `.pyz` 与 `.mcpb` 打包）。
 
 ## 接入 MCP
 
-在本地 stdio MCP 客户端中将命令指向 `target/release/norma`，参数设为 `["--data-dir", "/abs/path/to/store", "mcp"]`（支持 `lazy_lock` 多客户端共存、`--read-only` / `chmod 0500` 只读库以及 `--workspace-dir` 锚点边界限制）。Norma v2 仅暴露 **4 个带字段说明与枚举的扁平 Schema 原生工具**：`mem_claim`、`mem_project`、`mem_deref`、`mem_inspect`。详见[可运行 Python 示例](docs/mcp.md)。
+在本地 stdio MCP 客户端中将命令指向 `target/release/norma`，参数设为 `["--data-dir", "/abs/path/to/store", "mcp"]`（支持 32 项 JSON-RPC 2.0 批处理、`lazy_lock` 多客户端共存、`--read-only` / `chmod 0500` 只读库、`--durability normal|full|bulk` 以及 `--workspace-dir` 锚点边界限制）。Norma v2 仅暴露 **4 个带字段说明与枚举的扁平 Schema 原生工具**：`mem_claim`、`mem_project`、`mem_deref`、`mem_inspect`。详见[可运行 Python 示例](docs/mcp.md)。
 
 ## 架构
+
+![Norma v2 纯 Blood 因果 Merkle-DAG 流水线](docs/architecture.svg)
 
 Norma v2 收敛为 **5 个 Blood 包**，能力边界由编译器强制校验（`0` `unsafe`、`0` FFI）：
 
 | 包 | 编译器能力 `caps` | 职责 |
 | --- | --- | --- |
-| `packages/norma_core` | `[]` | 纯函数因果 Merkle-DAG（`fold_space`、`as_of_ms` 时间回放、`Anc_E0` 反洗白、CRDT `merge_claim_logs`）、按需编译 28 类脱敏器、中英概念同义集与 SymSpell/三元组、`RegionDigest` 区间锚点、作用域格遮蔽与 KV 缓存/增量 `NORM/2` 投影器。 |
-| `packages/norma_store` | `[.Fs, .Clock]` | 线性类型 `Store`、`ReadOnlyFs` / `FaultFs`、3 文件持久化（`norma.log`、分块 zstd v3 `norma.snap`、`norma.blobs`）、`lazy_lock` + 顺序锁并发读、O(1) 增量索引、stat 缓存锚点与 BM25F/加权图/模糊/MMR 召回。 |
-| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | 有界 256 KiB NDJSON stdio 循环（防 `SIGPIPE`）、进出口防火墙、紧凑结构化线协议编码（最高 16K 令牌始终合法 JSON）与 4 个扁平 Schema MCP 工具。 |
-| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 个正交子命令（`claim`、`project`、`deref`、`inspect`、`admin`）+ `mcp`，全部只读路径由 `ReadOnlyFs` 封装并支持子命令级 `--help`。 |
-| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | 真值衰减与 CRDT 基准、G01–G21 对抗与效能门禁、`std.Tape` 属性测试、`SimFs` `sim_fs_cut_sweep()` 断电崩溃扫描。 |
+| `packages/norma_core` | `[]` | 纯函数因果 Merkle-DAG（`fold_space`、`as_of_ms` 时间回放、`Anc_E0` 反洗白、无偏 CRDT `merge_claim_logs`）、按需编译 28 类脱敏器（含跨字段 `redact_claim_payload` 防分裂密钥防火墙）、199 组中英概念同义词与 SymSpell/三元组、`RegionDigest` 区间锚点、作用域格遮蔽与 KV 缓存/增量 `NORM/2` 投影器。 |
+| `packages/norma_store` | `[.Fs, .Clock]` | 线性类型 `Store`、`ReadOnlyFs` / `FaultFs` / `MutationCountFs`、3 文件持久化（`norma.log`、分块 zstd v3 `norma.snap`、`norma.blobs`）、按事务获取写锁与共享读锁、支持倒排清理和有序归并的增量索引、stat 缓存锚点与 BM25F/加权图/模糊/概念感知 MMR 召回。 |
+| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | 有界 256 KiB NDJSON stdio 循环（防 `SIGPIPE`，支持 32 项 JSON-RPC 2.0 批处理）、进出口密钥防火墙、扁平 Draft 2020-12 Schema 净化器、JSON 工具负载上限（投影 32 KiB，其余工具 16 KiB）与 4 个原生 MCP 工具。 |
+| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 个正交子命令（`claim`、`project`、`deref`、`inspect`、`admin`）+ `mcp`，全部只读路径与 `mcp --read-only` 均由 `ReadOnlyFs` 封装并支持子命令级 `--help`。 |
+| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | 真值衰减与 CRDT 基准、G01–G25 对抗与效能门禁（`gates_core.blood`、`gates_strict.blood`）、`std.Tape` 属性测试、`SimFs` `sim_fs_cut_sweep()` 断电崩溃扫描。 |
 
 ## 复现实测结果
 
@@ -119,12 +121,13 @@ blood build --frozen --release norma_eval.main -o target/release/norma-eval
 
 | 检查 | 结果 |
 | --- | --- |
-| 真实 CLI 和 stdio MCP 进程 | 21 项通过，覆盖并发更新、仲裁、只读、重启、旧格式拒开、分段读取和离线同步 |
+| 真实 CLI 和 stdio MCP 进程 | 26 项通过，覆盖并发更新、仲裁、只读、重启、旧格式拒开、分段读取和离线同步 |
+| 客户端协议 | 4 个 v2 工具均通过 Codex 调用与重启读回测试。AMB 适配器通过 11 项测试 |
 | 记忆价值回归 | 精确、锚点、英文改写、中文跨语言各 12/12，硬性检查 6/6 |
 | [跨领域检索](docs/domain-recall.md) | 48/48 首条命中且上下文可见，无答案查询 0/16 误召回，预算 256 token |
 | [状态回放](docs/domain-recall.md) | 两种投影模式各 360/360，重启后排名和正文一致。另测 40 条改写，38 条排第一，40 条进入前五 |
 | Truth-Decay 和 CRDT | 500 次更新后无过期命中，20 组分叉与合并通过 |
-| G01–G21 与模拟断电 | 21/21 通过，22 条 I/O 边界，共 720 次恢复校验 |
+| G01–G25 与模拟断电 | 25/25 通过，22 条 I/O 边界，共 720 次恢复校验 |
 | [Linux 本地候选包](docs/source-preview.md#test-a-local-linux-candidate) | 同工具链独立重建，核对 `.pyz` 和 `.mcpb` 的程序与依赖清单 |
 
 ### 历史基线 · v0.4.3 固定条件评测（Rust 基线对比 BM25）

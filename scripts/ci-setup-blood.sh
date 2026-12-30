@@ -26,7 +26,7 @@ esac
 download "$archive"
 (cd "$dir" && printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 -c - && tar -xzf "$archive")
 export BLOOD_TOOLCHAIN=local
-"$dir/blood" --version | grep -F "blood $version "
+bash scripts/verify-blood-compiler.sh "$dir/blood" "$version"
 echo "$dir" >> "$GITHUB_PATH"
 echo "BLOOD_TOOLCHAIN=local" >> "$GITHUB_ENV"
 bash scripts/fetch-blood-deps.sh "$dir/blood"

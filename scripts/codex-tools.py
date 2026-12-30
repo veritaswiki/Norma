@@ -9,10 +9,10 @@ V2 = NAME == 'norma-preview-v2'
 V2_TOOLS = {'mem_claim', 'mem_project', 'mem_deref', 'mem_inspect'}
 
 
-def call(request_id, method, **params):
+def call(proc, request_id, method, **params):
     message = dict(id=request_id, method=method, params=params)
-    print(json.dumps(message), file=server.stdin, flush=True)
-    for line in server.stdout:
+    print(json.dumps(message), file=proc.stdin, flush=True)
+    for line in proc.stdout:
         reply = json.loads(line)
         if reply.get('id') == request_id:
             if 'error' in reply:
@@ -21,41 +21,7 @@ def call(request_id, method, **params):
     raise SystemExit(f'Codex stopped during {method}')
 
 
-def invoke(i, name, **args):
-    if name != 'mem_feedback':
-        args.setdefault('space' if V2 else 'space_id', 'default')
-    result = call(i, 'mcpServer/tool/call', threadId=thread_id, server=NAME,
-                  tool=name, arguments=args)
-    if result.get('isError'):
-        raise SystemExit(f'{name} failed')
-    return json.loads(result['content'][0]['text'])
-
-
-def exercise_legacy_tools():
-    """Run only in the fresh, disposable profile created by test-preview.sh."""
-    blob = invoke(4, 'mem_blob_put', kind='log', hint='build', content='synthetic check passed')
-    blob_id = blob['blob_id']
-    atom = invoke(5, 'mem_assert', kind='state', subject='svc:codex', slot='port', value='8222',
-                  witness_kind='test_pass', blob_ids=[blob_id])['atom']
-    atom_id = atom['atom_id']
-    frame = invoke(6, 'mem_compile', query='svc:codex port', max_tokens=256)
-    if 'svc:codex.port = "8222"' not in frame['full_text']:
-        raise SystemExit('Missing test value in Codex context')
-    read = invoke(7, 'mem_deref', atom_ids=[atom_id], blob_ids=[blob_id])
-    if read['atoms'][0]['atom_id'] != atom_id or read['blobs'][0]['text_utf8'] != 'synthetic check passed':
-        raise SystemExit('Unexpected dereference result')
-    updated = invoke(8, 'mem_transition', atom_id=atom_id, expected_rev=atom['revision'],
-                     action='promote', target_tier='e3_axiom', witness_kind='principal_directive')
-    if updated['atom']['tier'] != 'e3_axiom':
-        raise SystemExit('Missing tier promotion')
-    feedback = invoke(9, 'mem_feedback', frame_id=frame['frame_id'], cited_atoms=[atom_id],
-                      verdict='verified_success')
-    if not feedback['cited_updated'] or invoke(10, 'mem_status')['total_atoms'] < 1:
-        raise SystemExit('Missing feedback or status')
-    print('All seven registered Norma tools passed')
-
-
-def exercise_v2_tools():
+def exercise_v2_tools(invoke):
     first = invoke(4, 'mem_claim', slot='svc:codex.port', value='8111', evidence='demo:8111')['claim']
     update = invoke(5, 'mem_claim', slot='svc:codex.port', value='8222', evidence='demo:8222',
                     causes=[first['id']])
@@ -67,35 +33,66 @@ def exercise_v2_tools():
     read = invoke(7, 'mem_deref', ids=[update['claim']['id']], include_provenance=True)
     if [c['id'] for c in read['provenance']] != [first['id']]:
         raise SystemExit('Missing previous port in provenance')
-    status = invoke(8, 'mem_inspect', include_doctor=True)
-    if status['counts']['active'] != 1 or not status['doctor']['healthy']:
+    blob = invoke(8, 'mem_claim', slot='doc:codex.build', kind='blob', blob_kind='log',
+                  hint='build', blob_data='synthetic check passed')['claim']
+    blob_id, = blob['blobs']
+    read = invoke(9, 'mem_deref', ids=[blob['id'], blob_id])
+    if read['claims'][0]['id'] != blob['id'] or read['blobs'][0]['text_utf8'] != 'synthetic check passed':
+        raise SystemExit('Unexpected blob dereference result')
+    status = invoke(10, 'mem_inspect', include_doctor=True)
+    if status['counts']['active'] != 2 or not status['doctor']['healthy']:
         raise SystemExit('Unexpected active count or unhealthy test store')
     print('All four registered Norma v2 tools passed')
 
 
-with subprocess.Popen(['codex', 'app-server'], text=True, stdin=subprocess.PIPE,
-                      stdout=subprocess.PIPE) as server:
-    call(1, 'initialize', clientInfo=dict(name='demo', version='1'),
-         capabilities=dict(experimentalApi=True))
-    print('{"method":"initialized"}', file=server.stdin, flush=True)
-    entries = call(2, 'mcpServerStatus/list')['data']
-    tools = next((s['tools'] for s in entries if s['name'] == NAME), {})
-    if (V2 and set(tools) != V2_TOOLS) or (not V2 and not {'mem_assert', 'mem_compile'} <= set(tools)):
-        raise SystemExit(f'Unexpected tools for {NAME} in Codex')
-    print('Codex  | ', NAME, ' |', len(tools), 'tools  |', ', '.join(sorted(tools)))
-    if sys.argv[1:] == ['--all-tools-test']:
-        thread_id = call(3, 'thread/start', ephemeral=True)['thread']['id']
+def main():
+    if NAME not in ('norma-preview', 'norma-preview-v2'):
+        raise SystemExit('Unsupported preview registration')
+    if not V2:
+        import codex_legacy
+    with subprocess.Popen(['codex', 'app-server'], text=True, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as proc:
+        call(proc, 1, 'initialize', clientInfo=dict(name='demo', version='1'),
+             capabilities=dict(experimentalApi=True))
+        print('{"method":"initialized"}', file=proc.stdin, flush=True)
+        entries = call(proc, 2, 'mcpServerStatus/list')['data']
+        tools = next((s['tools'] for s in entries if s['name'] == NAME), {})
+        if set(tools) != (V2_TOOLS if V2 else codex_legacy.LEGACY_TOOLS):
+            raise SystemExit(f'Unexpected tools for {NAME} in Codex')
+        print('Codex  | ', NAME, ' |', len(tools), 'tools  |', ', '.join(sorted(tools)))
+        if not sys.argv[1:]:
+            return
+        if len(sys.argv) != 2 or sys.argv[1] not in ('--all-tools-test', '--write-test', '--read-test'):
+            raise SystemExit('Unsupported preview check')
+        thread_id = call(proc, 3, 'thread/start', ephemeral=True)['thread']['id']
+
+        def invoke(i, name, **args):
+            if V2:
+                args.setdefault('space', 'default')
+            else:
+                args = codex_legacy.legacy_args(name, args)
+            result = call(proc, i, 'mcpServer/tool/call', threadId=thread_id, server=NAME,
+                          tool=name, arguments=args)
+            if result.get('isError'):
+                raise SystemExit(f'{name} failed')
+            return json.loads(result['content'][0]['text'])
+
+        if sys.argv[1] == '--all-tools-test':
+            if V2:
+                exercise_v2_tools(invoke)
+            else:
+                codex_legacy.exercise_legacy_tools(invoke)
+            return
+        write = sys.argv[1] == '--write-test'
         if V2:
-            exercise_v2_tools()
+            if write:
+                invoke(4, 'mem_claim', slot='svc:codex.port', value='8222', evidence='demo:8222')
+            text = invoke(5, 'mem_project', query='svc:codex port', max_tokens=256)['full_text']
         else:
-            exercise_legacy_tools()
-    elif sys.argv[1:] in (['--write-test'], ['--read-test']):
-        thread_id = call(3, 'thread/start', ephemeral=True)['thread']['id']
-        if V2 and sys.argv[1] == '--write-test':
-            invoke(4, 'mem_claim', slot='svc:codex.port', value='8222', evidence='demo:8222')
-        elif sys.argv[1] == '--write-test':
-            invoke(4, 'mem_assert', kind='state', subject='svc:codex', slot='port', value='8222',
-                   witness_kind='tool_receipt', evidence_ref='demo:8222')
-        text = invoke(5, 'mem_project' if V2 else 'mem_compile', query='svc:codex port', max_tokens=256)['full_text']
+            text = codex_legacy.check_legacy_port(invoke, write)
         if 'svc:codex.port = "8222"' not in text:
             raise SystemExit('Missing test value in Codex context')
+
+
+if __name__ == '__main__':
+    main()

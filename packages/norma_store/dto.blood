@@ -1,0 +1,80 @@
+namespace norma_store
+
+@derive(Eq, Show)
+pub struct ClaimRequest {
+    pub space: str = "default", pub scope: norma_core.Scope = norma_core.Scope.global(), pub slot: str, pub payload: norma_core.Payload,
+    pub trust: norma_core.Trust = .Verified, pub session: str = "default", pub evidence: str = "", pub causes: Vec<str> = [],
+    pub read_cut_seq: Option<u64> = .None, pub anchors: Vec<norma_core.Anchor> = [], pub blobs: Vec<str> = [],
+    // Inline data is redacted and committed under the same writer lock as
+    // its claim. It is never serialized into the claim or the WAL.
+    pub inline_blob: Option<(norma_core.BlobKind, Vec<u8>)> = .None,
+    pub override_stale: bool = false, pub auto_offload_blob: bool = true, pub now_ms: Option<i64> = .None, pub idempotency_key: Option<str> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct ClaimResponse {
+    pub claim: norma_core.Claim, pub status: norma_core.DerivedStatus, pub merged: bool,
+    pub superseded_ids: Vec<str>, pub conflict_id: Option<str>, pub redact_hits: Vec<norma_core.RedactHit>,
+}
+
+@derive(Eq, Show)
+pub struct PutBlobRequest { pub kind: norma_core.BlobKind = .Text, pub hint: str = "", pub data: Vec<u8>, pub now_ms: Option<i64> = .None }
+
+@derive(Eq, Show, std.Json)
+pub struct BlobSlice {
+    pub meta: norma_core.BlobMeta, pub byte_offset: u64, pub byte_len: u64, pub total_bytes: u64, pub truncated: bool,
+    @std.Json(omit_empty: true)
+    pub text_utf8: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct DerefRequest {
+    pub space: Option<str> = .None, pub ids: Vec<str> = [], pub byte_offset: u64 = 0u64,
+    pub byte_limit: u64 = norma_core.MAX_DEREF_BYTES, pub include_provenance: bool = false,
+}
+
+@derive(Eq, std.Json)
+pub struct DerefResponse {
+    pub claims: Vec<norma_core.Claim>, pub blobs: Vec<BlobSlice>, pub provenance: Vec<norma_core.Claim>,
+    pub not_found: Vec<str>, pub total_bytes: u64, pub truncated: bool,
+}
+
+@derive(Eq, Show)
+pub struct InspectRequest {
+    pub space: Option<str> = .None, pub slot: Option<str> = .None, pub list_contested: bool = false, pub list_tentative: bool = false,
+    pub list_drifted: bool = false, pub check_anchors: bool = false, pub workspace_dir: Option<str> = .None, pub limit: u64 = 50u64, pub now_ms: Option<i64> = .None,
+    pub as_of_ms: Option<i64> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct InspectResponse {
+    pub space: Option<str>, pub head_seq: u64, pub spaces: Vec<str>, pub total_claims: u64, pub total_blobs: u64,
+    pub counts: Map<str, u64>, pub contested: Vec<ConflictSummary>, pub tentative: Vec<norma_core.Claim>, pub drifted: Vec<norma_core.Claim>, pub history: Vec<norma_core.Claim>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorReport {
+    pub healthy: bool, pub version: str, pub head_seq: u64, pub total_claims: u64, pub total_blobs: u64,
+    pub log_chain_ok: bool, pub redactor_ok: bool, pub permissions_ok: bool, pub checks: Vec<str>, pub errors: Vec<str>,
+    pub had_torn_tail: bool = false, pub orphan_tmp_count: u64 = 0u64,
+    @std.Json(omit_empty: true)
+    pub warnings: Vec<str> = [],
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CompactReport { pub dry_run: bool, pub before_bytes: u64, pub after_bytes: u64, pub swept_blobs: u64, pub total_claims: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct ExportReport { pub format: str, pub claims_exported: u64, pub blobs_exported: u64, pub digest_hex: str }
+
+@derive(Copy, Eq, Show)
+pub enum ImportMode { Apply, DryRun, VerifyOnly }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImportReport { pub verify_only: bool, pub dry_run: bool, pub claims_imported: u64, pub skipped: u64, pub head_seq: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SyncReport { pub local_before: u64, pub remote_seen: u64, pub merged_added: u64, pub head_seq: u64, pub contested_slots: u64, pub blobs_synced: u64 = 0u64 }
+
+@derive(std.Json)
+priv struct JsonlBlobRecord { pub _norma_blob: bool, pub meta: norma_core.BlobMeta, pub data_b64: str }

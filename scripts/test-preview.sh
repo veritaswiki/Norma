@@ -12,7 +12,7 @@ preview() { python3 "$package" "$@"; }
 client_test() {
     python3 - "$client" "$1" <<'PY'
 import subprocess, sys
-subprocess.run([sys.executable, *sys.argv[1:]], check=True, timeout=45)
+subprocess.run([sys.executable, "-B", *sys.argv[1:]], check=True, timeout=45)
 PY
 }
 version=$(python3 - "$package" <<'PY'

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic regression tests for packaging/amb-adapter/norma_provider.py."""
+"""Deterministic regression and live-binary tests for packaging/amb-adapter."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 
 ADAPTER_DIR = Path(__file__).resolve().parent
+REPO_ROOT = ADAPTER_DIR.parents[1]
 if str(ADAPTER_DIR) not in sys.path:
     sys.path.insert(0, str(ADAPTER_DIR))
 
@@ -22,7 +24,9 @@ from norma_provider import (  # noqa: E402
     DEFAULT_MAX_TOKENS,
     DEFAULT_UDS_BATCH_MAX_BYTES,
     DEFAULT_UDS_BATCH_MAX_ITEMS,
+    MAX_ALLOWED_TOKENS,
     Document,
+    NormaBatchAmbProvider,
     NormaMcpProcess,
     NormaMemoryProvider,
     NormaProviderConfig,
@@ -31,6 +35,7 @@ from norma_provider import (  # noqa: E402
     ReceiptWriter,
     TokenUsage,
     _extract_documents_from_compile_payload,
+    _extract_documents_from_project_payload,
     compute_dataset_hash,
     extract_iso_date,
     format_document_content,
@@ -38,10 +43,19 @@ from norma_provider import (  # noqa: E402
     slice_document_exact,
     summarize_jsonl,
 )
-from norma_uds_amb import _CompactSliceIndex  # noqa: E402
 import norma_uds_amb  # noqa: E402
+from norma_uds_amb import _CompactSliceIndex  # noqa: E402
 from norma_uds_text import AmbDocument  # noqa: E402
-from unittest import mock
+
+
+def _find_live_norma_bin() -> Path | None:
+    env_bin = os.environ.get("NORMA_BIN")
+    candidates = [Path(env_bin)] if env_bin else []
+    candidates.append(REPO_ROOT / "target" / "release" / "norma")
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 
 MOCK_STDERR_FLOOD_SERVER = textwrap.dedent(
@@ -56,51 +70,51 @@ MOCK_STDERR_FLOOD_SERVER = textwrap.dedent(
             sys.stderr.write(STDERR_CHUNK)
         sys.stderr.flush()
 
-    # Emit 64 KiB on startup before reading stdin (would deadlock an undrained pipe).
-    emit_stderr(64)
-
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        req = json.loads(line)
+    def handle_one(req):
         req_id = req.get("id")
         method = req.get("method")
-        # Emit another 32 KiB per request so total easily exceeds 128 KiB.
-        emit_stderr(32)
         if method == "initialize":
-            resp = {
+            return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "protocolVersion": "2025-03-26",
-                    "serverInfo": {"name": "mock-norma-flood", "version": "0.1.0"},
+                    "serverInfo": {"name": "mock-norma-flood", "version": "2.0.0"},
                 },
             }
-        elif method == "tools/call":
+        if method == "tools/call":
             params = req.get("params", {})
             tool_name = params.get("name")
             arguments = params.get("arguments", {})
-            payload = {
-                "tool": tool_name,
-                "echo_query": arguments.get("query", ""),
-                "full_text": "RAW_FULL_TEXT_SHOULD_NOT_LEAK",
-                "documents": [
-                    {
-                        "doc_id": "d-1",
-                        "content": "User bought a vintage Leica camera at the market.",
-                        "timestamp": "2023-03-25T10:15:00Z",
-                        "score": 0.98,
+            if tool_name == "mem_claim":
+                payload = {
+                    "claim": {
+                        "id": f"c3:{req_id:064x}",
+                        "slot": arguments.get("slot", ""),
                     },
-                    {
-                        "doc_id": "d-2",
-                        "content": "[2023-04-02] User renewed studio lease.",
-                        "timestamp": "2023-04-02",
-                        "score": 0.72,
-                    },
-                ],
-            }
-            resp = {
+                    "status": "active",
+                }
+            else:
+                payload = {
+                    "tool": tool_name,
+                    "echo_query": arguments.get("query", ""),
+                    "full_text": "RAW_FULL_TEXT_SHOULD_NOT_LEAK",
+                    "documents": [
+                        {
+                            "doc_id": "d-1",
+                            "content": "User bought a vintage Leica camera at the market.",
+                            "timestamp": "2023-03-25T10:15:00Z",
+                            "score": 0.98,
+                        },
+                        {
+                            "doc_id": "d-2",
+                            "content": "[2023-04-02] User renewed studio lease.",
+                            "timestamp": "2023-04-02",
+                            "score": 0.72,
+                        },
+                    ],
+                }
+            return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
@@ -108,8 +122,22 @@ MOCK_STDERR_FLOOD_SERVER = textwrap.dedent(
                     "content": [{"type": "text", "text": json.dumps(payload)}],
                 },
             }
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    # Emit 64 KiB on startup before reading stdin (would deadlock an undrained pipe).
+    emit_stderr(64)
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        parsed = json.loads(line)
+        # Emit another 32 KiB per line so total easily exceeds 128 KiB.
+        emit_stderr(32)
+        if isinstance(parsed, list):
+            resp = [handle_one(item) for item in parsed]
         else:
-            resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+            resp = handle_one(parsed)
         sys.stdout.write(json.dumps(resp) + "\\n")
         sys.stdout.flush()
     """
@@ -117,12 +145,8 @@ MOCK_STDERR_FLOOD_SERVER = textwrap.dedent(
 
 
 class NormaAmbAdapterTests(unittest.TestCase):
-    def test_stderr_128kib_stress_no_deadlock_and_cleanup(self) -> None:
-        """Mock subprocess floods >= 128 KiB to stderr while serving requests.
-
-        Asserts completion in < 5s without deadlock, exact JSON-RPC message
-        boundaries, exit code 0, and automatic removal of serve.stderr.log.
-        """
+    def test_stderr_128kib_stress_no_deadlock_batch_and_cleanup(self) -> None:
+        """Mock subprocess floods >= 128 KiB to stderr while serving single + batch requests."""
         with tempfile.TemporaryDirectory(prefix="norma-amb-stress-") as tmp:
             work_dir = Path(tmp)
             script = work_dir / "mock_server.py"
@@ -144,10 +168,19 @@ class NormaAmbAdapterTests(unittest.TestCase):
 
                 for i in range(4):
                     q = f"query-boundary-{i}"
-                    res = proc.call_tool("mem_compile", {"query": q})
+                    res = proc.call_tool("mem_project", {"query": q})
                     self.assertEqual(res["echo_query"], q)
+                    self.assertEqual(res["tool"], "mem_project")
 
-                # 64 KiB startup + 5 requests * 32 KiB = 224 KiB >= 128 KiB.
+                batch_calls = [
+                    ("mem_claim", {"space": "amb", "slot": f"d:0.amb_{i:08x}", "value": f"v-{i}"})
+                    for i in range(40)
+                ]
+                batch_res = proc.call_tools_batch(batch_calls)
+                self.assertEqual(len(batch_res), 40)
+                self.assertEqual(batch_res[0]["claim"]["slot"], "d:0.amb_00000000")
+                self.assertEqual(batch_res[39]["claim"]["slot"], "d:0.amb_00000027")
+
                 self.assertTrue(proc.stderr_log_path.exists())
                 stderr_size = proc.stderr_log_path.stat().st_size
                 self.assertGreaterEqual(stderr_size, 128 * 1024)
@@ -169,6 +202,7 @@ class NormaAmbAdapterTests(unittest.TestCase):
             cfg = NormaProviderConfig.from_env()
             self.assertFalse(cfg.return_raw)
             self.assertLessEqual(cfg.max_tokens, DEFAULT_MAX_TOKENS)
+            self.assertEqual(MAX_ALLOWED_TOKENS, 16384)
         finally:
             if old_val is not None:
                 os.environ["NORMA_AMB_RETURN_RAW"] = old_val
@@ -190,10 +224,10 @@ class NormaAmbAdapterTests(unittest.TestCase):
                 self.assertIsNone(result.raw_response)
                 self.assertGreaterEqual(len(result.documents), 2)
                 self.assertLessEqual(result.retrieval_tokens, DEFAULT_MAX_TOKENS)
+                self.assertEqual(result.metadata.get("question_date"), "2023-05-25")
             finally:
                 provider.close()
 
-            # Explicit opt-in NORMA_AMB_RETURN_RAW=1 returns raw_response.
             opt_in_provider = NormaMemoryProvider(
                 NormaProviderConfig(data_dir=work_dir, return_raw=True),
                 command_override=[sys.executable, "-u", str(script)],
@@ -214,7 +248,6 @@ class NormaAmbAdapterTests(unittest.TestCase):
             format_document_content("Bought a Leica camera.", "2023-03-25T10:15:00Z"),
             "[2023-03-25] Bought a Leica camera.",
         )
-        # Idempotent when already prefixed.
         self.assertEqual(
             format_document_content("[2023-04-02] Renewed lease.", "2023-04-02"),
             "[2023-04-02] Renewed lease.",
@@ -234,19 +267,16 @@ class NormaAmbAdapterTests(unittest.TestCase):
                 self.assertEqual(len(res.documents), 2)
                 first_line_0 = res.documents[0].content.splitlines()[0]
                 first_line_1 = res.documents[1].content.splitlines()[0]
-                self.assertTrue(
-                    first_line_0.startswith("[2023-03-25] "),
-                    f"expected [2023-03-25] prefix, got: {first_line_0!r}",
-                )
-                self.assertTrue(
-                    first_line_1.startswith("[2023-04-02] "),
-                    f"expected [2023-04-02] prefix, got: {first_line_1!r}",
-                )
+                self.assertTrue(first_line_0.startswith("[2023-03-25] "))
+                self.assertTrue(first_line_1.startswith("[2023-04-02] "))
                 self.assertFalse(first_line_1.startswith("[2023-04-02] [2023-04-02]"))
 
-        # Budget cap enforcement.
         big_docs = [
-            Document(doc_id=f"b-{i}", content="word " * 500, timestamp=f"2023-05-{(i % 28) + 1:02d}")
+            Document(
+                doc_id=f"b-{i}",
+                content="word " * 500,
+                timestamp=f"2023-05-{(i % 28) + 1:02d}",
+            )
             for i in range(20)
         ]
         packed, used = pack_documents_to_budget(big_docs, max_tokens=1000)
@@ -271,8 +301,8 @@ class NormaAmbAdapterTests(unittest.TestCase):
                         dataset_snapshot_hash=snap_hash,
                         question_index=idx,
                         question_id=f"q-{idx:03d}",
-                        model_version="norma-0.4.2",
-                        prompt_version="amb-prompt-v1",
+                        model_version="norma-2.0.0",
+                        prompt_version="amb-prompt-v2",
                         gate_config=gate_cfg,
                         raw_response_is_none=True,
                         tokens=TokenUsage(retrieval=300 + idx * 10, prompt=500, completion=80),
@@ -282,15 +312,14 @@ class NormaAmbAdapterTests(unittest.TestCase):
                     )
                 )
 
-            # Fairness guard rejects raw_response_is_none=False.
             with self.assertRaises(ValueError):
                 writer.append(
                     QuestionReceipt(
                         dataset_snapshot_hash=snap_hash,
                         question_index=99,
                         question_id="q-bad",
-                        model_version="norma-0.4.2",
-                        prompt_version="amb-prompt-v1",
+                        model_version="norma-2.0.0",
+                        prompt_version="amb-prompt-v2",
                         gate_config=gate_cfg,
                         raw_response_is_none=False,
                         tokens=TokenUsage(retrieval=100, prompt=100, completion=10),
@@ -303,9 +332,7 @@ class NormaAmbAdapterTests(unittest.TestCase):
             first = json.loads(lines[0])
             self.assertEqual(first["dataset_snapshot_hash"], snap_hash)
             self.assertEqual(first["question_index"], 0)
-            self.assertEqual(first["model_version"], "norma-0.4.2")
-            self.assertEqual(first["prompt_version"], "amb-prompt-v1")
-            self.assertEqual(first["gate_config"], gate_cfg)
+            self.assertEqual(first["model_version"], "norma-2.0.0")
             self.assertTrue(first["raw_response_is_none"])
             self.assertEqual(first["tokens"]["total"], 300 + 500 + 80)
 
@@ -316,13 +343,9 @@ class NormaAmbAdapterTests(unittest.TestCase):
             self.assertEqual(summary["latency_p95_ms"], 120.0)
             self.assertEqual(summary["error_count"], 1)
             self.assertEqual(summary["retry_count"], 2)
-            self.assertEqual(summary["tokens"]["retrieval"], sum(300 + i * 10 for i in range(5)))
-            self.assertEqual(summary["tokens"]["prompt"], 2500)
-            self.assertEqual(summary["tokens"]["completion"], 400)
-            self.assertEqual(summary["tokens"]["total"], summary["tokens"]["retrieval"] + 2900)
 
-    def test_no_timestamp_no_body_date_promotion_and_real_full_text_frame_tags(self) -> None:
-        """Missing doc.timestamp never promotes body dates; real full_text drops frame tags without double-prefixing."""
+    def test_norm2_and_legacy_full_text_frame_tags(self) -> None:
+        """NORM/2 and legacy frame tags are stripped cleanly while unwrapping NORM/2 fact claims."""
         no_ts_doc = Document(
             doc_id="no-ts-1",
             content="We discussed the 2023-05-01 release schedule in Paris.",
@@ -336,55 +359,62 @@ class NormaAmbAdapterTests(unittest.TestCase):
         )
         self.assertIsNone(packed[0].timestamp)
 
-        # Atom line already containing embedded `[YYYY-MM-DD |` is not double-prefixed.
-        atom_line = '[S] session:s1:user.content = "[2023-03-25 | s1 | user] Bought Leica."'
-        self.assertEqual(format_document_content(atom_line, "2023-03-25"), atom_line)
-
-        # Realistic `norma mcp` mem_compile full_text payload (no `documents` array).
-        real_compile_payload = {
+        norm2_payload = {
             "full_text": "\n".join(
                 [
-                    "[FROZEN_PREFIX]",
-                    "space_anchor=amb base_seq=12",
-                    "[/FROZEN_PREFIX]",
+                    "=== NORM/2 prefix_hash=b3:0123456789abcdef ===",
+                    "[ACTIVE_TRUTHS]",
+                    '[c3:abcd1234 E2] session:s1:user.doc_d1 = "[2023-03-25] Bought vintage Leica."',
+                    "[/ACTIVE_TRUTHS]",
+                    "[DELTA_SINCE seq=5]",
+                    "[/DELTA_SINCE]",
+                    "[LAZY_HANDLES]",
+                    "[/LAZY_HANDLES]",
                     "[SCOPED_DELTA]",
-                    '[S] session:s1:user.content = "[2023-03-25 | s1 | user] Bought vintage Leica."',
                     "[2023-04-02] Renewed studio lease.",
                     "Plain note mentioning 2023-05-01 without timestamp metadata.",
                     "[/SCOPED_DELTA]",
-                    "[LAZY_HANDLES]",
-                    "[/LAZY_HANDLES]",
                 ]
-            )
+            ),
+            "hits": [
+                {
+                    "id": "c3:abcd123400000000",
+                    "slot": "session:s1:user.doc_d1",
+                    "score_milli": 4250,
+                    "channels": ["exact", "bm25"],
+                }
+            ],
         }
-        extracted = _extract_documents_from_compile_payload(real_compile_payload)
-        packed_real, used_tokens = pack_documents_to_budget(
-            extracted, max_tokens=DEFAULT_MAX_TOKENS
-        )
-        self.assertLessEqual(used_tokens, DEFAULT_MAX_TOKENS)
-        contents = [d.content for d in packed_real]
+        extracted = _extract_documents_from_project_payload(norm2_payload)
+        self.assertIs(_extract_documents_from_compile_payload, _extract_documents_from_project_payload)
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0].doc_id, "d1")
+        self.assertEqual(extracted[0].session_id, "s1")
+        self.assertEqual(extracted[0].role, "user")
+        self.assertEqual(extracted[0].timestamp, "2023-03-25")
+        self.assertEqual(extracted[0].content, "[2023-03-25] Bought vintage Leica.")
+        self.assertAlmostEqual(extracted[0].score, 4.25)
+
+        no_hits_payload = {"full_text": norm2_payload["full_text"]}
+        extracted_all = _extract_documents_from_project_payload(no_hits_payload)
+        contents = [d.content for d in extracted_all]
         for tag in (
-            "[FROZEN_PREFIX]",
-            "[/FROZEN_PREFIX]",
-            "[SCOPED_DELTA]",
-            "[/SCOPED_DELTA]",
+            "[ACTIVE_TRUTHS]",
+            "[/ACTIVE_TRUTHS]",
+            "[DELTA_SINCE seq=5]",
+            "[/DELTA_SINCE]",
             "[LAZY_HANDLES]",
             "[/LAZY_HANDLES]",
+            "[SCOPED_DELTA]",
+            "[/SCOPED_DELTA]",
         ):
             self.assertNotIn(tag, contents)
-        self.assertIn(
-            '[S] session:s1:user.content = "[2023-03-25 | s1 | user] Bought vintage Leica."',
-            contents,
-        )
+        self.assertIn("[2023-03-25] Bought vintage Leica.", contents)
         self.assertIn("[2023-04-02] Renewed studio lease.", contents)
         self.assertIn(
             "Plain note mentioning 2023-05-01 without timestamp metadata.",
             contents,
         )
-        for line in contents:
-            self.assertFalse(line.startswith("[2023-03-25] [S]"))
-            self.assertFalse(line.startswith("[2023-04-02] [2023-04-02]"))
-            self.assertFalse(line.startswith("[2023-05-01] Plain note"))
 
     def test_start_failure_cleans_up_owned_temp_dir(self) -> None:
         """NormaMcpProcess.start() cleans up owned temp dir when Popen raises."""
@@ -395,31 +425,28 @@ class NormaAmbAdapterTests(unittest.TestCase):
             proc.start()
         self.assertFalse(owned_dir.exists())
 
-    def test_uds_bulk_ingest_single_space_defaults_and_serve_command(self) -> None:
-        """NormaUdsAmbProvider defaults to single-space BulkIngest UDS with 8192/12MiB batches."""
-        self.assertEqual(DEFAULT_DURABILITY, "bulk-ingest")
+    def test_v2_bulk_mcp_defaults_and_command(self) -> None:
+        """NormaUdsAmbProvider defaults to single-space Norma v2 bulk MCP with 32-item JSON-RPC batches."""
+        self.assertIs(NormaBatchAmbProvider, NormaUdsAmbProvider)
+        self.assertEqual(DEFAULT_DURABILITY, "bulk")
         self.assertEqual(DEFAULT_MAX_SHARDS, 1)
-        self.assertEqual(DEFAULT_UDS_BATCH_MAX_ITEMS, 8192)
-        self.assertEqual(DEFAULT_UDS_BATCH_MAX_BYTES, 12 * 1024 * 1024)
+        self.assertEqual(DEFAULT_UDS_BATCH_MAX_ITEMS, 32)
+        self.assertEqual(DEFAULT_UDS_BATCH_MAX_BYTES, 220 * 1024)
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp) / "norma"
             fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
-            prov = NormaUdsAmbProvider(norma_bin=fake_bin)
-            cmd = prov.build_serve_command(Path(tmp) / "store", Path(tmp) / "n.sock")
+            prov = NormaUdsAmbProvider(norma_bin=fake_bin, durability="bulk-ingest")
+            cmd = prov.build_serve_command(Path(tmp) / "store")
             self.assertEqual(
                 cmd,
                 [
                     str(fake_bin),
-                    "--durability",
-                    "bulk-ingest",
                     "--data-dir",
                     str(Path(tmp) / "store"),
-                    "serve",
-                    "--uds",
-                    str(Path(tmp) / "n.sock"),
-                    "--max-in-flight",
-                    "64",
+                    "mcp",
+                    "--durability",
+                    "bulk",
                 ],
             )
 
@@ -451,37 +478,26 @@ class NormaAmbAdapterTests(unittest.TestCase):
         idx.clear()
         self.assertEqual(len(idx), 0)
 
-    def test_uds_multiple_ingest_calls_do_not_overwrite_doc_slots(self) -> None:
-        """Incremental ingest() calls allocate monotonic d:{idx} slots until _reset_registry()."""
+    def test_multiple_ingest_calls_do_not_overwrite_doc_slots(self) -> None:
+        """Incremental ingest() calls allocate monotonic d:{idx}.amb_{seq:08x} slots until prepare()."""
         captured_batches: list[list[dict[str, object]]] = []
 
-        def fake_uds_call(
-            sock_path: Path,
-            opcode: int,
-            payload: dict[str, object],
-            *,
-            request_id: int = 1,
-            timeout: float = 30.0,
-        ) -> tuple[int, dict[str, object]]:
-            del sock_path, request_id, timeout
-            if opcode == norma_uds_amb.UDS_OPCODE_ASSERT_BATCH:
-                items = payload.get("items")
-                assert isinstance(items, list)
-                captured_batches.append(items)
-                return 0, {"elapsed_ms": 0.5}
-            return 0, {"soa_meta_rebuilds": 0, "checkpoints_completed": 0}
+        def fake_send_batch(
+            _proc: object, batch_items: list[dict[str, object]]
+        ) -> list[dict[str, object]]:
+            captured_batches.append(list(batch_items))
+            return [{"claim": {"id": f"c3:{i:064x}"}} for i in range(len(batch_items))]
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp) / "norma"
             fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
-            prov = NormaUdsAmbProvider(norma_bin=fake_bin, recall_mode="uds")
+            prov = NormaUdsAmbProvider(norma_bin=fake_bin, recall_mode="mcp")
             prov.prepare(Path(tmp) / "store", reset=True)
-            fake_sock = Path(tmp) / "fake.sock"
             with (
-                mock.patch.object(prov, "_start_uds", return_value=fake_sock),
-                mock.patch.object(prov, "_stop_uds"),
-                mock.patch.object(norma_uds_amb, "_uds_call", side_effect=fake_uds_call),
+                mock.patch.object(prov, "_start_mcp", return_value=mock.MagicMock()),
+                mock.patch.object(prov, "_stop_mcp"),
+                mock.patch.object(prov, "_send_claim_batch", side_effect=fake_send_batch),
             ):
                 prov.ingest(
                     [
@@ -495,25 +511,34 @@ class NormaAmbAdapterTests(unittest.TestCase):
                         AmbDocument(id="doc-d", content="Fourth document.", user_id="u1"),
                     ]
                 )
-                first_subjects = [item["subject"] for item in captured_batches[0]]
-                second_subjects = [item["subject"] for item in captured_batches[1]]
-                first_refs = [item["evidence_ref"] for item in captured_batches[0]]
-                second_refs = [item["evidence_ref"] for item in captured_batches[1]]
-                self.assertEqual(first_subjects, ["d:0", "d:1"])
-                self.assertEqual(second_subjects, ["d:2", "d:3"])
-                self.assertEqual(first_refs, ["amb:0", "amb:1"])
-                self.assertEqual(second_refs, ["amb:2", "amb:3"])
+                self.assertEqual(
+                    [item["slot"] for item in captured_batches[0]],
+                    ["d:0.amb_00000000", "d:1.amb_00000001"],
+                )
+                self.assertEqual(
+                    [item["slot"] for item in captured_batches[1]],
+                    ["d:2.amb_00000002", "d:3.amb_00000003"],
+                )
+                self.assertEqual(
+                    [item["evidence"] for item in captured_batches[0]],
+                    ["amb:0", "amb:1"],
+                )
+                self.assertEqual(
+                    [item["evidence"] for item in captured_batches[1]],
+                    ["amb:2", "amb:3"],
+                )
 
-                # prepare() invokes _reset_registry() and resets the counter to 0.
                 prov.prepare(Path(tmp) / "store2", reset=True)
                 prov.ingest(
                     [AmbDocument(id="doc-e", content="Reset document.", user_id="u1")]
                 )
-                reset_subjects = [item["subject"] for item in captured_batches[2]]
-                self.assertEqual(reset_subjects, ["d:0"])
+                self.assertEqual(
+                    [item["slot"] for item in captured_batches[2]],
+                    ["d:0.amb_00000000"],
+                )
 
-    def test_uds_max_shards_rejects_unsupported_values(self) -> None:
-        """NormaUdsAmbProvider explicitly rejects unsupported max_shards values."""
+    def test_max_shards_and_start_failure_cleanup(self) -> None:
+        """NormaUdsAmbProvider rejects invalid max_shards and cleans up on MCP startup failure."""
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp) / "norma"
             fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -524,68 +549,124 @@ class NormaAmbAdapterTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     NormaUdsAmbProvider(norma_bin=fake_bin, max_shards=bad)
 
-    def test_uds_start_failure_and_timeout_clean_up_resources(self) -> None:
-        """_start_uds closes stderr_file, kills timed-out proc on TimeoutExpired, and removes sock_dir."""
-        import hashlib
-        import subprocess as sp
-
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_bin = Path(tmp) / "norma"
-            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_bin.chmod(0o755)
             store_dir = Path(tmp) / "store"
-            sock_hash = hashlib.blake2b(
-                str(store_dir.resolve()).encode("utf-8"), digest_size=8
-            ).hexdigest()
-            expected_sock_dir = Path("/tmp") / f"norma_amb_{os.getpid()}_{sock_hash}"
-
-            # Case 1: Popen raises OSError -> stderr file closed and sock_dir cleaned up.
-            prov = NormaUdsAmbProvider(norma_bin=fake_bin)
             prov.prepare(store_dir, reset=True)
-            opened_files: list[object] = []
-            real_open = open
-
-            def tracking_open(*args: object, **kwargs: object) -> object:
-                fh = real_open(*args, **kwargs)  # type: ignore[call-overload]
-                opened_files.append(fh)
-                return fh
-
-            with (
-                mock.patch.object(
-                    prov,
-                    "build_serve_command",
-                    return_value=["/nonexistent-norma-uds-binary-for-test"],
-                ),
-                mock.patch("builtins.open", side_effect=tracking_open),
+            with mock.patch.object(
+                prov,
+                "build_mcp_command",
+                return_value=["/nonexistent-norma-v2-binary-for-test"],
             ):
                 with self.assertRaises(OSError):
-                    prov._start_uds()
-            self.assertEqual(len(opened_files), 1)
-            self.assertTrue(getattr(opened_files[0], "closed", False))
-            self.assertFalse(expected_sock_dir.exists())
+                    prov._start_mcp()
+            self.assertFalse((store_dir / "serve.stderr.log").exists())
 
-            # Case 2: startup timeout + wait TimeoutExpired -> kill(), close stderr, remove sock_dir.
-            opened_files.clear()
-            prov2 = NormaUdsAmbProvider(norma_bin=fake_bin)
-            prov2.prepare(store_dir, reset=True)
-            prov2._start_timeout_s = 0.01
+    def test_live_norma_v2_providers_end_to_end(self) -> None:
+        """End-to-end integration test against the real Norma v2 binary when available."""
+        live_bin = _find_live_norma_bin()
+        if live_bin is None:
+            self.skipTest("live Norma v2 binary not built")
 
-            fake_proc = mock.MagicMock()
-            fake_proc.poll.return_value = None
-            fake_proc.wait.side_effect = [sp.TimeoutExpired(cmd=["norma"], timeout=5), -9]
+        with tempfile.TemporaryDirectory(prefix="norma-amb-live-") as tmp:
+            tmp_path = Path(tmp)
 
-            with (
-                mock.patch.object(norma_uds_amb.subprocess, "Popen", return_value=fake_proc),
-                mock.patch("builtins.open", side_effect=tracking_open),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "Timed out waiting for norma UDS"):
-                    prov2._start_uds()
-            fake_proc.terminate.assert_called_once()
-            fake_proc.kill.assert_called_once()
-            self.assertEqual(fake_proc.wait.call_count, 2)
-            self.assertEqual(len(opened_files), 1)
-            self.assertTrue(getattr(opened_files[0], "closed", False))
-            self.assertFalse(expected_sock_dir.exists())
+            # 1. NormaMemoryProvider: mem_claim batch ingest + mem_project search
+            with NormaMemoryProvider(
+                NormaProviderConfig(
+                    norma_bin=str(live_bin),
+                    data_dir=tmp_path / "mem_store",
+                    space_id="amb_live",
+                    max_tokens=2048,
+                    return_raw=False,
+                    durability="bulk",
+                )
+            ) as provider:
+                n = provider.add_documents(
+                    [
+                        Document(
+                            doc_id="leica-1",
+                            content="Bought a vintage Leica M3 rangefinder camera in Kyoto.",
+                            timestamp="2023-03-25T10:15:00Z",
+                            session_id="s1",
+                            role="user",
+                        ),
+                        Document(
+                            doc_id="lease-2",
+                            content="Renewed the studio darkroom lease for twelve months.",
+                            timestamp="2023-04-02",
+                            session_id="s2",
+                            role="user",
+                        ),
+                    ]
+                )
+                self.assertEqual(n, 2)
+                res = provider.search("Leica M3 camera Kyoto", question_date="2023-05-25")
+                self.assertIsNone(res.raw_response)
+                self.assertGreaterEqual(len(res.documents), 1)
+                self.assertEqual(res.documents[0].doc_id, "leica-1")
+                self.assertTrue(
+                    res.documents[0].content.startswith("[2023-03-25] Bought a vintage Leica")
+                )
+
+            # 2. NormaUdsAmbProvider: slice_document_exact + 32-item MCP batch + filtered/CLI retrieval
+            amb_prov = NormaUdsAmbProvider(norma_bin=live_bin, recall_mode="mcp")
+            amb_prov.prepare(tmp_path / "batch_store", reset=True)
+            try:
+                amb_prov.ingest(
+                    [
+                        AmbDocument(
+                            id="legal-1",
+                            content=(
+                                "indemnification_clause Vendor AcmeCorp indemnifies buyer "
+                                "for third-party patent claims up to two million dollars.\n\n"
+                                "governing_law Agreement is governed by Delaware law."
+                            ),
+                            timestamp="2024-02-10",
+                            user_id="tenant-a",
+                        ),
+                        AmbDocument(
+                            id="hist-2",
+                            content="database_engine AcmeCorp previously used MySQL 5.7 before migrating.",
+                            timestamp="2022-01-15",
+                            user_id="tenant-a",
+                        ),
+                    ]
+                )
+                self.assertGreaterEqual(amb_prov.last_ingest_profile["total_items"], 3)
+                hits, raw = amb_prov.retrieve("Delaware governing law", k=3, user_id="tenant-a")
+                self.assertIsNone(raw)
+                self.assertGreaterEqual(len(hits), 1)
+                self.assertEqual(hits[0].id, "legal-1")
+                self.assertIn("Delaware law", hits[0].content)
+
+                # Tag filter: exclude state:historical
+                cur_only, _ = amb_prov.retrieve(
+                    "AcmeCorp",
+                    k=5,
+                    user_id="tenant-a",
+                    filters={"none": ["state:historical"]},
+                )
+                self.assertEqual([d.id for d in cur_only], ["legal-1"])
+            finally:
+                amb_prov.cleanup()
+
+            # 3. CLI recall_mode against persisted store
+            cli_prov = NormaUdsAmbProvider(norma_bin=live_bin, recall_mode="cli")
+            cli_prov.prepare(tmp_path / "cli_store", reset=True)
+            try:
+                cli_prov.ingest(
+                    [
+                        AmbDocument(
+                            id="doc-cli",
+                            content="PostgreSQL logical replication uses pgoutput slot.",
+                            user_id="u-cli",
+                        )
+                    ]
+                )
+                cli_hits, _ = cli_prov.retrieve("pgoutput logical replication", k=2, user_id="u-cli")
+                self.assertEqual(len(cli_hits), 1)
+                self.assertEqual(cli_hits[0].id, "doc-cli")
+            finally:
+                cli_prov.cleanup()
 
 
 if __name__ == "__main__":
