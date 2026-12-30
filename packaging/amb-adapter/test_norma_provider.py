@@ -1525,6 +1525,331 @@ class NormaAmbAdapterTests(unittest.TestCase):
         self.assertNotIn("truncated", res_small.metadata)
         self.assertEqual([d.doc_id for d in res_small.documents], ["ok", "other"])
 
+    def test_invalid_json_line_resets_without_retrying_mem_claim(self) -> None:
+        """'mcp invalid json line' resets transport on both providers without retrying mem_claim."""
+        mem_procs: list[object] = []
+
+        class InvalidJsonProc:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.alive = False
+                self.closed = False
+                self.batch_calls = 0
+
+            def start(self) -> object:
+                self.alive = True
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return self.alive and not self.closed
+
+            def close(self) -> int:
+                self.alive = False
+                self.closed = True
+                return 0
+
+            def call_tools_batch(self, calls: object, **_kw: object) -> list[dict[str, object]]:
+                self.batch_calls += 1
+                if self.idx == 0:
+                    raise NormaProcessError("mcp invalid json line while reading response")
+                return [{} for _ in calls]  # type: ignore[union-attr]
+
+        def mem_factory(_cmd: object, _wd: object, _to: object) -> InvalidJsonProc:
+            p = InvalidJsonProc(len(mem_procs))
+            mem_procs.append(p)
+            return p
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-invjson-mem-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp)),
+                process_factory=mem_factory,  # type: ignore[arg-type]
+            )
+            try:
+                with self.assertRaises(NormaProcessError):
+                    prov.add_documents([Document(doc_id="d1", content="hello")])
+                self.assertEqual(mem_procs[0].batch_calls, 1)  # type: ignore[attr-defined]
+                self.assertTrue(mem_procs[0].closed)  # type: ignore[attr-defined]
+                self.assertIsNone(prov._proc)
+
+                # Subsequent write spawns a fresh proc1.
+                self.assertEqual(prov.add_documents([Document(doc_id="d2", content="world")]), 1)
+                self.assertEqual(len(mem_procs), 2)
+                self.assertEqual(mem_procs[1].batch_calls, 1)  # type: ignore[attr-defined]
+            finally:
+                prov.close()
+
+        uds_procs: list[InvalidJsonProc] = []
+
+        def make_uds_proc(*_args: object, **_kwargs: object) -> InvalidJsonProc:
+            p = InvalidJsonProc(len(uds_procs))
+            uds_procs.append(p)
+            return p
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-invjson-uds-") as tmp:
+            fake_bin = Path(tmp) / "norma"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            amb = NormaUdsAmbProvider(norma_bin=fake_bin, recall_mode="mcp")
+            amb.prepare(Path(tmp) / "store", reset=True)
+            try:
+                with mock.patch.object(norma_uds_amb, "NormaMcpProcess", side_effect=make_uds_proc):
+                    p0 = amb._start_mcp()
+                    with self.assertRaises(NormaProcessError):
+                        amb._send_claim_batch(
+                            p0,
+                            [{"space": "s", "slot": "d:0.amb_00000000", "value": "v"}],
+                        )
+                    self.assertEqual(uds_procs[0].batch_calls, 1)
+                    self.assertTrue(uds_procs[0].closed)
+                    self.assertIsNone(amb._mcp_proc)
+
+                    p1 = amb._start_mcp()
+                    self.assertIs(p1, uds_procs[1])
+            finally:
+                amb.cleanup()
+
+    def test_close_never_called_while_proc_or_mcp_lock_is_held(self) -> None:
+        """All close() calls in _ensure_started/_reset_proc/_start_mcp/_stop_mcp run outside locks."""
+        close_events: list[tuple[str, bool]] = []
+
+        class LockCheckProc:
+            def __init__(self, label: str, lock: threading.Lock, fail_init: bool = False) -> None:
+                self.label = label
+                self.lock = lock
+                self.fail_init = fail_init
+                self.alive = False
+                self.closed = False
+
+            def start(self) -> object:
+                self.alive = True
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                if self.fail_init:
+                    raise NormaProcessError("init failed")
+                return {}
+
+            def is_alive(self) -> bool:
+                return self.alive and not self.closed
+
+            def close(self) -> int:
+                acquired = self.lock.acquire(blocking=False)
+                if acquired:
+                    self.lock.release()
+                close_events.append((self.label, acquired))
+                self.alive = False
+                self.closed = True
+                return 0
+
+        # 1. NormaMemoryProvider: dead replace, failed new init, failed re-init, _reset_proc
+        with tempfile.TemporaryDirectory(prefix="norma-amb-lock-mem-") as tmp:
+            prov_holder: list[NormaMemoryProvider] = []
+            seq_idx = [0]
+
+            def mem_factory(_cmd: object, _wd: object, _to: object) -> LockCheckProc:
+                idx = seq_idx[0]
+                seq_idx[0] += 1
+                # idx=0 healthy, idx=1 fails init, idx=2 healthy
+                return LockCheckProc(f"mem-{idx}", prov_holder[0]._proc_lock, fail_init=(idx == 1))
+
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp)),
+                process_factory=mem_factory,  # type: ignore[arg-type]
+            )
+            prov_holder.append(prov)
+            try:
+                p0 = prov._ensure_started()
+                # Mark p0 dead; next _ensure_started spawns p1 which fails initialize():
+                # both p0 and p1 must be closed OUTSIDE _proc_lock.
+                p0.alive = False  # type: ignore[attr-defined]
+                with self.assertRaises(NormaProcessError):
+                    prov._ensure_started()
+
+                # Next _ensure_started spawns healthy p2; then simulate uninitialized p2 failing init.
+                p2 = prov._ensure_started()
+                p2.fail_init = True  # type: ignore[attr-defined]
+                prov._initialized = False
+                with self.assertRaises(NormaProcessError):
+                    prov._ensure_started()
+            finally:
+                prov.close()
+
+        self.assertEqual(
+            close_events,
+            [("mem-0", True), ("mem-1", True), ("mem-2", True)],
+        )
+
+        # 2. NormaUdsAmbProvider: dead replace, failed init, _stop_mcp
+        close_events.clear()
+        with tempfile.TemporaryDirectory(prefix="norma-amb-lock-uds-") as tmp:
+            fake_bin = Path(tmp) / "norma"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            amb = NormaUdsAmbProvider(norma_bin=fake_bin, recall_mode="mcp")
+            amb.prepare(Path(tmp) / "store", reset=True)
+            uds_idx = [0]
+
+            def make_uds_proc(*_args: object, **_kwargs: object) -> LockCheckProc:
+                idx = uds_idx[0]
+                uds_idx[0] += 1
+                return LockCheckProc(f"uds-{idx}", amb._mcp_lock, fail_init=(idx == 1))
+
+            try:
+                with mock.patch.object(norma_uds_amb, "NormaMcpProcess", side_effect=make_uds_proc):
+                    p0 = amb._start_mcp()
+                    p0.alive = False  # type: ignore[attr-defined]
+                    with self.assertRaises(NormaProcessError):
+                        amb._start_mcp()
+                    amb._start_mcp()
+                    amb._stop_mcp()
+            finally:
+                amb.cleanup()
+
+        self.assertEqual(
+            close_events,
+            [("uds-0", True), ("uds-1", True), ("uds-2", True)],
+        )
+
+    def test_deref_trimmed_non_fact_claim_under_14k_refetches_and_preserves_missing(self) -> None:
+        """Trimmed non-Fact (<14_000B) in a truncated multi-ID batch re-fetches alone without skipping missing."""
+        cid_proc = "c3:" + "e" * 64
+        cid_other = "c3:" + "f" * 64
+        # Simulates encode_deref_mcp popping a large 2nd step from a Procedure: expect="" and < 14_000B.
+        trimmed_proc_claim = {
+            "id": cid_proc,
+            "slot": "session:s:user.doc_proc",
+            "payload": {"procedure": {"triggers": [], "steps": ["step 1 only"], "expect": ""}},
+        }
+        other_claim = {
+            "id": cid_other,
+            "slot": "session:s:user.doc_other",
+            "payload": {"fact": {"value": "second doc value"}},
+        }
+        self.assertLess(
+            len(json.dumps(trimmed_proc_claim, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+            14_000,
+        )
+
+        deref_calls: list[list[str]] = []
+
+        class TrimmedProcFake:
+            def start(self) -> object:
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return True
+
+            def close(self) -> int:
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                if name == "mem_project":
+                    return {
+                        "full_text": "",
+                        "hits": [
+                            {"id": cid_proc, "slot": "session:s:user.doc_proc", "score_milli": 9000},
+                            {"id": cid_other, "slot": "session:s:user.doc_other", "score_milli": 5000},
+                        ],
+                    }
+                if name == "mem_deref":
+                    req_ids = list(arguments["ids"])
+                    deref_calls.append(req_ids)
+                    if req_ids == [cid_proc, cid_other]:
+                        return {"claims": [trimmed_proc_claim], "not_found": [], "truncated": True}
+                    if req_ids == [cid_proc]:
+                        return {"claims": [trimmed_proc_claim], "not_found": [], "truncated": True}
+                    if req_ids == [cid_other]:
+                        return {"claims": [other_claim], "not_found": [], "truncated": False}
+                raise AssertionError(f"unexpected call {name} {arguments}")
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-trimproc-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp), max_tokens=4096),
+                process_factory=lambda _cmd, _wd, _to: TrimmedProcFake(),  # type: ignore[arg-type,return-value]
+            )
+            try:
+                res = prov.search("q")
+            finally:
+                prov.close()
+
+        self.assertEqual(deref_calls, [[cid_proc, cid_other], [cid_proc], [cid_other]])
+        self.assertTrue(res.metadata.get("truncated"))
+        self.assertEqual([d.doc_id for d in res.documents], ["proc", "other"])
+        self.assertIn("do: step 1 only", res.documents[0].content)
+        self.assertEqual(res.documents[1].content, "second doc value")
+
+        # Also test trimmed Rule (< 14_000B with ...[truncated]) when the 2nd ID is in not_found (missing empty).
+        cid_rule = "c3:" + "7" * 64
+        cid_nf = "c3:" + "8" * 64
+        trimmed_rule_claim = {
+            "id": cid_rule,
+            "slot": "session:s:user.doc_rule",
+            "payload": {"rule": {"forbid": True, "rule": "short...[truncated]", "redirect": "use safe api", "pin": False}},
+        }
+        rule_deref_calls: list[list[str]] = []
+
+        class TrimmedRuleFake:
+            def start(self) -> object:
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return True
+
+            def close(self) -> int:
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                if name == "mem_project":
+                    return {
+                        "full_text": "",
+                        "hits": [
+                            {"id": cid_rule, "slot": "session:s:user.doc_rule", "score_milli": 8000},
+                            {"id": cid_nf, "slot": "session:s:user.doc_nf", "score_milli": 4000},
+                        ],
+                    }
+                if name == "mem_deref":
+                    req_ids = list(arguments["ids"])
+                    rule_deref_calls.append(req_ids)
+                    if req_ids == [cid_rule, cid_nf]:
+                        return {"claims": [trimmed_rule_claim], "not_found": [cid_nf], "truncated": True}
+                    if req_ids == [cid_rule]:
+                        return {
+                            "claims": [
+                                {
+                                    "id": cid_rule,
+                                    "slot": "session:s:user.doc_rule",
+                                    "payload": {"rule": {"forbid": True, "rule": "full rule text", "redirect": "use safe api", "pin": False}},
+                                }
+                            ],
+                            "not_found": [],
+                            "truncated": False,
+                        }
+                raise AssertionError(f"unexpected call {name} {arguments}")
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-trimrule-") as tmp:
+            prov = NormaMemoryProvider(
+                NormaProviderConfig(data_dir=Path(tmp), max_tokens=4096),
+                process_factory=lambda _cmd, _wd, _to: TrimmedRuleFake(),  # type: ignore[arg-type,return-value]
+            )
+            try:
+                res_rule = prov.search("q")
+            finally:
+                prov.close()
+
+        self.assertEqual(rule_deref_calls, [[cid_rule, cid_nf], [cid_rule]])
+        self.assertNotIn("truncated", res_rule.metadata)
+        self.assertEqual([d.doc_id for d in res_rule.documents], ["rule"])
+        self.assertEqual(res_rule.documents[0].content, "full rule text => USE use safe api")
+
 
 if __name__ == "__main__":
     unittest.main()

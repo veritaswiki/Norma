@@ -88,6 +88,7 @@ def _is_transport_error(proc: NormaMcpProcess, exc: NormaProcessError) -> bool:
             "mcp eof",
             "mcp write failed",
             "mcp batch write failed",
+            "mcp invalid json line",
         )
     )
 
@@ -338,6 +339,50 @@ def _extract_claim_text_and_blob_id(claim: dict[str, Any]) -> tuple[str, str | N
         reason = str(payload["retract"].get("reason") or "").strip()
         return (f"RETRACT: {reason}" if reason else "RETRACT"), None
     return "", None
+
+
+def _claim_may_be_shrunk_in_place(claim: dict[str, Any]) -> bool:
+    """Return True if encode_deref_mcp may have shrunk this single claim in-place."""
+    compact_len = len(
+        json.dumps(claim, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    if compact_len >= 14_000:
+        return True
+    evidence = claim.get("evidence")
+    if isinstance(evidence, str) and evidence.endswith("...[truncated]"):
+        return True
+    payload = claim.get("payload")
+    if not isinstance(payload, dict):
+        return True
+    if isinstance(payload.get("fact"), dict):
+        val = payload["fact"].get("value")
+        return not isinstance(val, str) or not val or val.endswith("...[truncated]")
+    if isinstance(payload.get("rule"), dict):
+        rule = payload["rule"].get("rule")
+        redir = payload["rule"].get("redirect")
+        if not isinstance(rule, str) or not rule or rule.endswith("...[truncated]"):
+            return True
+        if isinstance(redir, str) and (not redir or redir.endswith("...[truncated]")):
+            return True
+        return False
+    if isinstance(payload.get("procedure"), dict):
+        proc = payload["procedure"]
+        expect = proc.get("expect")
+        steps = proc.get("steps")
+        if not isinstance(expect, str) or not expect or expect.endswith("...[truncated]"):
+            return True
+        if not isinstance(steps, list) or not steps:
+            return True
+        return any(
+            isinstance(s, str) and s.endswith("...[truncated]") for s in steps
+        )
+    if isinstance(payload.get("blob"), dict):
+        hint = payload["blob"].get("hint")
+        return not isinstance(hint, str) or not hint or hint.endswith("...[truncated]")
+    if isinstance(payload.get("retract"), dict):
+        reason = payload["retract"].get("reason")
+        return not isinstance(reason, str) or not reason or reason.endswith("...[truncated]")
+    return True
 
 
 def _hits_need_deref(payload: dict[str, Any]) -> bool:
@@ -607,11 +652,11 @@ class NormaMemoryProvider:
             proc.close()
 
     def _ensure_started(self) -> NormaMcpProcess:
-        dead_proc: NormaMcpProcess | None = None
+        to_close: list[NormaMcpProcess] = []
         try:
             with self._proc_lock:
                 if self._proc is not None and not self._proc.is_alive():
-                    dead_proc = self._proc
+                    to_close.append(self._proc)
                     self._proc = None
                     self._initialized = False
                 if self._proc is None:
@@ -629,7 +674,7 @@ class NormaMemoryProvider:
                         proc.start()
                         proc.initialize()
                     except Exception:
-                        proc.close()
+                        to_close.append(proc)
                         raise
                     self._proc = proc
                     self._initialized = True
@@ -637,16 +682,15 @@ class NormaMemoryProvider:
                     try:
                         self._proc.initialize()
                     except Exception:
-                        failed = self._proc
+                        to_close.append(self._proc)
                         self._proc = None
                         self._initialized = False
-                        failed.close()
                         raise
                     self._initialized = True
                 return self._proc
         finally:
-            if dead_proc is not None:
-                dead_proc.close()
+            for stale in to_close:
+                stale.close()
 
     def add_documents(
         self,
@@ -736,19 +780,11 @@ class NormaMemoryProvider:
             if resp.get("truncated") and len(chunk) > 1 and len(returned_ids) == 1:
                 only_id = next(iter(returned_ids))
                 only_claim = claims_by_id.get(only_id)
-                if only_claim is not None:
-                    compact_len = len(
-                        json.dumps(
-                            only_claim,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        ).encode("utf-8")
-                    )
-                    if compact_len >= 14_000:
-                        returned_ids.discard(only_id)
-                        claims_by_id.pop(only_id, None)
-                        refetched_id = only_id
-                        _fetch_claim_batch([only_id])
+                if only_claim is not None and _claim_may_be_shrunk_in_place(only_claim):
+                    returned_ids.discard(only_id)
+                    claims_by_id.pop(only_id, None)
+                    refetched_id = only_id
+                    _fetch_claim_batch([only_id])
             missing = [
                 cid
                 for cid in chunk

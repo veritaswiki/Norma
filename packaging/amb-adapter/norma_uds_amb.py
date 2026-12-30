@@ -100,6 +100,7 @@ def _is_transport_error(proc: NormaMcpProcess, exc: NormaProcessError) -> bool:
             "mcp eof",
             "mcp write failed",
             "mcp batch write failed",
+            "mcp invalid json line",
         )
     )
 
@@ -254,27 +255,31 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
         return self._store_dir
 
     def _start_mcp(self) -> NormaMcpProcess:
-        with self._mcp_lock:
-            if self._mcp_proc is not None:
-                if self._mcp_proc.is_alive():
-                    return self._mcp_proc
-                dead = self._mcp_proc
-                self._mcp_proc = None
-                dead.close()
-            store_dir = self._ensure_store_dir()
-            proc = NormaMcpProcess(
-                self.build_mcp_command(store_dir),
-                work_dir=store_dir,
-                timeout_s=self._timeout_s,
-            )
-            try:
-                proc.start()
-                proc.initialize()
-            except Exception:
-                proc.close()
-                raise
-            self._mcp_proc = proc
-            return proc
+        to_close: list[NormaMcpProcess] = []
+        try:
+            with self._mcp_lock:
+                if self._mcp_proc is not None:
+                    if self._mcp_proc.is_alive():
+                        return self._mcp_proc
+                    to_close.append(self._mcp_proc)
+                    self._mcp_proc = None
+                store_dir = self._ensure_store_dir()
+                proc = NormaMcpProcess(
+                    self.build_mcp_command(store_dir),
+                    work_dir=store_dir,
+                    timeout_s=self._timeout_s,
+                )
+                try:
+                    proc.start()
+                    proc.initialize()
+                except Exception:
+                    to_close.append(proc)
+                    raise
+                self._mcp_proc = proc
+                return proc
+        finally:
+            for stale in to_close:
+                stale.close()
 
     def _stop_mcp(self, expected: NormaMcpProcess | None = None) -> None:
         with self._mcp_lock:
