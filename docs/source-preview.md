@@ -1,22 +1,52 @@
 # Norma source preview
 
-This preview lets you build Norma v2 (`2.0.0`, pure Blood `0.0.26`) from source, try the [CLI](../README.md#try-the-cli) or [4-tool MCP server](mcp.md), and run deterministic evaluations (`norma-eval`) on a trusted single-user machine. Start with a fresh disposable store (`mktemp -d`). Do not use production data.
+[Build from source](../README.md#try-the-cli) · [Run MCP](mcp.md) · [Release checks](preview-release.md) · [中文进度与验收](development-plan.zh-CN.md)
 
-The source workspace is pinned at `2.0.0` (`workspace.blood`, `package.lock`). The latest published binary preview archive is [v0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) (see the [Linux and macOS preview guide](linux-preview.md) and [local verification instructions](../CONTRIBUTING.md#run-the-checks)).
+The workspace builds **Norma 2.0.0** with Blood 0.0.26. The [published preview](linux-preview.md) is **0.4.4**. Keep their binaries, client registrations and stores separate. Use synthetic data in a disposable private directory on a trusted single-user machine.
 
-Historical initial Rust source-preview snapshot: [commit `e8264d9c`](https://github.com/veritaswiki/Norma/tree/e8264d9c5681d9637ed8cd410b0c7cf56a633bb5) · [Benchmark results](../README.md#reproduce-the-results)
+On the first build, `bash scripts/fetch-blood-deps.sh` fetches and verifies the six dependencies in `package.lock`. Keep Blood's dependency cache outside the checkout. Subsequent checks and builds use `--frozen`. The engine runs locally with no inference service or external vocabulary. See the [verification tiers](../CONTRIBUTING.md#run-the-checks) and [retrieval controls](domain-recall.md).
 
-## What you can try
+## Test a local Linux candidate
 
-- Record a claim, supersede it causally via `--causes`, then submit an uncaused competing claim and inspect the value-free `!CONFLICT ... => ARBITRATION_REQUIRED` marker in `NORM/2` output.
-- Project bounded KV-cached context (`64..=16384` tokens) with `known_prefix_hash` short-circuiting and retrieve oversized `@blob` / `@claim` payloads and O(1) provenance via `deref`.
-- Synchronize independent stores with CRDT `admin sync` and verify live read-only `FileDigest` / `LeaseUntilMs` anchor drift without mutating the store.
-- Run the full [verification suite](../CONTRIBUTING.md#run-the-checks) (`l0`–`l3`), including `SimFs` `sim_fs_cut_sweep()` power-loss crash verification, independently of any LLM or network service.
+Use Linux x86-64, Bash, Python 3.11+, `jq`, `unzip`, `sha256sum` and the source build tools. Run these commands from the root of the checkout. The packaging script builds a Linux binary and places the same executable, lockfile and notices in both archives.
 
-The source tree uses `workspace.blood` and `package.lock` (6 locked pure Blood packages: `bitmap`, `graph`, `jsonrpc`, `regex`, `trie`, `verify`), built-in EN↔ZH concept synsets, and a separate `norma_eval` package. It ships without prebuilt binaries, external benchmark datasets, or deployment automation.
+```bash
+bash scripts/package-linux.sh
+version=$(./target/release/norma --version | cut -d' ' -f2)
+pyz="norma-${version}-linux-x86_64.pyz"
+bundle="norma-${version}-linux-x64.mcpb"
+(cd target && sha256sum -c "$pyz.sha256" "$bundle.sha256")
+python3 -B scripts/check-mcp-registry.py --candidate-bundle "target/$bundle" --json
+bash scripts/test-preview.sh "target/$pyz"
+(
+  set -euo pipefail
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  export NORMA_BIN="$scratch/native server"
+  unzip -p "target/$bundle" server/norma > "$NORMA_BIN"
+  chmod 700 "$NORMA_BIN"
+  python3 -B -m unittest -v scripts/test_client_consistency.py
+)
+```
+
+The installer test uses temporary home, store and Codex configuration directories. It checks the demo, replacement, independent fork, restart, merge, provenance, failed upgrade and uninstall. If Codex is on `PATH`, it also exercises all four tools through the temporary registration and restarts the client.
+
+For a one-time demo run `python3 "target/$pyz"`. To keep a local installation, use `--install`. The installed link is `~/.local/opt/norma-preview-v2/norma`. Only `--codex-add` registers the server and creates a fresh private directory under `~/.local/share/norma-preview-v2-*`. Record the exact path printed. To remove this registration, stop clients and run `codex mcp remove norma-preview-v2`, then `python3 "target/$pyz" --uninstall`. The uninstaller preserves data. The seven-tool 0.4.4 client continues to use `norma-preview`.
+
+Candidate hashes describe a particular local build. Only the separately approved release process updates published hashes. Compare clean builds on matched hosts before distribution.
 
 ## Compatibility limits
 
-On-disk v2 stores use 3 files (`norma.log`, zstd `norma.snap`, `norma.blobs`) plus `norma.lock`. Legacy `0.4.x` (`NMG1`) snapshots and tampered files fail closed with `"rebuild required"`. Always test upgrades on disposable directories and keep backups private. File permissions (`0700`/`0600`) do not encrypt data, and redaction can miss novel secrets. See [Security and privacy](../SECURITY.md).
+| Input | Read-only client | Writer | Recovery |
+| --- | --- | --- | --- |
+| Empty private directory | Opens without creating files | Creates v2 files on demand | Use a separate directory for each trust boundary |
+| V2 log, snapshot and blobs | CLI and MCP read with directory mode 0500 and files 0400 | Use 0700 and 0600 | Restart, compact and recheck active tips |
+| Torn v2 log tail | Reads valid prefix and reports damage | Recovers the complete prefix before appending | Preserve an offline copy first |
+| Empty, truncated or modified v2 snapshot | Fails with `rebuild required` | Fails before replacing the snapshot | Restore a known-good offline copy in a separate directory |
+| [Synthetic 0.4.2 and 0.4.4 NMG1 samples](../scripts/fixtures/legacy/README.md) | Rejected without mutation | Rejected before creating v2 files | Open a copy with the matching legacy binary |
 
-The [Apache-2.0 license](../LICENSE) covers Norma's source. Check [THIRD_PARTY.md](../THIRD_PARTY.md) before redistributing binaries or data.
+V2 stores contain `norma.log`, a chunked zstd `norma.snap`, `norma.blobs` and `norma.lock` as needed. On a format error, stop all clients, preserve the whole directory offline and work from a copy. Do not delete a snapshot or run compaction to force a conversion. For NMG1, use the original version to inspect verified facts and re-enter them in a fresh v2 directory. There is no automatic NMG1 migration. Keep the old store and executable until the new projected values and conflicts are verified. A rollback uses the original store and its original version.
+
+File modes do not encrypt data. See [Security and privacy](../SECURITY.md) before importing anything and [third-party notices](../THIRD_PARTY.md) before redistributing binaries.
+
+[Initial Rust source preview](https://github.com/veritaswiki/Norma/tree/e8264d9c5681d9637ed8cd410b0c7cf56a633bb5) · [Historical results](../README.md#reproduce-the-results)

@@ -9,9 +9,11 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 - 写入 `9090` 时通过 `--causes` 指明它替换的旧记录 ID：下次投影只会返回 `svc:api.port = "9090"`，不会再读到 `8080`。
 - 另一个工具不带因果前驱直接写入 `7070`：DAG 折叠自动识别分叉（`Contested`），输出不含冲突值的 `!CONFLICT ... => ARBITRATION_REQUIRED` 标记，直到包含全部冲突分叉 ID 的合并写入完成仲裁。
 
-[命令行示例](#命令行示例) · [接入 MCP](#接入-mcp) · [架构](#架构) · [复现实测结果](#复现实测结果) · [开发计划](docs/development-plan.zh-CN.md)
+[命令行示例](#命令行示例) · [接入 MCP](#接入-mcp) · [架构](#架构) · [复现实测结果](#复现实测结果) · [开发计划](docs/development-plan.zh-CN.md) · [离线同步](docs/offline-sync.md)
 
 **[源码预览版](docs/source-preview.md)**：请在可信的单用户机器上使用临时目录与合成数据试用。导入数据前请阅读[安全与隐私说明](SECURITY.md)。
+
+**版本边界**　下方下载链接指向已发布的 0.4.4，使用七个工具和 NMG1 存储。本文的 CLI、四工具 MCP 和评测对应 2.0.0 源码。请使用新目录，旧库的处理方法见[兼容性说明](docs/source-preview.md#compatibility-limits)。
 
 ### 已发布的二进制预览版（v0.4.4）
 
@@ -27,30 +29,45 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 
 **[Linux 原生 MCP 包](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · 支持原生扩展包的客户端可安装 `.mcpb`。
 
-## 命令行示例（Norma v2.0.0 源码构建）
+## 命令行示例
 
-需要 Git、Blood `0.0.26`、Clang 16+、Bash 和 `jq`。
+从源码构建 Norma 2.0.0 需要 Git、Blood `0.0.26`、Clang 16+、Bash 和 `jq`。首次构建需要联网获取锁定依赖。
 
 ```bash
 git clone https://github.com/veritaswiki/Norma.git
 cd Norma
-blood build --release norma_cli.main -o target/release/norma
+bash scripts/fetch-blood-deps.sh
+mkdir -p target/release
+blood build --frozen --release norma_cli.main -o target/release/norma
 ```
 
-写入初始观测、执行因果替换，再模拟一个未读取更新的独立分叉写入：
+以下示例在临时库中替换端口、制造冲突，再把两条分支合并成已核实的值。每次调用都启动新进程，退出后自动清理临时库。
 
 ```bash
-DATA_DIR=$(mktemp -d)
-norma() { ./target/release/norma --data-dir "$DATA_DIR" "$@"; }
+(
+  set -euo pipefail
+  store=$(mktemp -d)
+  trap 'rm -rf -- "$store"' EXIT
+  demo_norma() { ./target/release/norma --data-dir "$store" "$@" --json; }
+  demo_port() { demo_norma claim --space default --slot svc:api.port --value "$1" --trust verified --evidence "demo:$1" "${@:2}"; }
+  demo_context() { demo_norma project --space default --query 'svc:api port' --max-tokens 256 | jq -r .full_text; }
 
-old=$(norma claim --space default --slot svc:api.port --value 8080 --trust verified --evidence demo:8080 --json | jq -er .claim.id)
-norma claim --space default --slot svc:api.port --value 9090 --trust verified --evidence demo:9090 --causes "$old" --json | jq .superseded_ids
-norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
+  old=$(demo_port 8080 | jq -er .claim.id)
+  demo_port 9090 --causes "$old" | jq .superseded_ids
+  demo_context
 
-# 未声明因果前驱的并发写入 -> Contested 冲突分叉
-norma claim --space default --slot svc:api.port --value 7070 --trust verified --evidence demo:7070 --json | jq .conflict_id
-norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
+  demo_port 7070 | jq -er .conflict_id
+  demo_context
+
+  tips=$(demo_norma inspect --space default --contested |
+    jq -er '.contested[] | select(.slot == "svc:api.port") | .tip_ids | join(",")')
+  merged=$(demo_port 9443 --causes "$tips" | jq -er .claim.id)
+  demo_context
+  demo_norma deref "$merged" --provenance | jq -r '.provenance[].id'
+)
 ```
+
+三次投影依次显示 `9090`、隐藏分支值的 `!CONFLICT … ARBITRATION_REQUIRED`、`9443`。这里的 `9443` 是示例中已核实的结果。真实冲突要先核实，再把所有当前分支 ID 传给 `--causes`。收到 `stale resurrection blocked` 时，重新投影并核对最新值与 `head_seq`。见[两个客户端交错写入与重启](docs/mcp.md#two-clients-and-a-restart)。
 
 其他原生 v2 命令：`norma deref <id> --provenance --json`、`norma inspect --doctor --json`、`norma project --since-seq <seq>`（因果增量投影）、`norma project --as-of-ms <ms|ISO>`（历史时间点回放）、`norma admin sync <dir-or.jsonl>`（含 Blob 的多智能体 CRDT 收敛）、`norma admin compact`、`norma admin export --format jsonl|backup|markdown --out <path>`，以及 `./scripts/package-linux.sh`（确定性 Linux `.pyz` 与 `.mcpb` 打包）。
 
@@ -76,28 +93,31 @@ Norma v2 收敛为 **5 个 Blood 包**，能力边界由编译器强制校验（
 
 ```bash
 python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
+python3 -B -m scripts.memory_eval.domain_recall --check
 ```
 
 或单独运行 `--release` 构建的 `norma-eval`：
 
 ```bash
-blood build --release norma_eval.main -o target/release/norma-eval
+blood build --frozen --release norma_eval.main -o target/release/norma-eval
 ./target/release/norma-eval --truth-decay-bench --json
 ./target/release/norma-eval --ultra-strict --json
 ./target/release/norma-eval --crash-sweep --json
 ```
 
-| Norma v2.0.0（Blood `0.0.26`）实测门禁 | 实测结果（`--release`） |
-| --- | --- |
-| 工作区生产代码量（零 `unsafe`、零 FFI） | 5 包合计 **8,214 SLOC**（不含 `norma_eval` 为 `6,489`，`0` 条 lint 告警） |
-| 发布二进制体积（`norma`，仅动态链接 `libc.so.6`） | **3.23 MiB**（`3,389,856 B`），支持 `scripts/package-linux.sh` 确定性 `.pyz`/`.mcpb` |
-| `verify-memory-value.py`（`exact` / `anchor` / `paraphrase` / `translated` 中→英） | **12/12** · **12/12** · **12/12** · **12/12**（`6/6` 硬门禁全通过） |
-| 真值衰减与 CRDT 基准（`500` 次替换、`20` 冲突合并、`25` 反洗白、`10+10` 漂移） | **PASS**（`0` 过期命中、`20/20` 分叉与合并、`0` 漂移写盘） |
-| 对抗、OOD、性能与安全门禁（`G01`–`G21`） | **21/21 PASS**（`G08` 1 万条 `proj p99=345us`、`22 MiB RSS`；`G18` 1 万条混合读写 `proj p99=510us`、`inspect p99=4us`、`50` stat 缓存锚点 `p99=1.42ms`、`RegionDigest` 0 误漂移；`G19` OOD/3跳/`as_of_ms`/作用域遮蔽/CRDT Blob；`G20` `since_seq` 增量 + 100% KV 前缀 + 16K MCP 合法 JSON；`G21` 分块 v3 快照 + 0 字节闭环拒开 + 孤儿清理 + `lazy_lock` 只读 + 宿主预言机阻断） |
-| `SimFs` `sim_fs_cut_sweep()` 断电崩溃全扫描 + `FaultFs` | **PASS**（`22` 条 I/O 边界、`720` 次崩溃恢复校验、`0` 失败） |
-| MCP 原生 4 工具评测（`mem_claim` / `mem_project` / `mem_deref` / `mem_inspect`） | **12/12** 离线回放 + Mock OpenAI 实测通过，零 `$ref`/`anyOf` |
+本地 Linux 验证使用 Blood `0.0.26` 的 Release 构建，完整命令、环境与限制见[进度和验收记录](docs/development-plan.zh-CN.md)。以下数字来自合成数据。
 
-### 历史基线：v0.4.3 严公平评测（Rust 基线对比 BM25）
+| 检查 | 结果 |
+| --- | --- |
+| 真实 CLI 和 stdio MCP 进程 | 21 项通过，覆盖并发更新、仲裁、只读、重启、旧格式拒开、分段读取和离线同步 |
+| 记忆价值回归 | 精确、锚点、英文改写、中文跨语言各 12/12，硬性检查 6/6 |
+| [跨领域检索](docs/domain-recall.md) | 48/48 首条命中且上下文可见，无答案查询 0/16 误召回，预算 256 token |
+| [状态回放](docs/domain-recall.md) | 两种投影模式各 360/360，重启后排名和正文一致。另测 40 条改写，38 条排第一，40 条进入前五 |
+| Truth-Decay 和 CRDT | 500 次更新后无过期命中，20 组分叉与合并通过 |
+| G01–G21 与模拟断电 | 21/21 通过，22 条 I/O 边界，共 720 次恢复校验 |
+| [Linux 本地候选包](docs/source-preview.md#test-a-local-linux-candidate) | 同工具链独立重建，核对 `.pyz` 和 `.mcpb` 的程序与依赖清单 |
+
+### 历史基线 · v0.4.3 固定条件评测（Rust 基线对比 BM25）
 
 保留历史版本基准以便对比（固定公开数据集，Phase 1 零 LLM / 零向量；Phase 2 使用 DeepSeek V4.1 Flash，上下文 `<= 4,400` tok）：
 

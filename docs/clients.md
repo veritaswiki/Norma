@@ -1,5 +1,24 @@
 # Local MCP clients · 本地 MCP 客户端
 
+## Source 2.0.0 · 四工具源码版
+
+Use the [v2 candidate guide](source-preview.md#test-a-local-linux-candidate) or configure a local executable with the [MCP example](mcp.md). The v2 installer and Codex registration use `norma-preview-v2`. Give it a new directory. The published seven-tool client continues to use `norma-preview` and its original data.
+
+Linux x86-64 上已在临时配置中通过 Codex CLI 0.180.0 app-server 调用 `mem_claim`、`mem_project`、`mem_deref` 和 `mem_inspect`，并在重启后读回更新。安装包测试会清理临时注册，模拟失败升级并比对卸载前后的库内容。MCPB 内的程序还通过了含空格路径下的 CLI 和 stdio 进程测试。此处未验证其他图形客户端或模型自主选用工具。
+
+Run the following after building the Linux candidate. The preview script skips Codex registration when the CLI is absent. The replay uses local stdio and synthetic inputs. It requires no model credentials.
+
+```bash
+version=$(./target/release/norma --version | cut -d' ' -f2)
+bash scripts/test-preview.sh "target/norma-${version}-linux-x86_64.pyz"
+python3 -B scripts/memory_eval/eval_mcp_tool_calling.py --mode replay --json
+python3 -B -m unittest -v scripts/test_client_consistency.py
+```
+
+For a real update, pass the observed claim ID in `causes` or the observed `head_seq` in `read_cut_seq`. See [two clients and a restart](mcp.md#two-clients-and-a-restart). The following section documents older client versions.
+
+## Published 0.4.x · 七工具已发布版本
+
 Norma provides a local stdio MCP server. [Verify and install the preview](linux-preview.md) first. The one-shot demo deletes its temporary server. For [Codex](https://developers.openai.com/codex/mcp/), use the separate `--codex-add` step in that guide, then `codex mcp get norma-preview`. Remove with `codex mcp remove norma-preview`.
 
 Norma 提供本地 stdio MCP 服务。先按[试用说明](linux-preview.md)校验并执行 `--install`，一次性演示不保留程序。Codex 另行执行 `--codex-add`，用上面的命令检查和移除。
@@ -124,13 +143,13 @@ With 0.4.2, Codex 0.179.0 app-server, Pi 1.10.0 (built-in MCP) and VS Code 1.151
 0.4.2 上，Codex 0.179.0 app-server、Pi 1.10.0 内置 MCP 和 VS Code 1.151.1 各跑通七项工具，Pi 无需第三方桥接。另一次测试用同一临时目录，前一个客户端退出后才启动下一个：Codex 写入 8080，Pi 按返回的 ID 替换为 9090，VS Code 独立写入 7070。三者重启后都读到冲突。这验证了顺序交接，不代表并发编辑、网络同步或模型自主选工具。Claude Code 两次健康检查通过，agy 只验证了配置保留。
 
 1. Call `mem_status` with `{"space_id":"default"}`. A tool list is insufficient. 调用工具，不能只看列表。
-2. Follow the [port example](mcp.md). Use the first returned ID as `supersedes_id` for 9090. Check that 8080 disappears. 按示例用首次返回的 ID 显式替换，确认旧值消失。
+2. Follow the [0.4.4 port example](https://github.com/veritaswiki/Norma/blob/v0.4.4/docs/mcp.md). Use the first returned ID as `supersedes_id` for 9090. Check that 8080 disappears. 按示例用首次返回的 ID 显式替换，确认旧值消失。
 3. Write 7070 independently without `supersedes_id`, `frame_id` or `read_cut_seq`. Restart on the same store. `mem_compile` should show `!CONFLICT` and `ARBITRATION_REQUIRED`. 独立写入 7070，重启后在同一库和空间确认冲突。不要把冲突当作端口探测结果。
 
 Use a positive `byte_limit` (1–16384) or omit it. Unlike 0.4.1, 0.4.2 rejects explicit zero for both `byte_limit` and `deref_byte_limit`, and corrects `action` and `verdict` hints. Stop clients and remove registrations before [uninstalling](linux-preview.md). Data stays on disk.
 
 请传正数 `byte_limit`（1–16384）或省略。0.4.1 传零可能返回默认长度；0.4.2 拒绝显式为零的 `byte_limit` 和 `deref_byte_limit`，并修正了 `action` 和 `verdict` 提示。先停客户端、移除注册，再[卸载](linux-preview.md)，数据保留。
 
-For a reproducible local stdio replay of this lifecycle (`mem_status`, 8080→9090 supersede, stale/invalid rejection, 7070 conflict, and post-restart conflict compile) or an OpenAI-compatible `tool_calls` live run using environment credentials (`NORMA_EVAL_BASE_URL`, `NORMA_EVAL_API_KEY`, `NORMA_EVAL_MODEL`), run `python3 -B scripts/memory_eval/eval_mcp_tool_calling.py --mode replay --json`.
+For the seven-tool protocol use the [0.4.4 source](https://github.com/veritaswiki/Norma/tree/v0.4.4). The replay command at the top of this page exercises v2.
 
-如需本地可复跑的 stdio 确定性回放（覆盖 `mem_status`、8080→9090 显式替换、旧值与非法参数拒绝、7070 冲突及重启后编译冲突），或通过环境变量（`NORMA_EVAL_BASE_URL`、`NORMA_EVAL_API_KEY`、`NORMA_EVAL_MODEL`）运行 OpenAI 兼容 `tool_calls` 在线评测，可执行 `python3 -B scripts/memory_eval/eval_mcp_tool_calling.py --mode replay --json`。
+七工具协议和回放请使用 0.4.4 标签的源码。本页顶部的回放脚本使用 v2 四工具协议。

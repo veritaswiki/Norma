@@ -4,7 +4,7 @@ This example runs the same port change as the [CLI walkthrough](../README.md#try
 
 ## Run a round trip
 
-Build `norma` with `blood build --release norma_cli.main -o target/release/norma`. From the repository root, run the following Python 3.9+ snippet. It sends one NDJSON JSON-RPC 2.0 message per line and waits for each reply.
+Build `norma` with the [frozen source build](../README.md#try-the-cli). From the repository root, run the following Python 3.9+ snippet. It sends one NDJSON JSON-RPC 2.0 message per line and waits for each reply.
 
 ```bash
 python3 - <<'PY'
@@ -69,7 +69,7 @@ The `NORM/2` output shows `svc:api.port = "9090"` and omits `"8080"`. Python clo
 | --- | --- |
 | `mem_claim` | Append a causal `fact`, `rule`, `procedure`, `blob`, or `retract` claim; supports `causes`, `scope_session`, and workspace-confined `anchor_file` / `region_start` / `region_end` anchors. |
 | `mem_project` | Project deterministic KV-cached or delta (`since_seq`) `NORM/2` context within `max_tokens` (`64..=16384`) using compact structured JSON (`verbose: true` for full structs), optional `known_prefix_hash`, `as_of_ms` time travel, `include_evidence`, and `explain`. |
-| `mem_deref` | Fetch bounded (`<= 16 KiB`) claim/blob payloads and O(1) causal provenance chains by ID. |
+| `mem_deref` | Read claims, blob slices and causal parents by ID within a 16 KiB response. Explicit requests take precedence over ancestors. |
 | `mem_inspect` | Inspect space counts (`active`, `contested`, `tentative`, `historical`, `drifted`), conflict/drift lists, `as_of_ms` point-in-time views, slot history, and store `doctor` health (including torn-tail & orphan-temp diagnostics). |
 
 All 4 tool schemas are flat Draft 2020-12 JSON Schema objects with property descriptions and enums, zero `$ref`, `$defs`, `oneOf`, `anyOf`, or `allOf`, and reject unknown fields (`-32602`). `norma mcp` uses `lazy_lock` by default so multiple MCP/CLI clients can coexist and read-only tools serve `chmod 0500/0400` stores cleanly (`--read-only` forces strictly read-only mode; `--workspace-dir` confines file/region anchors).
@@ -89,6 +89,72 @@ For clients that use `mcpServers`, replace both absolute paths below. Create an 
 }
 ```
 
-## Update only what you observed
+## Two clients and a restart
 
-Pass `causes: [prior_claim_id]` (or `read_cut_seq`) when updating a slot you have already read. Writing an uncaused competing claim on an occupied `Single` slot creates a `Contested` fork and surfaces a value-free `!CONFLICT ... => ARBITRATION_REQUIRED` marker in `mem_project`. Resolve a fork atomically by passing all contested tip IDs in `causes`.
+Run this example from the repository root with Python 3.11+. It uses the repository's [stdio client](../scripts/memory_eval/eval_mcp_tool_calling.py), a second CLI process and a new private directory. The example assumes an independent check confirmed `9443`.
+
+```bash
+python3 -B - <<'PY'
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+from scripts.memory_eval.eval_mcp_tool_calling import DEFAULT_BIN, McpStdioClient, sanitized_env
+
+slot = "svc:api.port"
+with tempfile.TemporaryDirectory() as root:
+    store = str(Path(root) / "store")
+    env = sanitized_env(root)
+
+    def open_client():
+        return McpStdioClient(str(DEFAULT_BIN), store, env, 10)
+
+    def call(client, tool, **args):
+        ok, payload, message = client.call_tool(tool, {"space": "default", **args})
+        assert ok, message
+        return payload
+
+    def project(client):
+        return call(client, "mem_project", query="svc:api port", max_tokens=256)
+
+    with open_client() as reader:
+        first = call(reader, "mem_claim", slot=slot, value="8080")["claim"]
+        cut = project(reader)["head_seq"]
+        raw = subprocess.check_output(
+            [DEFAULT_BIN, "--data-dir", store, "claim", "--slot", slot, "--value",
+             "9090", "--causes", first["id"], "--json"], env=env, timeout=10)
+        assert json.loads(raw)["superseded_ids"] == [first["id"]]
+
+        ok, _, reason = reader.call_tool("mem_claim", {
+            "space": "default", "slot": slot, "value": "7070", "read_cut_seq": cut,
+        })
+        assert not ok and "stale resurrection blocked" in reason, reason
+        fresh = project(reader)
+        assert '"9090"' in fresh["full_text"]
+        print("Stale write rejected. New read point", fresh["head_seq"])
+
+        # A separate independent observation deliberately creates a fork.
+        fork = call(reader, "mem_claim", slot=slot, value="7070")
+        assert fork["status"] == "contested"
+
+    with open_client() as restarted:
+        text = project(restarted)["full_text"]
+        assert "ARBITRATION_REQUIRED" in text and '"9090"' not in text and '"7070"' not in text
+        conflict, = call(restarted, "mem_inspect", list_contested=True)["contested"]
+        assert conflict["conflict_id"] == fork["conflict_id"]
+        tips = conflict["tip_ids"]
+        merge = call(restarted, "mem_claim", slot=slot, value="9443", causes=tips)
+        assert len(tips) == 2 and set(merge["superseded_ids"]) == set(tips)
+        text = project(restarted)["full_text"]
+        assert '"9443"' in text and "!CONFLICT" not in text
+        print(text)
+PY
+```
+
+Use the observed claim IDs in `causes`, or the observed `head_seq` in `read_cut_seq`. A future cut is invalid. An old cut that would replace a superseded parent fails. Read again before deciding whether to update. Omitting both pointers or using cut zero reports an independent observation. Passing only one contested parent leaves other branches live. The v2 write API rejects `frame_id`. A prefix hash controls text reuse.
+
+Retry keys are scoped to a space and held in bounded memory. Recheck current state after a restart. Each trust boundary needs its own store. A space filters claims and their returned provenance, while blob IDs refer to the store-wide content catalog.
+
+The compact `mem_project` JSON payload has a 32 KiB ceiling. If a large ranked list does not fit, the server returns its leading hits with `truncated: true`. A very large context can itself be shortened. Retry with a lower `limit`, smaller `max_tokens` or less metadata. Never treat an empty, truncated result as proof that no evidence exists. Use CLI `project --json` for a complete local ranking.
+
+For `mem_deref`, request up to 20 IDs and a positive `byte_limit` up to 16384. This limit applies to blob bytes. On `truncated`, continue with fewer IDs or advance a blob's `byte_offset` by its **returned** `byte_len`. A UTF-8 page ends at a complete scalar. If a tiny budget yields zero bytes, retry with at least four bytes available. Binary slices can omit `text_utf8`. For a long chain, request the next parent IDs separately.

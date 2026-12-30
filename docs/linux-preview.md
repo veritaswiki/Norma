@@ -2,6 +2,10 @@
 
 [Linux](#linux) · [macOS](#macos) · [MCPB](#native-mcp-bundle--原生-mcp-包)
 
+This page covers the published seven-tool 0.4.4 preview. For the four-tool source build, see the [v2 candidate guide](source-preview.md#test-a-local-linux-candidate).
+
+本页适用于已发布的七工具 0.4.4 预览版。四工具源码版的构建、隔离安装和兼容性见 [v2 候选包指南](source-preview.md)。
+
 ## Linux
 
 Download the `.pyz` and `.sha256` from [Linux Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) into one directory. The `.pyz` is a ZIP containing the native executable and a standard-library Python launcher. Requires Python 3.9+, glibc 2.39+, libgcc_s, `sha256sum`, `/proc` and an executable temporary directory. Checked on Debian 13 and GitHub's hosted Ubuntu runner. No Rust, root, model or account needed for the demo.
@@ -98,8 +102,11 @@ The release uses GitHub's hosted Ubuntu x86-64 runner and Rust 1.95.0 with rust-
 
 发行包由 GitHub 托管的 Ubuntu 构建机生成，另在 Debian 13 上验证。请在相同系统镜像与工具链中重复构建并比较摘要。跨系统构建的字节可能不同。版本取自工作区，依赖按锁文件构建，ZIP 顺序和时间戳固定。保留包内许可、依赖清单、内置数据与 Rust 标准库声明；系统动态库不随包分发。公开发布前再次核对实际内容。测试脚本在临时配置中运行，只有 PATH 中有 Codex 时才测注册。
 
+To rebuild 0.4.4 use its [tagged source](https://github.com/veritaswiki/Norma/tree/v0.4.4). To check an existing verified download from this checkout, put it in `target/` and run the commands below. The current packaging script builds v2.
+
+复构旧版请使用 0.4.4 标签对应的源码。使用当前仓库验收已下载的旧版时，先核对摘要，再把文件放入 `target/`。
+
 ```bash
-bash scripts/package-linux.sh
 bash scripts/test-preview.sh target/norma-0.4.4-linux-x86_64.pyz
 python3 -m zipfile -l target/norma-0.4.4-linux-x86_64.pyz
 ```

@@ -2,7 +2,11 @@
 
 [Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) · [Installation and recovery](linux-preview.md) · [Native MCP bundle](../packaging/mcp-registry/README.md)
 
-1. Confirm the public source revision and version. Rebuild in two clean directories, compare digests and inspect notices. Check the executable's glibc symbols, architecture and dynamic dependencies. Run the preview tests with Codex in PATH. Test offline as a non-root user without Cargo or a C compiler and with `/proc` mounted. Confirm a broken upgrade preserves the old executable and uninstall preserves real test data.
+## Candidate and published versions · 候选版与已发布版
+
+The current source builds 2.0.0. The installation commands and literal digests on this page refer to published 0.4.4 downloads. Keep the website, registry URL and published digests unchanged while validating the [local candidate](source-preview.md#test-a-local-linux-candidate). Before distribution, complete the [independent review](../SECURITY.md) and document the source revision, build environment and signing status.
+
+1. Confirm the public source revision and version. Rebuild in two clean directories, compare digests and inspect notices. Check the executable's glibc symbols, architecture and dynamic dependencies. Run the preview tests with Codex in PATH. Test offline as a non-root user without Blood or a C compiler and with `/proc` mounted. Confirm a broken upgrade preserves the old executable and uninstall preserves real test data.
 2. With separate approval, attach the exact `.pyz`, its `.sha256` and the recording to the fixed GitHub Release. Publish the digest separately. Verify anonymously from a fresh machine **before** offering this command to users. If any bytes change, regenerate the digest and repeat verification. Never reuse a released tag for changed bytes.
 
 ```bash
@@ -17,8 +21,10 @@ Build the Linux zipapp and MCPB together with `bash scripts/package-linux.sh`.
 Check that `server/norma` is executable and byte-identical to the zipapp's
 `norma`. Inspect the notices, validate the manifest, then test tool discovery,
 writes and reads across a restart using a private temporary directory.
-Run the [registry checks](../packaging/mcp-registry/README.md) on the selected
-MCPB. Upload each archive with its own SHA-256 file.
+Run the [registry checks](../packaging/mcp-registry/README.md) with
+`--candidate-bundle` on the selected MCPB and its sibling zipapp. Test the
+extracted server with `scripts/test_client_consistency.py`. Use `--bundle`
+only when the registry metadata points to the exact candidate version and digest. Upload each archive with its own SHA-256 file.
 
 Linux 两种包应包含同一份可执行文件和许可声明。用临时库验证工具发现、写入和重启读取，
 再逐包核对摘要。GitHub 发布与 MCP 目录上架分开处理。
@@ -36,9 +42,10 @@ change the bytes. Record which image produced the selected archive and put
 its digest in both READMEs and the site. If neither image is available, leave
 that platform pending and preserve prior assets.
 
-Native builds use Rust's bundled Mach-O linker. The packager derives a UUID
-from the stripped executable with the UUID field zeroed, then ad hoc signs
-and verifies the staged copy with `codesign`. The packager leaves prebuilt
+Native v2 builds use the pinned Blood toolchain. The packager copies the
+executable to a temporary staging directory, removes any linker signature,
+derives a content UUID, then ad hoc signs and verifies the staged copy with
+`codesign`. The packager leaves prebuilt
 inputs supplied via `--binary` alone. Test the final signed archive on the
 selected runner. A valid ad hoc signature provides no publisher identity.
 
@@ -54,10 +61,19 @@ requires the repository owner, `run_smoke_test`, and an existing draft whose
 version and target match the selected revision. It verifies a clean rebuild
 before uploading. It never overwrites existing assets or publishes a release.
 
-Run `python3 -B scripts/check-release-parity.py --artifacts-dir target --json`
-with both zipapps and their checksum files in `target/`.
-Download the staged files and verify each checksum, including the MCPB digest
-against `server.json`. Use those exact digests for the docs and release notes.
+For an approved release, download the staged files and verify the hashes of the
+two zipapps and Linux MCPB. Use those exact digests in both READMEs, the site,
+release guides and `server.json`. Keep all three archives and their three
+checksum files in `dist/`. Validate this set against the updated metadata.
+
+```bash
+python3 -B scripts/check-release-parity.py --artifacts-dir dist --require-workspace-match --json
+python3 -B scripts/check-mcp-registry.py --bundle dist/*.mcpb --require-workspace-match --json
+```
+
+For the existing 0.4.4 release, run `check-release-parity.py --artifacts-dir dist`
+without the workspace equality flag. The v2-only manifest checker cannot
+validate a seven-tool bundle against the current native source manifest.
 Different compilers, linkers or system libraries may yield different binaries.
 If only documentation and checksums change, confirm that build inputs still
 match the tested revision. If packaging or code changes, rebuild before tagging.
