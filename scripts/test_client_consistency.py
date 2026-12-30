@@ -265,6 +265,21 @@ class ClientConsistency(unittest.TestCase):
             self.claim("9090", "--read-cut-seq", "2", error="read_cut_seq")
             self.assertEqual(self.project(client)["head_seq"], 1)
 
+    def test_same_head_store_replacement_invalidates_cached_mcp_results(self):
+        peer = self.store.parent / "replacement"
+        self.claim("fresh", store=peer)
+        with self.mcp() as client:
+            self.call(client, "mem_claim", slot=SLOT, value="previous", idempotency_key="retry")
+            self.assertIn("previous", self.project(client)["full_text"])
+            self.store.rename(self.store.parent / "original")
+            peer.rename(self.store)
+            current = self.project(client)
+            self.assertEqual(current["head_seq"], 1)
+            self.assertIn("fresh", current["full_text"])
+            self.assertNotIn("previous", current["full_text"])
+            saved = self.call(client, "mem_claim", slot=SLOT, value="now", idempotency_key="retry", read_cut_seq=1)
+            self.assertEqual(saved["claim"]["seq"], 2)
+
     def test_idempotency_keys_are_local_to_each_space(self):
         with self.mcp() as client:
             for i, space in enumerate(("red", "blue"), 1):
@@ -875,6 +890,185 @@ class ClientConsistency(unittest.TestCase):
                 self.cli("inspect", error="rebuild required")
                 self.claim("9090", error="rebuild required")
                 self.assertEqual(before, fingerprint(self.store))
+
+    def test_session_idempotency_survives_compaction_but_invalidates_on_store_change(self):
+        for peer in (False, True):
+            for read_first in (False, True):
+                with self.subTest(peer=peer, read_first=read_first):
+                    store = self.store.parent / f"idem-{peer}-{read_first}"
+                    store.mkdir(mode=0o700)
+                    with McpStdioClient(BIN, str(store), self.env, 10) as client:
+                        args = dict(space="synthetic", slot="service.port", value="8080",
+                                    idempotency_key="retry-after-compaction")
+                        first = self.call(client, "mem_claim", **args)
+                        expected_head = 1
+                        if peer:
+                            self.cli("claim", "--space", "synthetic", "--slot", "other.host",
+                                     "--value", "edge", store=store)
+                            expected_head = 2
+                        self.cli("admin", "compact", store=store)
+                        if read_first:
+                            proj = self.call(client, "mem_project", space="synthetic",
+                                             query="service port", max_tokens=256)
+                            self.assertEqual(proj["head_seq"], expected_head)
+                        retry = self.call(client, "mem_claim", **args)
+                        self.assertEqual(retry["claim"]["id"], first["claim"]["id"])
+                        self.assertEqual(retry, first)
+                        self.assertEqual(
+                            self.cli("inspect", store=store)["head_seq"], expected_head
+                        )
+
+        # Rollback to earlier backup and divergent higher-head store replacement
+        # must invalidate both wire_cache and idemp_cache (with or without a read).
+        for mode in ("rollback", "divergent"):
+            for read_first in (False, True):
+                with self.subTest(mode=mode, read_first=read_first):
+                    store = self.store.parent / f"div-{mode}-{read_first}"
+                    store.mkdir(mode=0o700)
+                    backup = self.store.parent / f"bak-{mode}-{read_first}"
+                    self.cli("claim", "--slot", SLOT, "--value", "base", store=store)
+                    self.cli("admin", "export", "--format", "backup", "--out", backup, store=store)
+                    replacement = self.store.parent / f"rep-{mode}-{read_first}"
+                    if mode == "divergent":
+                        replacement.mkdir(mode=0o700)
+                        for i in range(4):
+                            self.cli("claim", "--slot", f"alt.k{i}", "--value", f"div-{i}",
+                                     store=replacement)
+                    with McpStdioClient(BIN, str(store), self.env, 10) as client:
+                        args = dict(slot=SLOT, value="v2", idempotency_key="retry-key",
+                                    read_cut_seq=1)
+                        first = self.call(client, "mem_claim", **args)
+                        self.assertEqual(first["claim"]["seq"], 2)
+                        self.assertIn("v2", self.project(client)["full_text"])
+                        store.rename(self.store.parent / f"old-{mode}-{read_first}")
+                        (backup if mode == "rollback" else replacement).rename(store)
+                        expected_head = 1 if mode == "rollback" else 4
+                        if read_first:
+                            cur = self.project(client)
+                            self.assertEqual(cur["head_seq"], expected_head)
+                            self.assertNotIn("v2", cur["full_text"])
+                        second = self.call(
+                            client, "mem_claim", slot=SLOT, value="v-new",
+                            idempotency_key="retry-key",
+                            **({"read_cut_seq": 1} if mode == "rollback" else {}),
+                        )
+                        self.assertEqual(second["claim"]["seq"], expected_head + 1)
+                        self.assertNotEqual(second["claim"]["id"], first["claim"]["id"])
+
+    def test_concurrent_compaction_and_deref_never_report_corruption(self):
+        kept = self.cli("claim", "--kind", "blob", "--slot", "report.kept",
+                        "--hint", "kept", "--blob-data", "stable-body")["claim"]
+        blob_id, = kept["blobs"]
+        for i in range(10):
+            self.cli("claim", "--kind", "blob", "--slot", f"temp.{i}",
+                     "--hint", f"t{i}", "--blob-data", f"ephemeral-{i}")
+
+        def compact_loop():
+            for i in range(12):
+                self.cli("claim", "--kind", "blob", "--slot", "report.churn",
+                         "--hint", "churn", "--blob-data", f"orphan-{i}-" + ("x" * 128))
+                self.cli("admin", "compact")
+
+        def deref_loop():
+            with McpStdioClient(BIN, str(self.store), self.env, 10, read_only=True) as reader:
+                for _ in range(24):
+                    res = self.call(reader, "mem_deref", ids=[blob_id])
+                    self.assertEqual(res["blobs"][0]["text_utf8"], "stable-body")
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_comp = pool.submit(compact_loop)
+            f_r1 = pool.submit(deref_loop)
+            f_r2 = pool.submit(deref_loop)
+            f_comp.result()
+            f_r1.result()
+            f_r2.result()
+
+    def test_since_seq_rejects_future_and_reports_lease_and_anchor_drift(self):
+        ws = self.store.parent / "drift-ws"
+        ws.mkdir(mode=0o700)
+        cfg = ws / "app.cfg"
+        cfg.write_text("mode=v1\n")
+        self.cli("claim", "--slot", "cfg.file", "--value", "ok",
+                 "--workspace-dir", ws, "--anchor-file", "app.cfg")
+        self.cli("claim", "--slot", "tok.lease", "--value", "temp", "--lease-seconds", "0")
+        head = self.cli("inspect")["head_seq"]
+
+        # Future since_seq fails closed on both CLI and MCP.
+        self.cli("project", "--since-seq", str(head + 1), error="since_seq")
+        with self.mcp() as client:
+            self.call(client, "mem_project", since_seq=head + 1, error="since_seq")
+            # Mismatched known_prefix_hash with since_seq must emit ACTIVE_TRUTHS.
+            mismatch = self.call(client, "mem_project", since_seq=head,
+                                 known_prefix_hash="b3:0000000000000000")
+            self.assertFalse(mismatch["prefix_unchanged"])
+            self.assertIn("[ACTIVE_TRUTHS]", mismatch["full_text"])
+            # Expired lease surfaces ^ DRIFTED even when since_seq == head.
+            lease_delta = self.call(client, "mem_project", since_seq=head, verbose=True)
+            self.assertIn("^ DRIFTED", lease_delta["delta_since_block"])
+            self.assertIn("tok.lease", lease_delta["delta_since_block"])
+            self.assertNotIn("unchanged=true", lease_delta["delta_since_block"])
+            # File anchor drift surfaces ^ DRIFTED at since_seq == head.
+            cfg.write_text("mode=v2\n")
+            file_delta = self.call(client, "mem_project", since_seq=head,
+                                   check_anchors=True, workspace_dir=str(ws), verbose=True)
+            self.assertIn("^ DRIFTED", file_delta["delta_since_block"])
+            self.assertIn("cfg.file", file_delta["delta_since_block"])
+            self.assertNotIn("unchanged=true", file_delta["delta_since_block"])
+
+    def test_structured_mcp_caps_and_non_frontier_tentative_listing(self):
+        # P2-7a: Verified + Hypothesis on the same slot both match counts and list.
+        self.cli("claim", "--slot", "svc.mode", "--value", "prod", "--trust", "verified")
+        hyp = self.cli("claim", "--slot", "svc.mode", "--value", "canary",
+                       "--trust", "hypothesis", "--session", "probe")["claim"]
+        insp = self.cli("inspect", "--tentative")
+        self.assertEqual(insp["counts"]["tentative"], 1)
+        self.assertEqual([c["id"] for c in insp["tentative"]], [hyp["id"]])
+
+        with self.mcp() as client:
+            # P2-5: oversized mem_claim evidence stays valid ClaimResponse JSON <= 16 KiB.
+            big_claim = self.call(client, "mem_claim", slot="big.ev", value="kept",
+                                  evidence="E" * 18_000)
+            self.assertTrue(big_claim["truncated"])
+            self.assertNotIn("preview", big_claim)
+            self.assertEqual(big_claim["claim"]["slot"], "big.ev")
+            self.assertLessEqual(
+                len(json.dumps(big_claim, ensure_ascii=False, separators=(",", ":")).encode()),
+                16384,
+            )
+            # P2-5: oversized claim deref stays valid DerefResponse JSON <= 16 KiB.
+            big_val = "word " * 3000
+            cid = self.call(client, "mem_claim", slot="deref.big", value=big_val)["claim"]["id"]
+            dr = self.call(client, "mem_deref", ids=[cid, big_claim["claim"]["id"]])
+            self.assertLessEqual(
+                len(json.dumps(dr, ensure_ascii=False, separators=(",", ":")).encode()),
+                16384,
+            )
+            self.assertIn("claims", dr)
+            self.assertNotIn("preview", dr)
+
+            # P2-4 & P2-5: 50 tentative claims trigger structured mem_inspect cap and verbose fallback.
+            for i in range(50):
+                self.call(client, "mem_claim", space="cap_sp", slot=f"idea.{i:03d}",
+                          value="x" * 350, trust="hypothesis", evidence="note " * 80)
+            capped_insp = self.call(client, "mem_inspect", space="cap_sp",
+                                    list_tentative=True, include_doctor=True, limit=50)
+            self.assertTrue(capped_insp["truncated"])
+            self.assertNotIn("preview", capped_insp)
+            self.assertEqual(capped_insp["space_claims"], 50)
+            self.assertEqual(capped_insp["counts"]["tentative"], 50)
+            self.assertTrue(capped_insp["doctor"]["healthy"])
+            self.assertLessEqual(
+                len(json.dumps(capped_insp, ensure_ascii=False, separators=(",", ":")).encode()),
+                16384,
+            )
+            verbose_proj = self.call(client, "mem_project", space="cap_sp",
+                                     query="idea", include_tentative=True,
+                                     verbose=True, limit=50, max_tokens=2048)
+            self.assertTrue(verbose_proj.get("truncated"))
+            self.assertLessEqual(
+                len(json.dumps(verbose_proj, ensure_ascii=False, separators=(",", ":")).encode()),
+                32768,
+            )
 
 
 if __name__ == "__main__":
