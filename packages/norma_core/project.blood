@@ -135,14 +135,18 @@ pub fn resolve_winning_scopes(entries: [SlotScopeEntry], target_scope: Scope) ->
 
 pub fn scope_is_winner(winners: Map<str, Vec<Scope>>, slot: str, scope: Scope) -> bool {
     if winners.is_empty() { return true }
-    let .Some(ws) = winners.get_view_str(slot) else { return false }
+    let .Some(ws) = winners.get_view_str(slot) else { return true }
     for s in ws { if s == scope { return true } }
     false
 }
 
 priv fn tc_str(s: str) -> TokenCounter { let c = TokenCounter.new(); c.extend_bytes(std.bytes.of_str(s)); c }
 priv fn tc_line(s: str) -> TokenCounter { TokenCounter.merge(tc_str(s), tc_str("\n")) }
-priv fn push_overflow(mut ov: Vec<str>, handle: str) { if ov.len() < 64u64 { ov.push(handle.clone()) } }
+priv fn push_overflow(mut ov: Vec<str>, handle: str) {
+    if ov.len() >= 64u64 { return }
+    for h in ov { if h == handle { return } }
+    ov.push(handle.clone())
+}
 
 priv fn filter_and_sort_truths(truths: [Claim], target: Scope, winners: Map<str, Vec<Scope>>, corroborated_ids: Set<str>) -> Vec<Claim> {
     let sorted_in: Vec<Claim> = Vec.with_capacity(truths.len())
@@ -260,7 +264,10 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
     let tc_empty_delta = TokenCounter.merge(tc_do, tc_dc)
 
     let kh_matched = match input.known_prefix_hash { .Some(kh) => kh == prefix_hash || kh == short_hash, .None => false }
-    let prefix_unchanged = input.since_seq.is_some() || kh_matched
+    let prefix_unchanged = match input.known_prefix_hash {
+        .Some(_) => kh_matched
+        .None => input.since_seq.is_some()
+    }
     let emitted_prefix = if prefix_unchanged { "" } else { cp.prefix_block.clone() }
     let emitted_claim_ids: Vec<str> = []; let emitted_set: Set<str> = Set.new()
     if !prefix_unchanged || kh_matched {

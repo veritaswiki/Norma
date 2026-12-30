@@ -1293,7 +1293,7 @@ test "v2.2 Tombstone cleanup >64 updates, warm-vs-cold prefix_hash parity, Set s
             assert !p_pfx.hits.is_empty() && p_pfx.hits[0].claim.id == prev_id
             assert std.text.contains(p_pfx.hits[0].line, "rev_80")
 
-            // Cardinality.Set O(1) append + since_seq per-tip delta + clamped future since_seq
+            // Cardinality.Set O(1) append + since_seq per-tip delta + future since_seq fail-closed
             let seq_before_set = s.head_seq()
             for j in 1u64..=5u64 {
                 let _ = s.claim(ClaimRequest {
@@ -1305,8 +1305,7 @@ test "v2.2 Tombstone cleanup >64 updates, warm-vs-cold prefix_hash parity, Set s
             }
             let p_set_delta = s.project(ProjectRequest { since_seq: .Some(seq_before_set), now_ms: .Some(12_000i64) })?
             assert std.text.contains(p_set_delta.delta_since_block, "eng_1") && std.text.contains(p_set_delta.delta_since_block, "eng_5")
-            let p_future_seq = s.project(ProjectRequest { since_seq: .Some(s.head_seq() + 999u64), now_ms: .Some(12_000i64) })?
-            assert std.text.contains(p_future_seq.delta_since_block, "unchanged=true")
+            assert (try s.project(ProjectRequest { since_seq: .Some(s.head_seq() + 999u64), now_ms: .Some(12_000i64) })) is .Err(StoreError.InvalidInput { field: "since_seq", .. })
 
             // Populate >60 diverse slots/trusts/rules so truth_table exceeds small max_tokens cap
             for k in 1u64..=65u64 {
@@ -1899,5 +1898,250 @@ test "P3-5 partial-tail zero and magic symmetry in log and blob parsers" {
         ok_magic.push_bytes(valid.view_of()); ok_magic.push_bytes(b"BLB1\xde\xad")
         let cat_m = parse_blobs_catalog(ok_magic.view_of(), false)?
         assert cat_m.had_torn_tail && cat_m.metas.len() == 1u64
+    }
+}
+
+test "P2-2 & P2-3 future since_seq fail-closed, lease expiry and file drift deltas at since_seq == head" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir_mode("/p22-ws", 0o700u32)?
+        std.sys.Fs.write("/p22-ws/app.cfg", b"port=8080\n".to_vec())?
+        let h_cfg = hash_file_anchor("app.cfg", .Some("/p22-ws"))?
+
+        let s = Store.open("/p22-db", StoreConfig {})?
+        defer Store.close(move s)
+
+        // Future since_seq fails closed even on empty store
+        let err_empty = match try s.project(ProjectRequest { since_seq: .Some(1u64), now_ms: .Some(1_000i64) }) {
+            .Err(StoreError.InvalidInput { field, reason }) => field == "since_seq" && reason == "exceeds store head"
+            _ => false
+        }
+        assert err_empty
+
+        // 1. Single leased claim: unchanged before expiry, ^ DRIFTED at since_seq == head after expiry
+        let _ = s.claim(ClaimRequest {
+            space: "lease_sp", slot: "token.lease",
+            payload: .Fact { value: "ephemeral_val", value_type: .Text, cardinality: .Single },
+            anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }],
+            now_ms: .Some(1_000i64),
+        })?
+        // Superseded leased claim must NOT emit spurious drift after its old lease passes
+        let old_l = s.claim(ClaimRequest {
+            space: "lease_sp", slot: "token.renewed",
+            payload: .Fact { value: "old_val", value_type: .Text, cardinality: .Single },
+            anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }],
+            now_ms: .Some(1_000i64),
+        })?
+        let _ = s.claim(ClaimRequest {
+            space: "lease_sp", slot: "token.renewed",
+            payload: .Fact { value: "permanent_val", value_type: .Text, cardinality: .Single },
+            causes: [old_l.claim.id.clone()],
+            now_ms: .Some(1_100i64),
+        })?
+        let head1 = s.head_seq()
+        assert (try s.project(ProjectRequest { space: "lease_sp", since_seq: .Some(head1 + 1u64), now_ms: .Some(1_500i64) })) is .Err(StoreError.InvalidInput { field: "since_seq", .. })
+
+        let p_before = s.project(ProjectRequest { space: "lease_sp", since_seq: .Some(head1), now_ms: .Some(1_500i64) })?
+        assert std.text.contains(p_before.delta_since_block, "unchanged=true")
+
+        let p_after = s.project(ProjectRequest { space: "lease_sp", since_seq: .Some(head1), now_ms: .Some(2_500i64) })?
+        assert !std.text.contains(p_after.delta_since_block, "unchanged=true")
+        assert std.text.contains(p_after.delta_since_block, "^ DRIFTED") && std.text.contains(p_after.delta_since_block, "token.lease")
+        assert !std.text.contains(p_after.delta_since_block, "token.renewed")
+
+        // 2. Contested slot where one branch's lease expires -> resolves to surviving branch at since_seq == head
+        let _ = s.claim(ClaimRequest {
+            space: "contest_sp", slot: "db.route",
+            payload: .Fact { value: "temp_canary", value_type: .Text, cardinality: .Single },
+            session: "s1", anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }],
+            now_ms: .Some(1_000i64),
+        })?
+        let _ = s.claim(ClaimRequest {
+            space: "contest_sp", slot: "db.route",
+            payload: .Fact { value: "steady_primary", value_type: .Text, cardinality: .Single },
+            session: "s2",
+            now_ms: .Some(1_000i64),
+        })?
+        let head2 = s.head_seq()
+        let pc_before = s.project(ProjectRequest { space: "contest_sp", since_seq: .Some(head2), now_ms: .Some(1_500i64) })?
+        assert std.text.contains(pc_before.delta_since_block, "unchanged=true")
+        let pc_after = s.project(ProjectRequest { space: "contest_sp", since_seq: .Some(head2), now_ms: .Some(2_500i64) })?
+        assert !std.text.contains(pc_after.delta_since_block, "unchanged=true")
+        assert std.text.contains(pc_after.delta_since_block, "steady_primary") && std.text.contains(pc_after.delta_since_block, "~ [")
+
+        // 3. FileDigest anchor drift at since_seq == head with check_anchors=true
+        let _ = s.claim(ClaimRequest {
+            space: "file_sp", slot: "app.port",
+            payload: .Fact { value: "8080", value_type: .Int, cardinality: .Single },
+            anchors: [.FileDigest { path: "app.cfg", blake3_hex: h_cfg }],
+            now_ms: .Some(1_000i64),
+        })?
+        let head3 = s.head_seq()
+        let pf_ok = s.project(ProjectRequest { space: "file_sp", since_seq: .Some(head3), check_anchors: true, workspace_dir: .Some("/p22-ws"), now_ms: .Some(1_500i64) })?
+        assert std.text.contains(pf_ok.delta_since_block, "unchanged=true")
+
+        std.sys.Fs.write("/p22-ws/app.cfg", b"port=9090\n".to_vec())?
+        let pf_drift = s.project(ProjectRequest { space: "file_sp", since_seq: .Some(head3), check_anchors: true, workspace_dir: .Some("/p22-ws"), now_ms: .Some(1_600i64) })?
+        assert !std.text.contains(pf_drift.delta_since_block, "unchanged=true")
+        assert std.text.contains(pf_drift.delta_since_block, "^ DRIFTED") && std.text.contains(pf_drift.delta_since_block, "app.port")
+    }
+}
+
+test "P2-7a/b/c non-frontier tentative warm vs cold, space_claims, and CachedFrame built_now_ms recency guard" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/p27-db"
+        let (warm_tent_ids, warm_after_resolve_ids) = {
+            let s = Store.open(dir, StoreConfig {})?
+            defer Store.close(move s)
+
+            // P2-7a: warm cache on Active slot, then add concurrent Hypothesis -> non-frontier Tentative
+            let r_act = s.claim(ClaimRequest {
+                space: "alpha", slot: "cfg.flag",
+                payload: .Fact { value: "enabled", value_type: .Text, cardinality: .Single },
+                trust: .Verified, session: "s1", now_ms: .Some(1_000i64),
+            })?
+            let _ = s.claim(ClaimRequest {
+                space: "alpha", slot: "hyp.only",
+                payload: .Fact { value: "maybe", value_type: .Text, cardinality: .Single },
+                trust: .Hypothesis, session: "s1", now_ms: .Some(1_500i64),
+            })?
+            // Warm CachedSpace before adding non-frontier tentative claim so patch_cached_space_incremental runs
+            let i_warm0 = s.inspect(InspectRequest { space: .Some("alpha"), list_tentative: true, now_ms: .Some(2_000i64) })?
+            assert i_warm0.counts.get_view_str("tentative") == .Some(1u64) && i_warm0.tentative.len() == 1u64
+
+            let r_nf_tent = s.claim(ClaimRequest {
+                space: "alpha", slot: "cfg.flag",
+                payload: .Fact { value: "disabled_guess", value_type: .Text, cardinality: .Single },
+                trust: .Hypothesis, session: "s2", now_ms: .Some(2_500i64),
+            })?
+            let i_warm1 = s.inspect(InspectRequest { space: .Some("alpha"), list_tentative: true, now_ms: .Some(3_000i64) })?
+            assert i_warm1.counts.get_view_str("tentative") == .Some(2u64) && i_warm1.tentative.len() == 2u64
+            let ids1: Vec<str> = []
+            for tc in i_warm1.tentative { ids1.push(tc.id.clone()) }
+
+            // Cold reopen at this point must match warm store
+            let ro1 = Store.open_ro(dir)?
+            defer Store.close(move ro1)
+            let i_cold1 = ro1.inspect(InspectRequest { space: .Some("alpha"), list_tentative: true, now_ms: .Some(3_000i64) })?
+            assert i_cold1.counts.get_view_str("tentative") == .Some(2u64) && i_cold1.tentative.len() == 2u64
+            let cold_ids1: Vec<str> = []
+            for tc in i_cold1.tentative { cold_ids1.push(tc.id.clone()) }
+            assert cold_ids1 == ids1
+
+            // Supersede both active and non-frontier tentative -> incremental patch cleans extra_tentative_indices
+            let _ = s.claim(ClaimRequest {
+                space: "alpha", slot: "cfg.flag",
+                payload: .Fact { value: "confirmed", value_type: .Text, cardinality: .Single },
+                trust: .Verified, session: "s3", causes: [r_act.claim.id.clone(), r_nf_tent.claim.id.clone()],
+                override_stale: true, now_ms: .Some(4_000i64),
+            })?
+            let i_warm2 = s.inspect(InspectRequest { space: .Some("alpha"), list_tentative: true, now_ms: .Some(4_500i64) })?
+            assert i_warm2.counts.get_view_str("tentative") == .Some(1u64) && i_warm2.tentative.len() == 1u64
+            let ids2: Vec<str> = []
+            for tc in i_warm2.tentative { ids2.push(tc.id.clone()) }
+
+            // P2-7b: space_claims (None when store-wide, exact when space given, as_of_ms-aware)
+            let _ = s.claim(ClaimRequest {
+                space: "beta", slot: "other.k",
+                payload: .Fact { value: "bval", value_type: .Text, cardinality: .Single },
+                now_ms: .Some(1_000i64),
+            })?
+            let i_all = s.inspect(InspectRequest { now_ms: .Some(5_000i64) })?
+            assert i_all.total_claims == 5u64 && i_all.space_claims.is_none()
+            assert !std.text.contains(std.json.encode(i_all), "\"space_claims\"")
+
+            let i_alpha = s.inspect(InspectRequest { space: .Some("alpha"), now_ms: .Some(5_000i64) })?
+            assert i_alpha.total_claims == 5u64 && i_alpha.space_claims == .Some(4u64)
+            assert std.text.contains(std.json.encode(i_alpha), "\"space_claims\":4")
+
+            let i_alpha_asof = s.inspect(InspectRequest { space: .Some("alpha"), as_of_ms: .Some(2_000i64), now_ms: .Some(5_000i64) })?
+            assert i_alpha_asof.total_claims == 5u64 && i_alpha_asof.space_claims == .Some(2u64)
+
+            let i_missing = s.inspect(InspectRequest { space: .Some("no_such_space"), now_ms: .Some(5_000i64) })?
+            assert i_missing.total_claims == 5u64 && i_missing.space_claims == .Some(0u64)
+
+            // P2-7c: CachedFrame built_now_ms rejects earlier explicit now_ms & requires exact now_ms on recency queries
+            let t_base: i64 = 1_000_000_000i64
+            let _ = s.claim(ClaimRequest {
+                space: "rec_sp", slot: "deploy.release",
+                payload: .Fact { value: "release_v42", value_type: .Text, cardinality: .Single },
+                now_ms: .Some(t_base + 500_000i64),
+            })?
+            // Warm frame at later now_ms (t_base + 1_000_000) where temporal recency boost applies
+            let pr_late = s.project(ProjectRequest { space: "rec_sp", query: "latest release", now_ms: .Some(t_base + 1_000_000i64) })?
+            assert pr_late.hits.len() == 1u64
+            let has_temp_late = for ch in pr_late.hits[0].channels { if ch == "temporal" { break true } } else { false }
+            assert has_temp_late
+
+            // Earlier explicit now_ms (before claim creation) must NOT hit cached frame built at later now_ms
+            let pr_early = s.project(ProjectRequest { space: "rec_sp", query: "latest release", now_ms: .Some(t_base) })?
+            assert pr_early.hits.len() == 1u64
+            let has_temp_early = for ch in pr_early.hits[0].channels { if ch == "temporal" { break true } } else { false }
+            assert !has_temp_early && pr_early.hits[0].score_milli < pr_late.hits[0].score_milli
+
+            // Later now_ms within FRAME_TTL_MS (+1_800_000ms = 30 min) on recency query must recompute (not hit stale frame)
+            let pr_later = s.project(ProjectRequest { space: "rec_sp", query: "latest release", now_ms: .Some(t_base + 2_800_000i64) })?
+            assert pr_later.hits.len() == 1u64 && pr_later.hits[0].score_milli < pr_late.hits[0].score_milli
+
+            // Direct unit check on frame_hit_valid for non-recency vs recency queries
+            let dummy_fr = CachedFrame {
+                expires_ms: 10_000i64 + FRAME_TTL_MS, head_seq: 1u64, anchors_sig: "",
+                built_now_ms: 10_000i64, valid_from_ms: I64_MIN_S, valid_until_ms: I64_MAX_S,
+                response: pr_late,
+            }
+            assert !frame_hit_valid(dummy_fr, 1u64, "", 9_999i64, false)
+            assert frame_hit_valid(dummy_fr, 1u64, "", 10_000i64, false)
+            assert frame_hit_valid(dummy_fr, 1u64, "", 10_500i64, false)
+            assert frame_hit_valid(dummy_fr, 1u64, "", 10_000i64, true)
+            assert !frame_hit_valid(dummy_fr, 1u64, "", 10_500i64, true)
+
+            (move ids1, move ids2)
+        }
+        assert warm_tent_ids.len() == 2u64
+        let ro2 = Store.open_ro(dir)?
+        defer Store.close(move ro2)
+        let i_cold2 = ro2.inspect(InspectRequest { space: .Some("alpha"), list_tentative: true, now_ms: .Some(4_500i64) })?
+        assert i_cold2.counts.get_view_str("tentative") == .Some(1u64) && i_cold2.tentative.len() == 1u64
+        assert i_cold2.tentative[0].id == warm_after_resolve_ids[0]
+    }
+}
+
+test "P3-2 broad_keys entity fallback above 512 postings matches warm and cold deterministically" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/p32-broad-entity"
+        let warm_ids: Vec<str> = {
+            let s = Store.open(dir, StoreConfig { durability: .Bulk })?
+            defer Store.close(move s)
+            // Warm space index early so incremental patching exercises entity_postings > 512.
+            // Slot key "x:y" (after '.') is in entity_postings (520 > 512), NOT a slot_trie prefix,
+            // and yields empty q_terms/q_tris so recall MUST use broad_keys entity_postings fallback.
+            let _ = s.claim(ClaimRequest {
+                space: "broad", slot: "item0.x:y",
+                payload: .Fact { value: "item_0", value_type: .Text, cardinality: .Single },
+                trust: .Axiom, now_ms: .Some(1_000i64),
+            })?
+            let _ = s.project(ProjectRequest { space: "broad", query: "x:y", limit: 8u64, now_ms: .Some(2_000i64) })?
+
+            for i in 1u64..520u64 {
+                let tr = if i % 100u64 == 0u64 { norma_core.Trust.Axiom } else { norma_core.Trust.Verified }
+                let _ = s.claim(ClaimRequest {
+                    space: "broad", slot: "item$i.x:y",
+                    payload: .Fact { value: "item_$i", value_type: .Text, cardinality: .Single },
+                    trust: tr, now_ms: .Some((1_000u64 + i).to_i64()),
+                })?
+            }
+            let pw = s.project(ProjectRequest { space: "broad", query: "x:y", limit: 10u64, now_ms: .Some(10_000i64) })?
+            assert pw.hits.len() == 10u64
+            let ids: Vec<str> = []
+            for h in pw.hits { ids.push(h.claim.id.clone()) }
+            move ids
+        }
+
+        let ro = Store.open_ro(dir)?
+        defer Store.close(move ro)
+        let pc = ro.project(ProjectRequest { space: "broad", query: "x:y", limit: 10u64, now_ms: .Some(10_000i64) })?
+        assert pc.hits.len() == 10u64
+        let cold_ids: Vec<str> = []
+        for h in pc.hits { cold_ids.push(h.claim.id.clone()) }
+        assert warm_ids == cold_ids
     }
 }

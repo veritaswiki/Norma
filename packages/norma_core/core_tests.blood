@@ -1129,3 +1129,80 @@ test "v2.2.1 Redactor strict KV exemptions, quoted split-secret tokens, and CJK 
     let cjk_mix = tokenize_terms("从介质")
     assert !cjk_mix.contains("从") && cjk_mix.contains("介") && cjk_mix.contains("介质")
 }
+
+test "P3-2 & P3-3 Projector overflow dedup, since_seq with known_prefix_hash, and scope_is_winner absent slot" {
+    // (a) overflow_handles deduplication across prefix + frontier_deltas + ranked_delta
+    let truths: Vec<Claim> = []
+    for i in 0u64..12u64 {
+        truths.push(mk_fact_claim(
+            i + 1u64,
+            "svc.overflow_$i",
+            "long_payload_value_for_overflow_dedup_testing_slot_$i",
+            .Verified,
+            "s1",
+            [],
+            [],
+            (100u64 + i).to_i64(),
+        ))
+    }
+    let ov_claim = truths[11].clone()
+    let ov_handle = "@claim:${ov_claim.short_id()}"
+    let ctx_ov = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 12u64, budget_tokens: MIN_BUDGET_TOKENS,
+        since_seq: .Some(1u64), known_prefix_hash: .Some("b3:0000000000000000"),
+        frontier_deltas: [FrontierDelta { kind: .Added, slot: ov_claim.slot.clone(), claim: .Some(ov_claim.clone()) }],
+        truth_table: truths,
+        ranked_delta: [
+            RankedClaim { claim: ov_claim.clone(), score_milli: 2000u64, channels: ["lex"], blobs: [] },
+            RankedClaim { claim: ov_claim, score_milli: 1500u64, channels: ["concept"], blobs: [] },
+        ],
+    })?
+    assert ctx_ov.incomplete
+    let seen_ov: Set<str> = Set.new()
+    let ov_hits: u64 = 0u64
+    for h in ctx_ov.overflow_handles {
+        assert seen_ov.insert(h.clone())
+        if h == ov_handle { ov_hits += 1u64 }
+    }
+    assert ov_hits == 1u64
+
+    // (b) since_seq + mismatched known_prefix_hash => prefix_unchanged == false and emits prefix block
+    let c1 = mk_fact_claim(1u64, "svc.port", "9090", .Verified, "s1", [], [], 100i64)
+    let ctx_mis = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 1u64, budget_tokens: 512u32,
+        since_seq: .Some(1u64), known_prefix_hash: .Some("b3:0000000000000000"),
+        truth_table: [c1.clone()],
+    })?
+    assert !ctx_mis.prefix_unchanged
+    assert ctx_mis.prefix_block.contains("[ACTIVE_TRUTHS]") && ctx_mis.prefix_block.contains("9090")
+    assert ctx_mis.full_text.contains("[ACTIVE_TRUTHS]") && ctx_mis.delta_since_block == "[DELTA_SINCE seq=1 head=1 unchanged=true]"
+    assert estimate_tokens(ctx_mis.full_text) == ctx_mis.tokens_used
+
+    // Matching known_prefix_hash with since_seq stays prefix_unchanged == true
+    let ctx_match = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 1u64, budget_tokens: 512u32,
+        since_seq: .Some(1u64), known_prefix_hash: .Some(ctx_mis.prefix_hash.clone()),
+        truth_table: [c1.clone()],
+    })?
+    assert ctx_match.prefix_unchanged && ctx_match.prefix_block.is_empty()
+
+    // (c) since_seq + .None known_prefix_hash keeps prefix_unchanged == true
+    let ctx_none = project(ProjectInput {
+        space: "default", target_scope: Scope.global(), head_seq: 1u64, budget_tokens: 512u32,
+        since_seq: .Some(1u64), known_prefix_hash: .None,
+        truth_table: [c1],
+    })?
+    assert ctx_none.prefix_unchanged && ctx_none.prefix_block.is_empty()
+    assert ctx_none.delta_since_block == "[DELTA_SINCE seq=1 head=1 unchanged=true]"
+    assert estimate_tokens(ctx_none.full_text) == ctx_none.tokens_used
+
+    // (d) scope_is_winner returns true on absent slot (parity with recall.blood slot_scope_wins)
+    let ws = Scope { workspace: .Some("w1") }
+    let sparse_winners = resolve_winning_scopes([
+        SlotScopeEntry { slot: "present.slot", scope: ws.clone(), kind: .Active },
+    ], ws)
+    assert !sparse_winners.is_empty()
+    assert scope_is_winner(sparse_winners, "absent.slot", Scope.global())
+    assert scope_is_winner(sparse_winners, "present.slot", ws)
+    assert !scope_is_winner(sparse_winners, "present.slot", Scope.global())
+}

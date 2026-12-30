@@ -12,7 +12,7 @@ priv struct CachedSpace {
     pub valid_from_ms: i64, pub valid_until_ms: i64, pub counts: SpaceCounts, pub index: SpaceIndex,
     pub prefix_cache: Map<str, norma_core.CompiledPrefix>, pub frontier_hash_cache: Map<str, str>,
 }
-priv struct CachedFrame { pub expires_ms: i64, pub head_seq: u64, pub anchors_sig: str, pub valid_from_ms: i64, pub valid_until_ms: i64, pub response: ProjectResponse }
+priv struct CachedFrame { pub expires_ms: i64, pub head_seq: u64, pub anchors_sig: str, pub built_now_ms: i64, pub valid_from_ms: i64, pub valid_until_ms: i64, pub response: ProjectResponse }
 priv struct ActiveAnchorsCache { pub valid_from_ms: i64, pub valid_until_ms: i64, pub anchors: Vec<norma_core.Anchor> }
 priv struct StoreCache {
     pub spaces: Map<str, CachedSpace>, pub frames: Map<str, CachedFrame>,
@@ -28,7 +28,7 @@ pub linear struct Store {
     priv claim_id_first: Map<u64, u64>, priv claim_id_dups: Map<u64, Vec<u64>>,
     priv short_id_first: Map<u32, u64>, priv short_id_dups: Map<u32, Vec<u64>>,
     priv slot_hist_first: Map<u64, u64>, priv slot_hist_rest: Map<u64, Vec<u64>>,
-    priv space_counts: Map<str, u64>, priv anchored_slot_rep: Map<str, Map<str, u64>>,
+    priv space_counts: Map<str, u64>, priv anchored_slot_rep: Map<str, Map<str, u64>>, priv leased_slot_rep: Map<str, Map<str, u64>>,
     priv idempotency_idx: Map<str, u64>, priv blobs: BlobCatalog, priv cache: std.sync.Shared<std.sync.Mutex<StoreCache>>,
 }
 
@@ -48,6 +48,7 @@ priv fn slot_was_anchored(s: Store, space: str, scope: norma_core.Scope, slot: s
 priv fn index_claim_o1(
     c: norma_core.Claim, idx: u64, mut id_f: Map<u64, u64>, mut id_d: Map<u64, Vec<u64>>, mut sh_f: Map<u32, u64>, mut sh_d: Map<u32, Vec<u64>>,
     mut hi_f: Map<u64, u64>, mut hi_r: Map<u64, Vec<u64>>, mut sp_c: Map<str, u64>, mut anc_rep: Map<str, Map<str, u64>>,
+    mut lease_rep: Map<str, Map<str, u64>>,
 ) {
     multi_add_u64(mut id_f, mut id_d, claim_id_hash64(c.id), idx)
     if claim_id_prefix_u32(c.id) is .Some(p32) { multi_add_u32(mut sh_f, mut sh_d, p32, idx) }
@@ -57,6 +58,10 @@ priv fn index_claim_o1(
         let sk = norma_core.slot_key(c.scope, c.slot)
         let _ = anc_rep.update_or_insert(c.space.clone(), { => let m: Map<str, u64> = Map.new(); m.insert(sk.clone(), idx); m }, { mut m => m.insert(sk.clone(), idx) })
     }
+    if has_lease_anchor(c) {
+        let sk = norma_core.slot_key(c.scope, c.slot)
+        let _ = lease_rep.update_or_insert(c.space.clone(), { => let m: Map<str, u64> = Map.new(); m.insert(sk.clone(), idx); m }, { mut m => m.insert(sk.clone(), idx) })
+    }
 }
 
 priv fn claim_idx_of(s: Store, id: str) -> Option<u64> { lookup_claim_idx_raw(s.claims.view_of(), s.claim_id_first, s.claim_id_dups, id) }
@@ -65,20 +70,21 @@ priv struct ClaimIndices {
     pub missing_parents: Set<str>,
     pub id_f: Map<u64, u64>, pub id_d: Map<u64, Vec<u64>>, pub sh_f: Map<u32, u64>, pub sh_d: Map<u32, Vec<u64>>,
     pub hi_f: Map<u64, u64>, pub hi_r: Map<u64, Vec<u64>>, pub sp_c: Map<str, u64>, pub anc_rep: Map<str, Map<str, u64>>,
+    pub lease_rep: Map<str, Map<str, u64>>,
 }
 priv fn build_claim_indices(claims: [norma_core.Claim]) -> ClaimIndices {
     let id_f: Map<u64, u64> = Map.with_capacity(claims.len()); let id_d: Map<u64, Vec<u64>> = Map.new()
     let sh_f: Map<u32, u64> = Map.with_capacity(claims.len()); let sh_d: Map<u32, Vec<u64>> = Map.new()
     let hi_f: Map<u64, u64> = Map.with_capacity(claims.len()); let hi_r: Map<u64, Vec<u64>> = Map.new()
-    let sp_c: Map<str, u64> = Map.new(); let anc_rep: Map<str, Map<str, u64>> = Map.new()
-    for i in 0u64..claims.len() { index_claim_o1(claims[i], i, mut id_f, mut id_d, mut sh_f, mut sh_d, mut hi_f, mut hi_r, mut sp_c, mut anc_rep) }
+    let sp_c: Map<str, u64> = Map.new(); let anc_rep: Map<str, Map<str, u64>> = Map.new(); let lease_rep: Map<str, Map<str, u64>> = Map.new()
+    for i in 0u64..claims.len() { index_claim_o1(claims[i], i, mut id_f, mut id_d, mut sh_f, mut sh_d, mut hi_f, mut hi_r, mut sp_c, mut anc_rep, mut lease_rep) }
     let missing_parents: Set<str> = Set.new()
     for c in claims {
         for pid in c.causes {
             if lookup_claim_idx_raw(claims, id_f, id_d, pid).is_none() { let _ = missing_parents.insert(pid.clone()) }
         }
     }
-    ClaimIndices { missing_parents: move missing_parents, id_f: move id_f, id_d: move id_d, sh_f: move sh_f, sh_d: move sh_d, hi_f: move hi_f, hi_r: move hi_r, sp_c: move sp_c, anc_rep: move anc_rep }
+    ClaimIndices { missing_parents: move missing_parents, id_f: move id_f, id_d: move id_d, sh_f: move sh_f, sh_d: move sh_d, hi_f: move hi_f, hi_r: move hi_r, sp_c: move sp_c, anc_rep: move anc_rep, lease_rep: move lease_rep }
 }
 
 priv fn open_finish(
@@ -91,7 +97,7 @@ priv fn open_finish(
         data_dir: data_dir.clone(), cfg: cfg, lock_fd: move lock_fd, log_fd: move log_fd,
         log_size: log_size, snap_size: snap_size, chain_hash: chain_hash, head: head, disk_sig: move disk_sig, reload_gen: 0u64, had_torn_tail: had_torn, recovery_required: false,
         claims: move claims, missing_parents: move ci.missing_parents, claim_id_first: move ci.id_f, claim_id_dups: move ci.id_d, short_id_first: move ci.sh_f, short_id_dups: move ci.sh_d,
-        slot_hist_first: move ci.hi_f, slot_hist_rest: move ci.hi_r, space_counts: move ci.sp_c, anchored_slot_rep: move ci.anc_rep,
+        slot_hist_first: move ci.hi_f, slot_hist_rest: move ci.hi_r, space_counts: move ci.sp_c, anchored_slot_rep: move ci.anc_rep, leased_slot_rep: move ci.lease_rep,
         idempotency_idx: Map.new(), blobs: move blobs,
         cache: std.sync.Shared.new_mutex(StoreCache { spaces: Map.new(), frames: Map.new(), active_anchors: Map.new(), anchor_cache: Map.new(), redactor: .None }),
     }
@@ -222,7 +228,7 @@ priv fn reload_store_from_consistent(mut s: Store, move cr: ConsistentRead) {
     let ci = build_claim_indices(all.view_of())
     s.log_size = cr.rep.valid_end; s.snap_size = cr.snap.snap_bytes; s.head = cr.rep.head_seq; s.chain_hash = cr.rep.chain_hash; s.disk_sig = move cr.sig; s.reload_gen += 1u64; s.had_torn_tail = torn
     s.claims = move all; s.missing_parents = move ci.missing_parents; s.claim_id_first = move ci.id_f; s.claim_id_dups = move ci.id_d; s.short_id_first = move ci.sh_f; s.short_id_dups = move ci.sh_d
-    s.slot_hist_first = move ci.hi_f; s.slot_hist_rest = move ci.hi_r; s.space_counts = move ci.sp_c; s.anchored_slot_rep = move ci.anc_rep; s.blobs = move cr.blobs; s.idempotency_idx.clear()
+    s.slot_hist_first = move ci.hi_f; s.slot_hist_rest = move ci.hi_r; s.space_counts = move ci.sp_c; s.anchored_slot_rep = move ci.anc_rep; s.leased_slot_rep = move ci.lease_rep; s.blobs = move cr.blobs; s.idempotency_idx.clear()
     s.cache.with_mutex { mut c => c.spaces.clear(); c.frames.clear(); c.active_anchors.clear() }
 }
 
@@ -494,8 +500,15 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
             else { kept_d.push(di) }
         }
         cs.index.drifted_indices = move kept_d
+        let kept_et: Vec<u32> = Vec.with_capacity(cs.index.extra_tentative_indices.len())
+        for ei in cs.index.extra_tentative_indices {
+            let ec = s.claims[ei.to_u64()]
+            if !(ec.slot == claim.slot && ec.scope == claim.scope) { kept_et.push(ei) }
+        }
+        cs.index.extra_tentative_indices = move kept_et
         remove_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope)
 
+        let is_tent_frontier = false
         if post_fl.frontiers.get_view_str(sk) is .Some(fr) {
             match fr {
                 .Active { tips } => {
@@ -514,6 +527,7 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
                     }
                 }
                 .Tentative { .. } => {
+                    is_tent_frontier = true
                     for cu in target_order {
                         let already_alive = match cs.index.doc_by_cidx.get_view(cu) {
                             .Some(edid) => edid.to_u64() < cs.index.docs.len() && cs.index.docs[edid.to_u64()].alive
@@ -548,6 +562,13 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
                 .Retracted => add_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope, .Retracted)
             }
         }
+        if !is_tent_frontier && post_fl.history_by_slot.get_view_str(sk) is .Some(hids) {
+            for hid in hids {
+                if post_fl.status_by_id.get_view_str(hid) is .Some(.Tentative) && claim_idx_of(s, hid) is .Some(ci) {
+                    cs.index.extra_tentative_indices.push(ci.to_u32())
+                }
+            }
+        }
     }
     if cs.index.pending_truth_ids.len() >= 256u64 { flush_pending_truths(mut cs.index, s.claims.view_of()) }
     cs.prefix_cache.clear(); cs.frontier_hash_cache.clear(); cs.head_seq = claim.seq
@@ -564,7 +585,7 @@ priv fn ingest_claim_in_mem(mut s: Store, move claim: norma_core.Claim) {
     let touches_file_anc = was_anc || has_file_or_region_anchor(claim)
     let touches_any_anc = touches_file_anc || has_lease_anchor(claim)
     let new_cidx = s.claims.len()
-    index_claim_o1(claim, new_cidx, mut s.claim_id_first, mut s.claim_id_dups, mut s.short_id_first, mut s.short_id_dups, mut s.slot_hist_first, mut s.slot_hist_rest, mut s.space_counts, mut s.anchored_slot_rep)
+    index_claim_o1(claim, new_cidx, mut s.claim_id_first, mut s.claim_id_dups, mut s.short_id_first, mut s.short_id_dups, mut s.slot_hist_first, mut s.slot_hist_rest, mut s.space_counts, mut s.anchored_slot_rep, mut s.leased_slot_rep)
     let sp = claim.space.clone(); s.claims.push(claim.clone())
     s.cache.with_mutex { mut c =>
         // Cached responses carry the store-wide head even for other spaces.

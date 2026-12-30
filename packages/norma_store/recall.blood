@@ -276,6 +276,17 @@ priv fn docs_have_same_top_concepts(a: DocEntry, b: DocEntry) -> bool {
     true
 }
 
+priv fn push_broad_key(mut keys: Vec<(bool, str)>, is_entity: bool, key: str) {
+    for existing in keys { if existing.0 == is_entity && existing.1 == key { return } }
+    keys.push((is_entity, key.clone()))
+}
+
+priv fn intersect_broad_posting(p: Posting, mut bset: bitmap.Roaring, mut init: bool) {
+    if !init { posting_union_into(p, mut bset); init = true }
+    else if p is .Many(r) { bset.intersection_with(r) }
+    else if p is .One(x) { let kept = bset.contains(x); bset.clear(); if kept { let _ = bset.insert(x) } }
+}
+
 priv fn run_recall(
     req: ProjectRequest, claims: [norma_core.Claim], id_first: Map<u64, u64>, id_dups: Map<u64, Vec<u64>>,
     mut cs: CachedSpace, blobs: BlobCatalog, now_ms: i64,
@@ -340,11 +351,11 @@ priv fn run_recall(
             scored.push(ScoredDoc { doc_id: d.doc_id, score_milli: sc, channels: ["truth_table"], trust_r: tr, created_ms: c.created_ms, claim_id: c.id.clone(), exact_or_slot: false })
         }
     } else {
-        let cands = bitmap.Roaring.new(); let pfx_hits = bitmap.Roaring.new(); let broad_keys: Vec<str> = []; let has_unknown_tok = false
+        let cands = bitmap.Roaring.new(); let pfx_hits = bitmap.Roaring.new(); let broad_keys: Vec<(bool, str)> = []; let has_unknown_tok = false
         let prefix_terms: Set<str> = Set.new()
         for tok in raw_toks {
             let matched_tok = false
-            if cs.index.entity_postings.get_view_str(tok) is .Some(p) { matched_tok = true; if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { broad_keys.push(tok.clone()) } }
+            if cs.index.entity_postings.get_view_str(tok) is .Some(p) { matched_tok = true; if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { push_broad_key(mut broad_keys, true, tok) } }
             if cs.index.anchor_postings.get_view_str(tok) is .Some(p) { matched_tok = true; if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } }
             if cs.index.evidence_postings.get_view_str(tok) is .Some(p) { matched_tok = true; if posting_len(p) <= 256u64 { posting_union_into(p, mut cands) } }
             if tok.len() >= 3u64 {
@@ -363,7 +374,7 @@ priv fn run_recall(
             if !matched_tok && cs.index.term_postings.get_view_str(tok) is .None && tok.len() >= 3u64 { has_unknown_tok = true }
         }
         for qt in q_terms {
-            if cs.index.term_postings.get_view_str(qt) is .Some(p) { if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { broad_keys.push(qt.clone()) } }
+            if cs.index.term_postings.get_view_str(qt) is .Some(p) { if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { push_broad_key(mut broad_keys, false, qt) } }
             // A slot prefix already has a deterministic posting cap. Fuzzy
             // fallback is only needed for genuinely unknown query terms.
             else if qt.len() >= 3u64 && !prefix_terms.contains_str(qt) { has_unknown_tok = true }
@@ -385,10 +396,10 @@ priv fn run_recall(
         if cands.is_empty() && !broad_keys.is_empty() {
             let bset = bitmap.Roaring.new(); let init = false
             for bk in broad_keys {
-                if cs.index.term_postings.get_view_str(bk) is .Some(p) {
-                    if !init { posting_union_into(p, mut bset); init = true }
-                    else if p is .Many(r) { bset.intersection_with(r) }
-                    else if p is .One(x) { let kept = bset.contains(x); bset.clear(); if kept { let _ = bset.insert(x) } }
+                if bk.0 {
+                    if cs.index.entity_postings.get_view_str(bk.1) is .Some(p) { intersect_broad_posting(p, mut bset, mut init) }
+                } else {
+                    if cs.index.term_postings.get_view_str(bk.1) is .Some(p) { intersect_broad_posting(p, mut bset, mut init) }
                 }
             }
             if !bset.is_empty() {

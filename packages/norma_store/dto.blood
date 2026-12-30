@@ -49,6 +49,8 @@ pub struct InspectRequest {
 @derive(Eq, std.Json)
 pub struct InspectResponse {
     pub space: Option<str>, pub head_seq: u64, pub spaces: Vec<str>, pub total_claims: u64, pub total_blobs: u64,
+    @std.Json(omit_empty: true)
+    pub space_claims: Option<u64> = .None,
     pub counts: Map<str, u64>, pub contested: Vec<ConflictSummary>, pub tentative: Vec<norma_core.Claim>, pub drifted: Vec<norma_core.Claim>, pub history: Vec<norma_core.Claim>,
 }
 

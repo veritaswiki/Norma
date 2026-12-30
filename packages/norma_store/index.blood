@@ -95,6 +95,7 @@ priv struct SpaceIndex {
     pub graph_built: bool, pub graph: graph.CsrUnGraph<(), u16>,
     pub graph_entities: Set<str>, pub graph_anchors: Set<str>, pub graph_sources: Set<u32>,
     pub truth_doc_ids: Vec<u32>, pub pending_truth_ids: Vec<u32>, pub tentative_doc_ids: Vec<u32>,
+    pub extra_tentative_indices: Vec<u32>,
 }
 
 priv fn trust_rank(t: norma_core.Trust) -> u8 { match t { .Axiom => 4u8, .Verified => 3u8, .Corroborated => 2u8, .Hypothesis => 1u8 } }
@@ -425,6 +426,7 @@ priv fn build_space_index_from_items(
         graph_built: false, graph: graph.UnGraph.new<(), u16>().to_csr(),
         graph_entities: Set.new(), graph_anchors: Set.new(), graph_sources: Set.new(),
         truth_doc_ids: Vec.with_capacity(n_docs), pending_truth_ids: [], tentative_doc_ids: [],
+        extra_tentative_indices: [],
     }
     for i in 0u64..n_docs {
         let (cidx, is_tent) = raw_items[i]; let c = claims[cidx.to_u64()]

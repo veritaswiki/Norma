@@ -288,7 +288,7 @@ priv fn frame_cache_key(req: ProjectRequest, eff_as_of: Option<i64>) -> str {
 
 priv fn build_cached_space_as_of(s: Store, space: str, now_ms: i64, as_of_ms: Option<i64>, check_anchors: bool, intact: Map<str, bool>, asig: str) -> CachedSpace {
     let (vf, vu) = lease_window(s.claims.view_of(), space, now_ms)
-    let raw_items: Vec<(u32, bool)> = []; let contested: Vec<ContestedEntry> = []; let drifted_indices: Vec<u32> = []
+    let raw_items: Vec<(u32, bool)> = []; let contested: Vec<ContestedEntry> = []; let drifted_indices: Vec<u32> = []; let extra_tentative_indices: Vec<u32> = []
     let slot_scopes: Map<str, Vec<(norma_core.Scope, norma_core.ScopeSlotKind)>> = Map.new(); let corroborated_ids: Set<str> = Set.new()
     let tot = SpaceCounts { active: 0u64, contested: 0u64, tentative: 0u64, historical: 0u64, drifted: 0u64 }; let multi_idxs: Vec<u64> = []
     s.slot_hist_first.for_each { kh, i0 =>
@@ -318,6 +318,7 @@ priv fn build_cached_space_as_of(s: Store, space: str, now_ms: i64, as_of_ms: Op
         let fl = norma_core.fold_space(space, collect_causal_slice(s, c0.space, c0.scope, c0.slot, []).view_of(), rc_fold)
         let sc = slot_counts_from_fold(fl, sk); tot.active += sc.active; tot.contested += sc.contested; tot.tentative += sc.tentative; tot.historical += sc.historical; tot.drifted += sc.drifted
         for cid in fl.corroborated_ids.items() { let _ = corroborated_ids.insert(cid.clone()) }
+        let is_tent_frontier = false
         if fl.frontiers.get_view_str(sk) is .Some(fr) {
             match fr {
                 .Active { tips } => {
@@ -325,7 +326,10 @@ priv fn build_cached_space_as_of(s: Store, space: str, now_ms: i64, as_of_ms: Op
                     if is_set || tips.len() <= 1u64 { for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { raw_items.push((ci.to_u32(), false)) } } }
                     else { let bi: u64 = 0u64; for i in 1u64..tips.len() { if cmp_canonical_tip(tips[i], tips[bi]) == .Less { bi = i } }; if claim_idx_of(s, tips[bi].id) is .Some(ci) { raw_items.push((ci.to_u32(), false)) } }
                 }
-                .Tentative { tips } => for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { raw_items.push((ci.to_u32(), true)) } }
+                .Tentative { tips } => {
+                    is_tent_frontier = true
+                    for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { raw_items.push((ci.to_u32(), true)) } }
+                }
                 .Contested { conflict_id, tips } => if !tips.is_empty() {
                     let tids: Vec<u32> = Vec.with_capacity(tips.len()); for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { tids.push(ci.to_u32()) } }
                     if !tids.is_empty() { contested.push(make_contested_entry(conflict_id.clone(), tips[0].slot.clone(), c0.scope, move tids)); add_slot_scope_entry(mut slot_scopes, tips[0].slot, c0.scope, .Contested) }
@@ -334,19 +338,74 @@ priv fn build_cached_space_as_of(s: Store, space: str, now_ms: i64, as_of_ms: Op
                 .Retracted => add_slot_scope_entry(mut slot_scopes, c0.slot, c0.scope, .Retracted)
             }
         }
+        if !is_tent_frontier && sc.tentative > 0u64 && fl.history_by_slot.get_view_str(sk) is .Some(hids) {
+            for hid in hids {
+                if fl.status_by_id.get_view_str(hid) is .Some(.Tentative) && claim_idx_of(s, hid) is .Some(ci) {
+                    extra_tentative_indices.push(ci.to_u32())
+                }
+            }
+        }
     }
     let idx = build_space_index_from_items(move raw_items, move contested, move drifted_indices, move slot_scopes, move corroborated_ids, s.claims.view_of())
+    idx.extra_tentative_indices = move extra_tentative_indices
     CachedSpace { head_seq: s.head, check_files: check_anchors, anchors_sig: asig.clone(), built_now_ms: now_ms, valid_from_ms: vf, valid_until_ms: vu, counts: tot, index: move idx, prefix_cache: Map.new(), frontier_hash_cache: Map.new() }
 }
 
-priv fn compute_frontier_deltas(s: Store, req: ProjectRequest, base_seq: u64, now_ms: i64, eff_as_of: Option<i64>, intact: Map<str, bool>, shadowed: [norma_core.SlotScopeEntry]) -> Vec<norma_core.FrontierDelta> {
-    if base_seq >= s.head { return [] }
+priv fn compute_frontier_deltas(
+    s: Store, req: ProjectRequest, base_seq: u64, now_ms: i64, eff_as_of: Option<i64>,
+    intact: Map<str, bool>, shadowed: [norma_core.SlotScopeEntry], drifted_indices: [u32],
+) -> Vec<norma_core.FrontierDelta> {
+    let has_leased = match s.leased_slot_rep.get_view_str(req.space) { .Some(m) => !m.is_empty(), .None => false }
+    let has_anchored = req.check_anchors && match s.anchored_slot_rep.get_view_str(req.space) { .Some(m) => !m.is_empty(), .None => false }
+    if base_seq >= s.head && drifted_indices.is_empty() && !has_leased && !has_anchored { return [] }
     let winners = if shadowed.is_empty() { Map.new() } else { norma_core.resolve_winning_scopes(shadowed, req.target_scope) }
     let touched: Vec<(norma_core.Scope, str)> = []; let seen_sk: Set<str> = Set.new(); let i = s.claims.len()
     while i > 0u64 {
         i -= 1u64; let c = s.claims[i]; if c.seq <= base_seq { break }
         if c.space != req.space || !c.scope.subsumes(req.target_scope) || (eff_as_of is .Some(cut) && c.created_ms > cut) { continue }
         if seen_sk.insert(norma_core.slot_key(c.scope, c.slot)) { touched.push((c.scope.clone(), c.slot.clone())) }
+    }
+    for di in drifted_indices {
+        let dc = s.claims[di.to_u64()]
+        if dc.space != req.space || !dc.scope.subsumes(req.target_scope) || (eff_as_of is .Some(cut) && dc.created_ms > cut) { continue }
+        if seen_sk.insert(norma_core.slot_key(dc.scope, dc.slot)) { touched.push((dc.scope.clone(), dc.slot.clone())) }
+    }
+    if s.leased_slot_rep.get_view_str(req.space) is .Some(lmap) {
+        lmap.for_each { sk, rep_idx =>
+            if seen_sk.contains_str(sk) { return }
+            let rep = s.claims[rep_idx]
+            if !rep.scope.subsumes(req.target_scope) { return }
+            let has_expired = false
+            for ci in slot_hist_indices(s, req.space, rep.scope, rep.slot) {
+                let c = s.claims[ci]
+                if eff_as_of is .Some(cut) && c.created_ms > cut { continue }
+                for a in c.anchors {
+                    if a is .LeaseUntilMs { unix_ms } && unix_ms <= now_ms { has_expired = true; break }
+                }
+                if has_expired { break }
+            }
+            if has_expired && seen_sk.insert(sk.clone()) { touched.push((rep.scope.clone(), rep.slot.clone())) }
+        }
+    }
+    if req.check_anchors && s.anchored_slot_rep.get_view_str(req.space) is .Some(amap) {
+        amap.for_each { sk, rep_idx =>
+            if seen_sk.contains_str(sk) { return }
+            let rep = s.claims[rep_idx]
+            if !rep.scope.subsumes(req.target_scope) { return }
+            let has_drifted_anc = false
+            for ci in slot_hist_indices(s, req.space, rep.scope, rep.slot) {
+                let c = s.claims[ci]
+                if eff_as_of is .Some(cut) && c.created_ms > cut { continue }
+                for a in c.anchors {
+                    if norma_core.anchor_check_key(a) is .Some(ak) {
+                        let ok = match intact.get_view_str(ak) { .Some(v) => v, .None => true }
+                        if !ok { has_drifted_anc = true; break }
+                    }
+                }
+                if has_drifted_anc { break }
+            }
+            if has_drifted_anc && seen_sk.insert(sk.clone()) { touched.push((rep.scope.clone(), rep.slot.clone())) }
+        }
     }
     let deltas: Vec<norma_core.FrontierDelta> = []; let rc = norma_core.RealityCheck { now_ms: now_ms, as_of_ms: eff_as_of, check_files: req.check_anchors, intact_files: intact.clone() }
     for pair in touched {
@@ -357,16 +416,54 @@ priv fn compute_frontier_deltas(s: Store, req: ProjectRequest, base_seq: u64, no
             let has_set_claim = for pc in post_slice { if pc.scope == scope && pc.slot == slot && is_claim_set_fact(pc) { break true } } else { false }
             if !has_set_claim { continue }
         }
-        let pre_slice: Vec<norma_core.Claim> = []; for c in post_slice { if c.seq <= base_seq { pre_slice.push(c.clone()) } }
-        let pre_fl = norma_core.fold_space(req.space, pre_slice.view_of(), rc); let post_fl = norma_core.fold_space(req.space, post_slice.view_of(), rc)
-        let pre_opt = pre_fl.frontiers.get_cloned_str(sk); let .Some(post_fr) = post_fl.frontiers.get_cloned_str(sk) else { continue }
+        let has_new_seq = for c in post_slice { if c.seq > base_seq && !(eff_as_of is .Some(cut) && c.created_ms > cut) { break true } } else { false }
+        let post_fl = norma_core.fold_space(req.space, post_slice.view_of(), rc)
+        let .Some(post_fr) = post_fl.frontiers.get_cloned_str(sk) else { continue }
         let post_is_set = match post_fr { .Active { tips } => !tips.is_empty() && is_claim_set_fact(tips[0]), _ => false }
         if !post_is_set && !scope_wins { continue }
+        let pre_opt: Option<norma_core.SlotFrontier> = if has_new_seq {
+            let pre_slice: Vec<norma_core.Claim> = []; for c in post_slice { if c.seq <= base_seq { pre_slice.push(c.clone()) } }
+            let pre_fl = norma_core.fold_space(req.space, pre_slice.view_of(), rc)
+            pre_fl.frontiers.get_cloned_str(sk)
+        } else {
+            if post_fr is .Drifted { tips } {
+                if !tips.is_empty() { deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(tips[0].clone()) }) }
+                continue
+            }
+            let min_exp: Option<i64> = .None
+            for c in post_slice {
+                if eff_as_of is .Some(cut) && c.created_ms > cut { continue }
+                for a in c.anchors {
+                    if a is .LeaseUntilMs { unix_ms } && unix_ms <= now_ms {
+                        min_exp = match min_exp { .Some(m) => .Some(if unix_ms < m { unix_ms } else { m }), .None => .Some(unix_ms) }
+                    }
+                }
+            }
+            let pre_now = match min_exp {
+                .Some(m) => {
+                    let prev_ms = if m > I64_MIN_S { m - 1i64 } else { I64_MIN_S }
+                    if prev_ms < now_ms { prev_ms } else { now_ms }
+                }
+                .None => now_ms
+            }
+            let pre_rc = norma_core.RealityCheck { now_ms: pre_now, as_of_ms: eff_as_of, check_files: false, intact_files: Map.new() }
+            let pre_fl = norma_core.fold_space(req.space, post_slice.view_of(), pre_rc)
+            let p_opt = pre_fl.frontiers.get_cloned_str(sk)
+            if p_opt == .Some(post_fr.clone()) { continue }
+            move p_opt
+        }
         match post_fr {
             .Active { tips } => if !tips.is_empty() {
                 if is_claim_set_fact(tips[0]) {
                     let pre_tip_ids: Set<str> = Set.new()
-                    if pre_opt is .Some(.Active { tips: ptips }) { for pt in ptips { let _ = pre_tip_ids.insert(pt.id.clone()) } }
+                    if pre_opt is .Some(.Active { tips: ptips }) {
+                        for pt in ptips {
+                            let _ = pre_tip_ids.insert(pt.id.clone())
+                            if !has_new_seq && post_fl.drifted_ids.contains_str(pt.id) {
+                                deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(pt.clone()) })
+                            }
+                        }
+                    }
                     for tip in tips {
                         if tip.seq > base_seq || !pre_tip_ids.contains_str(tip.id) {
                             let eff_t = norma_core.effective_trust(tip, post_fl.corroborated_ids.contains_str(tip.id))
@@ -389,9 +486,19 @@ priv fn compute_frontier_deltas(s: Store, req: ProjectRequest, base_seq: u64, no
     deltas
 }
 
+priv fn frame_hit_valid(fr: CachedFrame, head: u64, asig: str, now_ms: i64, recency_q: bool) -> bool {
+    fr.head_seq == head
+        && fr.anchors_sig == asig
+        && now_ms >= fr.built_now_ms
+        && (!recency_q || now_ms == fr.built_now_ms)
+        && now_ms < fr.expires_ms
+        && now_ms >= fr.valid_from_ms
+        && now_ms < fr.valid_until_ms
+}
+
 priv enum ProjectCacheOutcome {
     FrameHit { resp: ProjectResponse, vu_ms: i64 }
-    RecallDone { rec_out: RecallOutput, vf_ms: i64, vu_ms: i64, intact_for_delta: Map<str, bool> }
+    RecallDone { rec_out: RecallOutput, vf_ms: i64, vu_ms: i64, intact_for_delta: Map<str, bool>, drifted_for_delta: Vec<u32> }
 }
 
 pub fn Store.project(s: Store, req: ProjectRequest) -> ProjectResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
@@ -404,28 +511,34 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
     let now_ms = now_ms_or(req.now_ms)
     let eff_as_of = req.as_of_ms
     let eff_since_seq: Option<u64> = match req.since_seq {
-        .Some(ss) => .Some(if ss > s.head { s.head } else { ss })
+        .Some(ss) => {
+            if ss > s.head { fail StoreError.InvalidInput { field: "since_seq", reason: "exceeds store head" } }
+            .Some(ss)
+        }
         .None => .None
     }
+    let recency_q = has_recency_cue(std.text.ascii_lower_str(std.text.trim(req.query)))
     let anc = if req.check_anchors { verify_space_anchors_fast(s, req.space, now_ms, eff_as_of, req.workspace_dir) } else { empty_space_anchor_check() }
     let asig = anc.asig.clone(); let anc_capped = anc.capped; let anc_skipped = anc.skipped
     let fkey = frame_cache_key(req, eff_as_of)
-    let (rec_out, vf_ms, vu_ms, delta_intact) = if eff_as_of.is_some() {
+    let (rec_out, vf_ms, vu_ms, delta_intact, delta_drifted) = if eff_as_of.is_some() {
         let hit_frame: Option<(ProjectResponse, i64)> = s.cache.with_mutex { mut c =>
             if anc.had_cache { c.anchor_cache = move anc.stat_cache; anc.had_cache = false }
             match c.frames.get_view_str(fkey) {
-                .Some(fr) => if fr.head_seq == s.head && fr.anchors_sig == asig && now_ms < fr.expires_ms && now_ms >= fr.valid_from_ms && now_ms < fr.valid_until_ms { Option.Some((fr.response.clone(), fr.valid_until_ms)) } else { Option.None }
+                .Some(fr) => if frame_hit_valid(fr, s.head, asig, now_ms, recency_q) { Option.Some((fr.response.clone(), fr.valid_until_ms)) } else { Option.None }
                 .None => Option.None
             }
         }
         if hit_frame is .Some(resp) { return resp }
         let intact = materialize_intact_map(anc.anchors.view_of(), asig)
         let cs = build_cached_space_as_of(s, req.space, now_ms, eff_as_of, req.check_anchors, intact, asig)
-        (run_recall(req, s.claims.view_of(), s.claim_id_first, s.claim_id_dups, mut cs, s.blobs, now_ms), cs.valid_from_ms, cs.valid_until_ms, move intact)
+        let ro = run_recall(req, s.claims.view_of(), s.claim_id_first, s.claim_id_dups, mut cs, s.blobs, now_ms)
+        let dd: Vec<u32> = if eff_since_seq.is_some() { move cs.index.drifted_indices } else { [] }
+        (move ro, cs.valid_from_ms, cs.valid_until_ms, move intact, move dd)
     } else {
         let outcome = s.cache.with_mutex { mut c =>
             let hit_frame: Option<(ProjectResponse, i64)> = match c.frames.get_view_str(fkey) {
-                .Some(fr) => if fr.head_seq == s.head && fr.anchors_sig == asig && now_ms < fr.expires_ms && now_ms >= fr.valid_from_ms && now_ms < fr.valid_until_ms { Option.Some((fr.response.clone(), fr.valid_until_ms)) } else { Option.None }
+                .Some(fr) => if frame_hit_valid(fr, s.head, asig, now_ms, recency_q) { Option.Some((fr.response.clone(), fr.valid_until_ms)) } else { Option.None }
                 .None => Option.None
             }
             if hit_frame is .Some((resp, vu)) {
@@ -438,15 +551,16 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
             let cs = if valid_hit { match c.spaces.remove(req.space.clone()) { .Some(ex) => move ex, .None => build_cached_space_as_of(s, req.space, now_ms, .None, req.check_anchors, intact, asig) } }
                 else { build_cached_space_as_of(s, req.space, now_ms, .None, req.check_anchors, intact, asig) }
             let ro = run_recall(req, s.claims.view_of(), s.claim_id_first, s.claim_id_dups, mut cs, s.blobs, now_ms)
+            let dd: Vec<u32> = if eff_since_seq.is_some() { cs.index.drifted_indices.clone() } else { [] }
             let vf = cs.valid_from_ms; let vu = cs.valid_until_ms; c.spaces.insert(req.space.clone(), move cs)
-            ProjectCacheOutcome.RecallDone { rec_out: move ro, vf_ms: vf, vu_ms: vu, intact_for_delta: move intact }
+            ProjectCacheOutcome.RecallDone { rec_out: move ro, vf_ms: vf, vu_ms: vu, intact_for_delta: move intact, drifted_for_delta: move dd }
         }
         match move outcome {
             .FrameHit { resp, vu_ms } => return (move resp, vu_ms)
-            .RecallDone { rec_out, vf_ms, vu_ms, intact_for_delta } => (move rec_out, vf_ms, vu_ms, move intact_for_delta)
+            .RecallDone { rec_out, vf_ms, vu_ms, intact_for_delta, drifted_for_delta } => (move rec_out, vf_ms, vu_ms, move intact_for_delta, move drifted_for_delta)
         }
     }
-    let fdeltas = match eff_since_seq { .Some(bseq) => compute_frontier_deltas(s, req, bseq, now_ms, eff_as_of, delta_intact, rec_out.shadowed_slots.view_of()), .None => [] }
+    let fdeltas = match eff_since_seq { .Some(bseq) => compute_frontier_deltas(s, req, bseq, now_ms, eff_as_of, delta_intact, rec_out.shadowed_slots.view_of(), delta_drifted.view_of()), .None => [] }
     let proj = try {
         norma_core.project(norma_core.ProjectInput {
             space: req.space.clone(), target_scope: req.target_scope.clone(), head_seq: s.head, budget_tokens: req.max_tokens,
@@ -475,7 +589,7 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
         handles_block: move proj.handles_block, delta_block: move proj.delta_block, hits: move rec_out.hits, conflicts: move rec_out.conflicts,
         emitted_blobs: move proj.emitted_blobs, overflow_handles: move proj.overflow_handles, evidence: move evidence, explanation: move rec_out.explanation,
     }
-    s.cache.with_mutex { mut c => if c.frames.len() >= 32u64 { c.frames.clear() }; c.frames.insert(move fkey, CachedFrame { expires_ms: now_ms + FRAME_TTL_MS, head_seq: s.head, anchors_sig: move asig, valid_from_ms: vf_ms, valid_until_ms: vu_ms, response: resp.clone() }) }
+    s.cache.with_mutex { mut c => if c.frames.len() >= 32u64 { c.frames.clear() }; c.frames.insert(move fkey, CachedFrame { expires_ms: now_ms + FRAME_TTL_MS, head_seq: s.head, anchors_sig: move asig, built_now_ms: now_ms, valid_from_ms: vf_ms, valid_until_ms: vu_ms, response: resp.clone() }) }
     (move resp, vu_ms)
 }
 
@@ -689,9 +803,13 @@ priv fn collect_inspect_from_cached(claims: [norma_core.Claim], cs: CachedSpace,
     if req.list_contested { for ce in cs.index.contested { if contested.len() >= req.limit { break }; let tids: Vec<str> = []; for ti in ce.tip_indices { tids.push(claims[ti.to_u64()].id.clone()) }; contested.push(ConflictSummary { slot: ce.slot.clone(), conflict_id: ce.conflict_id.clone(), tip_count: tids.len(), tip_ids: move tids }) } }
     if req.list_tentative && tentative.len() < req.limit {
         let indices: Vec<u32> = []
+        let seen_t: Set<u32> = Set.new()
         for did in cs.index.tentative_doc_ids {
             let d = cs.index.docs[did.to_u64()]
-            if d.alive && d.is_tentative { indices.push(d.claim_idx) }
+            if d.alive && d.is_tentative && seen_t.insert(d.claim_idx) { indices.push(d.claim_idx) }
+        }
+        for ci in cs.index.extra_tentative_indices {
+            if seen_t.insert(ci) { indices.push(ci) }
         }
         append_inspect_claims(claims, move indices, req.limit, mut tentative)
     }
@@ -725,6 +843,17 @@ pub fn Store.inspect(s: Store, req: InspectRequest) -> InspectResponse needs { s
     }
     history.sort_by { a, b => if a.seq != b.seq { if a.seq > b.seq { .Less } else { .Greater } } else { std.text.cmp(a.id, b.id) } }
     if history.len() > req.limit { let tr: Vec<norma_core.Claim> = []; for i in 0u64..req.limit { tr.push(history[i].clone()) }; history = move tr }
+    let space_claims: Option<u64> = match req.space {
+        .Some(sp) => match req.as_of_ms {
+            .None => .Some(match s.space_counts.get_view_str(sp) { .Some(n) => n, .None => 0u64 })
+            .Some(cut) => {
+                let n: u64 = 0u64
+                for cl in s.claims { if cl.space == sp && cl.created_ms <= cut { n += 1u64 } }
+                .Some(n)
+            }
+        }
+        .None => .None
+    }
     let counts: Map<str, u64> = Map.new(); counts.insert("active", tot.active); counts.insert("contested", tot.contested); counts.insert("tentative", tot.tentative); counts.insert("historical", tot.historical); counts.insert("drifted", tot.drifted)
-    InspectResponse { space: req.space.clone(), head_seq: s.head, spaces: move spaces, total_claims: s.claims.len(), total_blobs: s.blobs.metas.len(), counts: move counts, contested: move contested, tentative: move tentative, drifted: move drifted, history: move history }
+    InspectResponse { space: req.space.clone(), head_seq: s.head, spaces: move spaces, total_claims: s.claims.len(), total_blobs: s.blobs.metas.len(), space_claims: space_claims, counts: move counts, contested: move contested, tentative: move tentative, drifted: move drifted, history: move history }
 }
