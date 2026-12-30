@@ -254,7 +254,7 @@ pub fn Store.export_jsonl(s: Store, out_path: str, space: Option<str>) -> Export
 
 priv struct BackupSnapshot {
     pub claims: Vec<norma_core.Claim>, pub head: u64, pub chain_hash: [u8; 32],
-    pub braw: Vec<u8>, pub bcnt: u64, pub torn: bool,
+    pub braw: Vec<u8>, pub bcnt: u64, pub torn: bool, pub has_unsnappable: bool,
 }
 
 // Capture a single consistent (claims, head, chain_hash, blobs) image under
@@ -276,6 +276,7 @@ priv fn capture_backup_snapshot(s: Store) -> BackupSnapshot needs { std.sys.Fs }
                 break BackupSnapshot {
                     claims: s.claims.clone(), head: s.head, chain_hash: s.chain_hash,
                     braw: move braw, bcnt: cat.metas.len(), torn: cat.had_torn_tail,
+                    has_unsnappable: s.has_unsnappable_claim,
                 }
             }
         } else {
@@ -283,6 +284,7 @@ priv fn capture_backup_snapshot(s: Store) -> BackupSnapshot needs { std.sys.Fs }
             let braw_res: Result<Vec<u8>, StoreError> = try read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "read-blobs")
             if current_disk_sig(s.data_dir) == cr.sig {
                 let braw = match move braw_res { .Ok(v) => move v, .Err(e) => fail e }
+                let has_unsnappable = cr.snap.has_unsnappable_claim || cr.rep.has_unsnappable_claim
                 let live = move cr.snap.claims
                 for c in move cr.rep.claims { live.push(move c) }
                 let cat = parse_blobs_catalog(braw.view_of(), true)?
@@ -293,6 +295,7 @@ priv fn capture_backup_snapshot(s: Store) -> BackupSnapshot needs { std.sys.Fs }
                 break BackupSnapshot {
                     claims: move live, head: cr.rep.head_seq, chain_hash: cr.rep.chain_hash,
                     braw: move braw, bcnt: cat.metas.len(), torn: torn,
+                    has_unsnappable: has_unsnappable,
                 }
             }
         }
@@ -318,6 +321,9 @@ pub fn Store.export_backup(s: Store, out_dir: str) -> ExportReport needs { std.s
     let clean_out = reject_export_target_inside_store(s.data_dir, out_dir, "out")?
     let bk = capture_backup_snapshot(s)?
     if bk.torn { fail StoreError.RebuildRequired { reason: "torn store tail" } }
+    if bk.has_unsnappable {
+        fail StoreError.InvalidInput { field: "snapshot", reason: "cannot export snapshot backup: legacy claim exceeds 16 MiB v3 snapshot chunk bound" }
+    }
     let snap = encode_snap_v3(bk.head, bk.chain_hash, bk.claims.view_of())?
     ensure_dir_0700(clean_out)?; check_dir_security(clean_out)?
     // Leave old, lockless backups untouched. Exclusive creation selects a
@@ -491,12 +497,17 @@ pub fn Store.import_jsonl_in_space(mut s: Store, in_path: str, mode: ImportMode,
     let res: Result<ImportReport, StoreError> = try {
         let bundle = parse_jsonl_bundle(in_path, space)?
         check_transfer(s, bundle)?
-        let to_add: Vec<norma_core.Claim> = []; let skipped: u64 = 0u64
-        let seen: Set<str> = Set.new()
-        for c in move bundle.claims {
-            if claim_idx_of(s, c.id) is .Some(_) || !seen.insert(c.id.clone()) { skipped += 1u64 } else { to_add.push(move c) }
+        let merged = norma_core.merge_claim_logs(s.claims.view_of(), bundle.claims.view_of())
+        let to_add: Vec<norma_core.Claim> = []
+        for c in move merged {
+            if claim_idx_of(s, c.id) is .None { to_add.push(move c) }
         }
-        let added = to_add.len(); if mode == .Apply { let _ = restore_missing_blobs(mut s, move bundle.blobs)?; if !to_add.is_empty() { let _ = s.merge_claims(to_add)? } }
+        let added = to_add.len()
+        let skipped = if bundle.claims.len() >= added { bundle.claims.len() - added } else { 0u64 }
+        if mode == .Apply {
+            let _ = restore_missing_blobs(mut s, move bundle.blobs)?
+            if !to_add.is_empty() { let _ = s.merge_claims(to_add)? }
+        }
         ImportReport { verify_only: verify_only, dry_run: dry_run, claims_imported: added, skipped: skipped, head_seq: s.head }
     }
     finish_tx(mut s, acq, move res)?
