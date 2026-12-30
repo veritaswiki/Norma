@@ -1441,6 +1441,105 @@ class ClientConsistency(unittest.TestCase):
         self.assertEqual(log.stat().st_size, 0)
         self.assertEqual(self.cli("inspect")["head_seq"], head_before)
 
+    def test_r68_ooo_log_tail_and_stale_prefix_corruption(self):
+        # R68-P2-1: 512B OOO sector tail containing literal "NLOG" recovers cleanly.
+        self.claim("v1", "--space", "ooo")
+        lp = self.store / "norma.log"
+        base = lp.read_bytes()
+        self.assertLess(len(base), 512)
+        padded = base + (b"\x00" * (512 - len(base))) + b"NLOG2 tail"
+        lp.write_bytes(padded)
+        doc = self.cli("inspect", "--doctor")
+        self.assertTrue(doc["had_torn_tail"])
+        self.assertEqual(doc["head_seq"], 1)
+        self.claim("v2", "--space", "ooo")
+        self.assertFalse(self.cli("inspect", "--doctor")["had_torn_tail"])
+
+        # R68-P2-2: stale-prefix XLOG hiding valid seq > base_seq fails closed without truncating.
+        st = self.store.parent / "r68-stale"
+        self.cli("claim", "--slot", "st.1", "--value", "v1", store=st)
+        self.cli("claim", "--slot", "st.2", "--value", "v2", store=st)
+        self.cli("admin", "compact", store=st)
+        self.cli("claim", "--slot", "st.3", "--value", "v3", store=st)
+        st_lp = st / "norma.log"
+        f3 = st_lp.read_bytes()
+        # Craft a stale frame 2 (XLOG) before valid f3 (seq=3 > snap head=2).
+        stale_xlog = b"XLOG" + f3[4:]
+        st_lp.write_bytes(stale_xlog + f3)
+        before = st_lp.read_bytes()
+        self.cli("inspect", "--doctor", store=st, error="rebuild required")
+        self.cli("claim", "--slot", "st.4", "--value", "v4", store=st, error="rebuild required")
+        self.assertEqual(st_lp.read_bytes(), before)
+
+    def test_r68_split_delim_chinese_kv_auth_header_and_benign_controls(self):
+        # R68-P2-3 & R68-P3-2
+        canary = "MyP4" + "ssW0" + "rd99" + "XyZ"
+        cases = [
+            ("api_key", f"a;{canary}"),
+            ("密码", f"({canary})"),
+            ("notes", f"密码=[REDACTED:0]{canary}"),
+            ("notes", f"Authorization: Bearer [REDACTED:0]{canary}"),
+        ]
+        self.claim("seed", "--space", "seed")
+        for i, (slot, val) in enumerate(cases):
+            with self.subTest(slot=slot, val=val[:12]):
+                before = fingerprint(self.store)
+                proc = subprocess.run(
+                    [BIN, "--data-dir", self.store, "claim", "--slot", slot,
+                     "--value", val, "--strict-secrets", "--json"],
+                    env=self.env, input="", capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn(canary, proc.stderr)
+                self.assertEqual(fingerprint(self.store), before)
+                masked = self.cli("claim", "--space", f"mk{i}", "--slot", slot,
+                                  "--value", val)["claim"]["payload"]["fact"]["value"]
+                self.assertNotIn(canary, masked)
+                self.assertIn("[REDACTED:", masked)
+        for slot, clean in (
+            ("notes", "2026-12-30T10:00:00Z"),
+            ("api_key", "example"),
+            ("api_key", "[REDACTED:0]"),
+        ):
+            out = self.cli("claim", "--space", "benign", "--slot", slot,
+                           "--value", clean, "--strict-secrets")["claim"]["payload"]["fact"]["value"]
+            self.assertEqual(out, clean)
+
+    def test_r68_dup_id_import_sync_and_anchor_mcp_cli_guards(self):
+        # R68-P2-4: duplicate-ID JSONL import/sync deterministic CRDT winner + zero orphan blob on failure
+        seed = self.store.parent / "r68-dup-seed"
+        c_small = self.cli("claim", "--slot", "dup.k", "--value", "v", "--evidence", "alpha", store=seed)["claim"]
+        c_big = dict(c_small, evidence="alphabet")
+        self.assertEqual(c_small["id"], c_big["id"])
+        jl_bf = self.store.parent / "bf.jsonl"
+        jl_bl = self.store.parent / "bl.jsonl"
+        jl_bf.write_text(json.dumps(c_big) + "\n" + json.dumps(c_small) + "\n")
+        jl_bl.write_text(json.dumps(c_small) + "\n" + json.dumps(c_big) + "\n")
+        for idx, jl in enumerate((jl_bf, jl_bl)):
+            dst = self.store.parent / f"dup-dst-{idx}"
+            r = self.cli("admin", "import", jl, store=dst)
+            self.assertEqual((r["claims_imported"], r["skipped"]), (1, 1))
+            got = self.cli("deref", c_small["id"], store=dst)["claims"][0]
+            self.assertEqual(got["evidence"], "alpha")
+
+        # R68-P3-3 & R68-P3-4: trailing-slash anchor dir, blank MCP anchors, ambiguous blob handle, blank bench --space
+        ws = self.store.parent / "r68-ws"
+        (ws / "sub").mkdir(parents=True)
+        self.cli("claim", "--slot", "anc.dir", "--value", "v", "--workspace-dir", ws,
+                 "--anchor-file", "sub/", "--anchor-digest", "a" * 64, error="directory")
+        unused = self.store.parent / "r68-bench-unused"
+        proc = subprocess.run(
+            [BIN, "--data-dir", unused, "admin", "bench", "--space", "   ", "--json"],
+            env=self.env, input="", capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(unused.exists())
+        with self.mcp() as client:
+            self.call(client, "mem_claim", slot="anc.b1", value="v", anchor_file="", error="anchor_file")
+            self.call(client, "mem_claim", slot="anc.b2", value="v", anchor_digest="  ", error="anchor_digest")
+            # Missing blob handle returns specific error message
+            self.call(client, "mem_claim", slot="b.miss", kind="blob", value="b3:" + "f" * 64, error="blob not found")
+
 
 if __name__ == "__main__":
     unittest.main()

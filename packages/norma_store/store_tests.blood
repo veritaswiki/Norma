@@ -3512,3 +3512,350 @@ test "Ckpt-16M incremental tail refresh, cross-process store replacement, and Fa
         }
     }
 }
+
+test "R68-P2-1 OOO 512B sector tail with literal NLOG recovers while mid-log corrupt magic fails closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/r68-p2-1"
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+        let lp = std.path.join(dir, "norma.log")
+        let c1 = make_legacy_claim("p21.one", 1u64, "ev1", 1_000i64)
+        let (f1, h1) = encode_legacy_log_frame(c1, zero_hash())
+        assert f1.len() < 512u64
+        for tail_lit in ["NLOG", "NLOG2", "NLOG NLOG"] {
+            let tb = std.bytes.of_str(tail_lit)
+            let buf = std.bytes.Bytes.with_capacity(512u64 + tb.len())
+            buf.push_bytes(f1.view_of())
+            while buf.len() < 512u64 { buf.push_byte(0u8) }
+            buf.push_bytes(tb)
+            let rep = replay_log_bytes(buf.view_of(), 0u64, zero_hash())?
+            assert rep.had_torn_tail && rep.head_seq == 1u64 && rep.claims.len() == 1u64
+            write_atomic_durable(lp, buf.view_of(), 0o600u32, .Stable)?
+            {
+                let ro = Store.open_ro(dir)?
+                defer Store.close(move ro)
+                assert ro.doctor().had_torn_tail && ro.head_seq() == 1u64
+            }
+            {
+                let rw = Store.open(dir, StoreConfig {})?
+                defer Store.close(move rw)
+                let r2 = rw.claim(fact_req("p21.after", "ok"))?
+                assert r2.claim.seq == 2u64
+            }
+        }
+        // Mid-log corrupt magic before a valid seq=2 frame must still fail closed
+        let c2 = make_legacy_claim("p21.two", 2u64, "ev2", 2_000i64)
+        let (f2, _h2) = encode_legacy_log_frame(c2, h1)
+        let mid = std.bytes.Bytes.with_capacity(512u64 + f2.len())
+        mid.push_bytes(f1.view_of())
+        while mid.len() < 512u64 { mid.push_byte(0u8) }
+        mid.push_bytes(f2.view_of())
+        assert (try replay_log_bytes(mid.view_of(), 0u64, zero_hash())) is .Err(StoreError.RebuildRequired { .. })
+    }
+}
+
+test "R68-P2-2 stale_prefix rejects XLOG, zeroed header, gap, and intact frame hiding seq > base_seq" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c1 = make_legacy_claim("st.1", 1u64, "e1", 1_000i64)
+        let c2 = make_legacy_claim("st.2", 2u64, "e2", 2_000i64)
+        let c3 = make_legacy_claim("st.3", 3u64, "e3", 3_000i64)
+        let (f1, h1) = encode_legacy_log_frame(c1, zero_hash())
+        let (f2, h2) = encode_legacy_log_frame(c2, h1)
+        let (f3, _h3) = encode_legacy_log_frame(c3, h2)
+
+        // (a) frame 2 magic corrupted to XLOG + valid seq=3
+        let a = std.bytes.Bytes.with_capacity(f1.len() + f2.len() + f3.len())
+        a.push_bytes(f1.view_of()); a.push_byte('X'); a.push_bytes(f2.view_of()[1u64..f2.len()]); a.push_bytes(f3.view_of())
+        assert (try replay_log_bytes(a.view_of(), 2u64, h2)) is .Err(StoreError.RebuildRequired { reason: "stale log exceeded snapshot" })
+
+        // (b) frame 2 header zeroed + valid seq=3
+        let b = std.bytes.Bytes.with_capacity(f1.len() + f2.len() + f3.len())
+        b.push_bytes(f1.view_of()); for _i in 0u64..LOG_HDR_LEN { b.push_byte(0u8) }; b.push_bytes(f2.view_of()[LOG_HDR_LEN..f2.len()]); b.push_bytes(f3.view_of())
+        assert (try replay_log_bytes(b.view_of(), 2u64, h2)) is .Err(StoreError.RebuildRequired { reason: "stale log exceeded snapshot" })
+
+        // (c) zero gap + valid seq=3
+        let c = std.bytes.Bytes.with_capacity(f1.len() + 64u64 + f3.len())
+        c.push_bytes(f1.view_of()); for _i in 0u64..64u64 { c.push_byte(0u8) }; c.push_bytes(f3.view_of())
+        assert (try replay_log_bytes(c.view_of(), 2u64, h2)) is .Err(StoreError.RebuildRequired { reason: "stale log exceeded snapshot" })
+
+        // (d) intact stale prefix + valid seq=3
+        let d = std.bytes.Bytes.with_capacity(f1.len() + f2.len() + f3.len())
+        d.push_bytes(f1.view_of()); d.push_bytes(f2.view_of()); d.push_bytes(f3.view_of())
+        assert (try replay_log_bytes(d.view_of(), 2u64, h2)) is .Err(StoreError.RebuildRequired { reason: "stale log exceeded snapshot" })
+
+        // (e) only_stale and (f) stale_tail recover cleanly at head_seq == 2
+        let e = std.bytes.Bytes.with_capacity(f1.len() + f2.len())
+        e.push_bytes(f1.view_of()); e.push_bytes(f2.view_of())
+        let re = replay_log_bytes(e.view_of(), 2u64, h2)?
+        assert re.had_stale_prefix && re.head_seq == 2u64 && re.claims.is_empty()
+
+        let f = std.bytes.Bytes.with_capacity(f1.len() + f2.len() + 16u64)
+        f.push_bytes(f1.view_of()); f.push_bytes(f2.view_of()); for _i in 0u64..16u64 { f.push_byte(0u8) }
+        let rf = replay_log_bytes(f.view_of(), 2u64, h2)?
+        assert rf.had_stale_prefix && rf.head_seq == 2u64 && rf.claims.is_empty()
+    }
+}
+
+priv fn make_dup_id_claim(slot: str, seq: u64, ev: str, ts_ms: i64) -> norma_core.Claim {
+    make_legacy_claim(slot, seq, ev, ts_ms)
+}
+
+test "R68-P2-4 duplicate claim.id CRDT import/sync parity and R68-P3-1 export_backup fast-fail" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Build two duplicate-ID claims with same id (evidence not in claim_id): "alpha" < "zebra", "alphabet" > "alpha"
+        let small = make_dup_id_claim("dup.k", 1u64, "alpha", 1_000i64)
+        let big = make_dup_id_claim("dup.k", 1u64, "alphabet", 1_000i64)
+        assert small.id == big.id
+        let over_c = make_exact_legacy_claim("dup.over", 1u64, MAX_CLAIM_FRAME_BYTES, 2_000i64)
+
+        // Write JSONL bundles
+        let p_big_first = "/r68-p24-bf.jsonl"
+        let p_big_last = "/r68-p24-bl.jsonl"
+        let p_over = "/r68-p24-over.jsonl"
+        let bseed = "/r68-p24-bseed"
+        let (blob_line, _bid) = {
+            let sb = Store.open(bseed, StoreConfig {})?
+            defer Store.close(move sb)
+            let m = sb.put_blob(PutBlobRequest { hint: "dup-b", data: b"dup-blob-data".to_vec(), now_ms: .Some(1_000i64) })?
+            let bp = std.path.join(bseed, "norma.blobs")
+            let raw = std.sys.Fs.read(bp)?
+            let jb = std.json.encode(norma_core.BlobMeta {
+                blob_id: m.blob_id.clone(), kind: .Text, byte_len: m.byte_len, est_tokens: m.est_tokens, hint: m.hint.clone(), created_ms: m.created_ms,
+            })
+            let b64 = std.enc.base64_str(b"dup-blob-data", .Standard)
+            let _ = raw
+            ("{\"_norma_blob\":true,\"meta\":$jb,\"data_b64\":\"$b64\"}", m.blob_id)
+        }
+        let j_small = std.json.encode(small)
+        let j_big = std.json.encode(big)
+        let j_over = std.json.encode(over_c)
+        write_atomic_durable(p_big_first, std.bytes.of_str("$j_big\n$j_small\n$blob_line\n"), 0o600u32, .Stable)?
+        write_atomic_durable(p_big_last, std.bytes.of_str("$j_small\n$j_big\n$blob_line\n"), 0o600u32, .Stable)?
+        write_atomic_durable(p_over, std.bytes.of_str("$j_small\n$j_over\n$blob_line\n"), 0o600u32, .Stable)?
+
+        // Verify deterministic winner ("alpha"), exact counts, and head=9 over_wins zero orphan blobs
+        for (idx, jp) in [(0u64, p_big_first), (1u64, p_big_last)] {
+            let d = "/r68-p24-dst-$idx"
+            let s = Store.open(d, StoreConfig {})?
+            defer Store.close(move s)
+            let rv = s.import_jsonl(jp, .VerifyOnly)?
+            let rd = s.import_jsonl(jp, .DryRun)?
+            assert rv.claims_imported == 1u64 && rv.skipped == 1u64
+            assert rd.claims_imported == 1u64 && rd.skipped == 1u64
+            let ra = s.import_jsonl(jp, .Apply)?
+            assert ra.claims_imported == 1u64 && ra.skipped == 1u64
+            let all = s.all_claims(.None)
+            assert all.len() == 1u64 && all[0].evidence == "alpha"
+        }
+        {
+            let d = "/r68-p24-h9"
+            let s = Store.open(d, StoreConfig {})?
+            defer Store.close(move s)
+            for k in 0u64..9u64 { let _ = s.claim(fact_req("s9.$k", "v$k"))? }
+            assert s.head_seq() == 9u64
+            assert (try s.import_jsonl(p_over, .Apply)) is .Err(StoreError.InvalidInput { field: "claim", .. })
+            assert (try s.sync_from_jsonl(p_over)) is .Err(StoreError.InvalidInput { field: "claim", .. })
+            assert s.head_seq() == 9u64
+            assert !(std.sys.Fs.exists(std.path.join(d, "norma.blobs"))?)
+        }
+
+        // R68-P3-1: export_backup fast-fails on >=16 MiB legacy claim without creating out_dir; export_jsonl succeeds
+        {
+            let d = "/r68-p31-src"
+            let out_bak = "/r68-p31-bak-must-not-exist"
+            let out_jl = "/r68-p31-out.jsonl"
+            std.sys.Fs.create_dir_mode(d, 0o700u32)?
+            let big16 = make_exact_legacy_claim("p31.big", 1u64, MAX_SNAP_CHUNK_BYTES, 1_000i64)
+            let (f16, _h16) = encode_legacy_log_frame(big16, zero_hash())
+            write_atomic_durable(std.path.join(d, "norma.log"), f16.view_of(), 0o600u32, .Stable)?
+            let s = Store.open(d, StoreConfig {})?
+            defer Store.close(move s)
+            let bak_fail = match try s.export_backup(out_bak) {
+                .Err(StoreError.InvalidInput { field: "snapshot", .. }) => true
+                _ => false
+            }
+            assert bak_fail && !(std.sys.Fs.exists(out_bak)?)
+            let er = s.export_jsonl(out_jl, .None)?
+            assert er.claims_exported == 1u64
+            let dst = Store.open("/r68-p31-reimp", StoreConfig {})?
+            defer Store.close(move dst)
+            assert (try dst.import_jsonl(out_jl, .Apply)) is .Err(StoreError.InvalidInput { field: "claim", .. })
+        }
+    }
+}
+
+test "R68-P3-4 anchor path rejects blank, dot, directory, and trailing slash" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = "/r68-p34-ws"
+        std.sys.Fs.make_dir_all("$ws/sub")?
+        write_atomic_durable("$ws/sub/source.md", b"ok", 0o600u32, .Stable)?
+        for bad in ["", "   ", ".", "sub", "sub/", "sub/source.md/"] {
+            assert (try check_supplied_anchor_path(bad, .Some(ws.clone()))) is .Err(StoreError.InvalidInput { field: "anchor_path", .. })
+        }
+        check_supplied_anchor_path("sub/missing.md", .Some("$ws/"))?
+    }
+}
+
+test "R68-P3-5 contested drift delta, as_of retraction delta, raw-trust tie-break, and lookup_blob_handle" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // (a) Contested slot with 2 live tips + 1 leased tip emits both ! and ^ DRIFTED
+        {
+            let s = Store.open("/r68-p35a", StoreConfig {})?
+            defer Store.close(move s)
+            let _ = s.claim(ClaimRequest {
+                slot: "svc.mode", payload: .Fact { value: "v1", value_type: .Text, cardinality: .Single },
+                session: "s1", now_ms: .Some(1_000i64),
+            })?
+            let _ = s.claim(ClaimRequest {
+                slot: "svc.mode", payload: .Fact { value: "v2", value_type: .Text, cardinality: .Single },
+                session: "s2", now_ms: .Some(1_100i64),
+            })?
+            let c3 = s.claim(ClaimRequest {
+                slot: "svc.mode", payload: .Fact { value: "v3", value_type: .Text, cardinality: .Single },
+                session: "s3", anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }], now_ms: .Some(1_200i64),
+            })?.claim
+            let h = s.head_seq()
+            let p_before = s.project(ProjectRequest { query: "svc.mode", since_seq: .Some(h), now_ms: .Some(1_500i64) })?
+            assert std.text.contains(p_before.delta_since_block, "unchanged=true")
+            let p_after = s.project(ProjectRequest { query: "svc.mode", since_seq: .Some(h), now_ms: .Some(2_500i64) })?
+            assert std.text.contains(p_after.delta_since_block, "! ")
+            assert std.text.contains(p_after.delta_since_block, "^ DRIFTED")
+            assert std.text.contains(p_after.delta_since_block, c3.short_id())
+        }
+
+        // (b) as_of retraction delta selects r1 (not higher-seq r2)
+        {
+            let s = Store.open("/r68-p35b", StoreConfig {})?
+            defer Store.close(move s)
+            let x1 = s.claim(fact_req("ret.slot", "v1"))?.claim
+            let r1 = s.claim(ClaimRequest {
+                slot: "ret.slot", payload: .Retract { reason: "r1" },
+                causes: [x1.id.clone()], now_ms: .Some(2_000i64),
+            })?.claim
+            let r2 = s.claim(ClaimRequest {
+                slot: "ret.slot", payload: .Retract { reason: "r2" },
+                causes: [r1.id.clone()], now_ms: .Some(4_000i64),
+            })?.claim
+            let p = s.project(ProjectRequest {
+                query: "ret.slot", since_seq: .Some(0u64), as_of_ms: .Some(3_000i64), now_ms: .Some(5_000i64),
+            })?
+            assert std.text.contains(p.delta_since_block, r1.short_id())
+            assert !std.text.contains(p.delta_since_block, r2.short_id())
+        }
+
+        // (c) Raw-trust tie-break parity (warm == cold) for concurrent Corroborated vs Hypothesis with same value
+        {
+            let d = "/r68-p35c"
+            let (bid, warm_id) = {
+                let s = Store.open(d, StoreConfig {})?
+                defer Store.close(move s)
+                let b = s.claim(ClaimRequest {
+                    slot: "tie.slot", payload: .Fact { value: "same", value_type: .Text, cardinality: .Single },
+                    trust: .Corroborated, session: "s1", now_ms: .Some(100i64),
+                })?.claim
+                let _a = s.claim(ClaimRequest {
+                    slot: "tie.slot", payload: .Fact { value: "same", value_type: .Text, cardinality: .Single },
+                    trust: .Hypothesis, session: "s2", now_ms: .Some(200i64),
+                })?.claim
+                let p = s.project(ProjectRequest { query: "tie.slot", now_ms: .Some(300i64) })?
+                assert p.hits.len() == 1u64
+                (b.id, p.hits[0].claim.id.clone())
+            }
+            let ro = Store.open_ro(d)?
+            defer Store.close(move ro)
+            let p_cold = ro.project(ProjectRequest { query: "tie.slot", now_ms: .Some(300i64) })?
+            assert warm_id == bid && p_cold.hits[0].claim.id == bid
+        }
+
+        // Store.lookup_blob_handle
+        {
+            let s = Store.open("/r68-lookup", StoreConfig {})?
+            defer Store.close(move s)
+            let b1 = s.put_blob(PutBlobRequest { hint: "h1", data: b"lookup-payload-one".to_vec(), now_ms: .Some(1_000i64) })?.blob_id
+            assert (s.lookup_blob_handle(b1)) is .Found(_)
+            assert (s.lookup_blob_handle("@blob:$b1")) is .Found(_)
+            assert (s.lookup_blob_handle("b3:1")) is .NotFound
+            let pref = std.text.from_utf8_lossy(std.bytes.of_str(b1)[0u64..6u64])
+            assert (s.lookup_blob_handle(pref)) is .Found(_)
+            // Insert a synthetic colliding prefix entry in s.blobs.metas to test .Ambiguous deterministically
+            let fake_id = "${pref}ffffffffffffffffffffffff"
+            s.blobs.metas.insert(fake_id.clone(), norma_core.BlobMeta {
+                blob_id: fake_id, kind: .Text, byte_len: 0u64, est_tokens: 0u32, hint: "col", created_ms: 0i64,
+            })
+            assert (s.lookup_blob_handle(pref)) is .Ambiguous
+        }
+    }
+}
+
+test "R68-P3-7 JSON rejects raw control bytes and parse_blobs_catalog handles 512B OOO sector tails safely" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Raw 0x01 and 0x1F inside JSON strings must be rejected (3x re-encode bound premise)
+        let base_c = make_legacy_claim("ctrl.k", 1u64, "AB", 1_000i64)
+        let jb = std.bytes.of_str(std.json.encode(base_c))
+        for ctrl in [0x01u8, 0x1Fu8] {
+            let patched = std.bytes.Bytes.with_capacity(jb.len())
+            for i in 0u64..jb.len() {
+                if i + 1u64 < jb.len() && jb[i] == 'A' && jb[i + 1u64] == 'B' { patched.push_byte(ctrl) }
+                else { patched.push_byte(jb[i]) }
+            }
+            assert (try std.json.decode_bytes<norma_core.Claim>(patched.view_of())) is .Err(_)
+        }
+
+        // Valid single blob frame < 512B
+        let d = "/r68-p37-b"
+        {
+            let s = Store.open(d, StoreConfig {})?
+            defer Store.close(move s)
+            let _ = s.put_blob(PutBlobRequest { hint: "ok", data: b"tiny-blob".to_vec(), now_ms: .Some(1_000i64) })?
+        }
+        let raw_b = std.sys.Fs.read(std.path.join(d, "norma.blobs"))?
+        assert raw_b.len() < 512u64
+
+        // OOO sector tail: zeros to 512B + non-zero sector 1 without valid BLB1 -> torn recovery
+        let ooo1 = std.bytes.Bytes.with_capacity(560u64)
+        ooo1.push_bytes(raw_b.view_of())
+        while ooo1.len() < 512u64 { ooo1.push_byte(0u8) }
+        ooo1.push_bytes(b"SECTOR1_NO_BLB1_DATA")
+        let cat1 = parse_blobs_catalog(ooo1.view_of(), false)?
+        assert cat1.had_torn_tail && cat1.metas.len() == 1u64
+
+        // BLB1 prefix (< 4B) straddling 512B boundary + zeros after 512B -> torn recovery
+        let d2 = "/r68-p37-b510"
+        let pad_len = 510u64 - raw_b.len()
+        {
+            let s2 = Store.open(d2, StoreConfig {})?
+            defer Store.close(move s2)
+            let _ = s2.put_blob(PutBlobRequest { hint: std.text.repeat("h", pad_len), data: b"tiny-blob".to_vec(), now_ms: .Some(1_000i64) })?
+        }
+        let raw_b2 = std.sys.Fs.read(std.path.join(d2, "norma.blobs"))?
+        // Adjust hint by exact delta so raw_b2.len() == 510
+        let d3 = "/r68-p37-b510-exact"
+        let exact_hint_len = pad_len + 510u64 - raw_b2.len()
+        {
+            let s3 = Store.open(d3, StoreConfig {})?
+            defer Store.close(move s3)
+            let _ = s3.put_blob(PutBlobRequest { hint: std.text.repeat("h", exact_hint_len), data: b"tiny-blob".to_vec(), now_ms: .Some(1_000i64) })?
+        }
+        let raw_b510 = std.sys.Fs.read(std.path.join(d3, "norma.blobs"))?
+        assert raw_b510.len() == 510u64
+        let ooo2 = std.bytes.Bytes.with_capacity(540u64)
+        ooo2.push_bytes(raw_b510.view_of())
+        ooo2.push_byte(BLOB_MAGIC[0]); ooo2.push_byte(BLOB_MAGIC[1])
+        while ooo2.len() < 540u64 { ooo2.push_byte(0u8) }
+        let cat2 = parse_blobs_catalog(ooo2.view_of(), false)?
+        assert cat2.had_torn_tail && cat2.metas.len() == 1u64
+
+        // Fail-closed: garbage at pos==0, same-sector DEADBEEF, \0\0\0\0NOPE, and mid-file damage before valid BLB1
+        assert (try parse_blobs_catalog(b"DEADBEEF", false)) is .Err(StoreError.RebuildRequired { .. })
+        let g1 = std.bytes.Bytes.with_capacity(raw_b.len() + 8u64)
+        g1.push_bytes(raw_b.view_of()); g1.push_bytes(b"DEADBEEF")
+        assert (try parse_blobs_catalog(g1.view_of(), false)) is .Err(StoreError.RebuildRequired { .. })
+        let g2 = std.bytes.Bytes.with_capacity(raw_b.len() + 8u64)
+        g2.push_bytes(raw_b.view_of()); g2.push_bytes(b"\x00\x00\x00\x00NOPE")
+        assert (try parse_blobs_catalog(g2.view_of(), false)) is .Err(StoreError.RebuildRequired { .. })
+        let mid_b = std.bytes.Bytes.with_capacity(512u64 + raw_b.len())
+        mid_b.push_bytes(raw_b.view_of())
+        while mid_b.len() < 512u64 { mid_b.push_byte(0u8) }
+        mid_b.push_bytes(raw_b.view_of())
+        assert (try parse_blobs_catalog(mid_b.view_of(), false)) is .Err(StoreError.RebuildRequired { .. })
+    }
+}
