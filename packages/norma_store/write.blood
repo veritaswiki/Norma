@@ -35,9 +35,13 @@ priv fn extractive_hint(clean_slot: str, value: str) -> str {
     out.finish()
 }
 
-// Use the same unambiguous (space, key) encoding in the store and MCP retry caches.
+// Hash (space, key) with length-prefixed domain separation so neither
+// Store.idempotency_idx nor McpSession.idemp_cache retains raw space/key text.
 pub fn scoped_idempotency_key(space: str, key: Option<str>) -> Option<str> {
-    if key is .Some(k) && !k.is_empty() { return .Some("${space.len()}:$space$k") }
+    if key is .Some(k) && !k.is_empty() {
+        let digest = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("norma.v2.idemp\x00${space.len()}:$space\x00$k")))
+        return .Some("idemp:$digest")
+    }
     .None
 }
 
@@ -102,8 +106,47 @@ priv fn verify_blob_field(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>
     let _ = redact_field_cached(cache, slot, blob_text(bytes), .StrictReject)?
 }
 
+priv fn read_stored_blob_consistent(s: Store, blob_id: str) -> (norma_core.BlobMeta, Vec<u8>) needs { std.sys.Fs } fails { StoreError } {
+    let rlock: Option<std.os.Fd> = if s.lock_fd.is_some() { .None } else { acquire_read_lock(s.data_dir, .Shared)? }
+    defer release_file_lock(move rlock)
+    let attempt: u64 = 0u64
+    loop () {
+        let cur = current_disk_sig(s.data_dir)
+        if cur == s.disk_sig {
+            if !s.blobs.metas.contains_str(blob_id) {
+                if current_disk_sig(s.data_dir) == cur { fail StoreError.NotFound { kind: "blob", id: blob_id.clone() } }
+            } else {
+                let fd_opt = open_blobs_fd_checked(s.data_dir, cur.blobs)?
+                if move fd_opt is .Some(fd) {
+                    defer std.sys.Fs.close_quiet(move fd)
+                    let res = try read_blob_from_fd(fd, s.blobs, blob_id)
+                    if current_disk_sig(s.data_dir) == cur {
+                        match move res { .Ok(pair) => break move pair, .Err(e) => fail e }
+                    }
+                }
+            }
+        } else {
+            let cr = read_store_files(s.data_dir)?
+            if !cr.blobs.metas.contains_str(blob_id) {
+                if current_disk_sig(s.data_dir) == cr.sig { fail StoreError.NotFound { kind: "blob", id: blob_id.clone() } }
+            } else {
+                let fd_opt = open_blobs_fd_checked(s.data_dir, cr.sig.blobs)?
+                if move fd_opt is .Some(fd) {
+                    defer std.sys.Fs.close_quiet(move fd)
+                    let res = try read_blob_from_fd(fd, cr.blobs, blob_id)
+                    if current_disk_sig(s.data_dir) == cr.sig {
+                        match move res { .Ok(pair) => break move pair, .Err(e) => fail e }
+                    }
+                }
+            }
+        }
+        attempt += 1u64
+        if attempt >= 6u64 { fail StoreError.InvalidInput { field: "store", reason: "store changed during read, retry" } }
+    }
+}
+
 priv fn verify_stored_blob_field(s: Store, slot: str, blob_id: str) needs { std.sys.Fs } fails { StoreError } {
-    let (meta, raw) = read_blob_raw_verified(s.data_dir, s.blobs, blob_id)?
+    let (meta, raw) = read_stored_blob_consistent(s, blob_id)?
     verify_blob_field(s.cache, slot, meta, raw.view_of())?
 }
 

@@ -3,19 +3,94 @@ namespace norma_store
 pub fn Store.doctor(s: Store) -> DoctorReport needs { std.sys.Fs, std.sys.Clock } {
     let _ = std.time.wall_ns(); let checks: Vec<str> = []; let errors: Vec<str> = []; let warnings: Vec<str> = []
     let p_ok = try { check_dir_security(s.data_dir)?; checks.push("permissions:ok"); true } catch { e => { errors.push("permissions:$e"); false } }
-    let orphans = list_orphan_tmps(s.data_dir).len(); let cur_sig = current_disk_sig(s.data_dir); let had_torn = s.had_torn_tail; let l_ok = false
-    if cur_sig == s.disk_sig && !s.had_torn_tail { checks.push("log_chain:ok"); l_ok = true }
-    else {
-        l_ok = try { let sn = load_snap(s.data_dir)?; let rep = replay_log_bytes(read_opt_file(std.path.join(s.data_dir, "norma.log"), "doctor-log")?.view_of(), sn.head_seq, sn.root_hash)?; if rep.had_torn_tail || rep.had_stale_prefix { had_torn = true }; checks.push("log_chain:ok"); true } catch { e => { errors.push("log_chain:$e"); false } }
+    let orphans = list_orphan_tmps(s.data_dir).len()
+    let lock_res: Result<Option<std.os.Fd>, StoreError> = if s.lock_fd.is_some() { .Ok(.None) } else { try acquire_read_lock(s.data_dir, .Shared) }
+    let rlock: Option<std.os.Fd> = match move lock_res {
+        .Ok(fd_opt) => move fd_opt
+        .Err(e) => { errors.push("lock:$e"); .None }
     }
-    let b_ok = try {
-        let (_, _, torn) = verified_blob_image(s)?
-        if torn { had_torn = true }
-        checks.push("blobs:ok"); true
-    } catch { e => { errors.push("blobs:$e"); false } }
+    defer release_file_lock(move rlock)
+
+    let report_head = s.head; let report_claims = s.claims.len(); let report_blobs = s.blobs.metas.len()
+    let had_torn = false; let l_ok = false; let b_ok = false
+    let cur_sig = current_disk_sig(s.data_dir)
+    let fast_done = false
+    if cur_sig == s.disk_sig && !s.had_torn_tail {
+        let braw_res: Result<Vec<u8>, StoreError> = try read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "doctor-blobs")
+        if current_disk_sig(s.data_dir) == cur_sig {
+            fast_done = true
+            checks.push("log_chain:ok"); l_ok = true
+            let b_res: Result<(u64, bool), StoreError> = try {
+                let braw = match move braw_res { .Ok(v) => move v, .Err(e) => fail e }
+                let cat = parse_blobs_catalog(braw.view_of(), true)?
+                for bid in collect_referenced_blob_ids(s.claims.view_of()) {
+                    if !cat.metas.contains_str(bid) { fail StoreError.RebuildRequired { reason: "missing referenced blob" } }
+                }
+                (cat.metas.len(), cat.had_torn_tail)
+            }
+            match b_res {
+                .Ok(pair) => {
+                    report_blobs = pair.0
+                    if pair.1 { had_torn = true }
+                    checks.push("blobs:ok"); b_ok = true
+                }
+                .Err(e) => { errors.push("blobs:$e"); b_ok = false }
+            }
+        }
+    }
+    if !fast_done {
+        let stable = false
+        for _attempt in 0u64..6u64 {
+            let before = current_disk_sig(s.data_dir)
+            let log_res: Result<(Vec<norma_core.Claim>, u64, bool), StoreError> = try {
+                let sn = load_snap(s.data_dir)?
+                let rep = replay_log_bytes(read_opt_file(std.path.join(s.data_dir, "norma.log"), "doctor-log")?.view_of(), sn.head_seq, sn.root_hash)?
+                let all = move sn.claims
+                for c in move rep.claims { all.push(move c) }
+                (move all, rep.head_seq, rep.had_torn_tail || rep.had_stale_prefix)
+            }
+            let braw_res: Result<Vec<u8>, StoreError> = try read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "doctor-blobs")
+            let after = current_disk_sig(s.data_dir)
+            if before != after { continue }
+            stable = true
+            let live_claims: Vec<norma_core.Claim> = []
+            match move log_res {
+                .Ok(t) => {
+                    live_claims = move t.0
+                    report_head = t.1
+                    report_claims = live_claims.len()
+                    if t.2 { had_torn = true }
+                    checks.push("log_chain:ok"); l_ok = true
+                }
+                .Err(e) => { errors.push("log_chain:$e"); l_ok = false }
+            }
+            let b_res: Result<(u64, bool), StoreError> = try {
+                let braw = match move braw_res { .Ok(v) => move v, .Err(e) => fail e }
+                let cat = parse_blobs_catalog(braw.view_of(), true)?
+                if l_ok {
+                    for bid in collect_referenced_blob_ids(live_claims.view_of()) {
+                        if !cat.metas.contains_str(bid) { fail StoreError.RebuildRequired { reason: "missing referenced blob" } }
+                    }
+                }
+                (cat.metas.len(), cat.had_torn_tail)
+            }
+            match b_res {
+                .Ok(pair) => {
+                    report_blobs = pair.0
+                    if pair.1 { had_torn = true }
+                    checks.push("blobs:ok"); b_ok = true
+                }
+                .Err(e) => { errors.push("blobs:$e"); b_ok = false }
+            }
+            break
+        }
+        if !stable {
+            errors.push("store:store changed during read, retry")
+        }
+    }
     if had_torn { warnings.push("unrecovered torn tail or stale prefix in store files") }; if orphans > 0u64 { warnings.push("$orphans orphan temp file(s) found in store directory") }
     let r_ok = redactor_self_test_cached(s.cache); if r_ok { checks.push("redactor:ok") } else { errors.push("redactor:self_test failed") }
-    DoctorReport { healthy: p_ok && l_ok && b_ok && r_ok && errors.is_empty(), version: norma_core.NORMA_VERSION, head_seq: s.head, total_claims: s.claims.len(), total_blobs: s.blobs.metas.len(), log_chain_ok: l_ok, redactor_ok: r_ok, permissions_ok: p_ok, checks: move checks, errors: move errors, had_torn_tail: had_torn, orphan_tmp_count: orphans, warnings: move warnings }
+    DoctorReport { healthy: p_ok && l_ok && b_ok && r_ok && errors.is_empty(), version: norma_core.NORMA_VERSION, head_seq: report_head, total_claims: report_claims, total_blobs: report_blobs, log_chain_ok: l_ok, redactor_ok: r_ok, permissions_ok: p_ok, checks: move checks, errors: move errors, had_torn_tail: had_torn, orphan_tmp_count: orphans, warnings: move warnings }
 }
 
 pub fn Store.compact(mut s: Store, dry_run: bool) -> CompactReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
@@ -94,17 +169,65 @@ priv fn collect_referenced_blob_ids(claims: [norma_core.Claim]) -> Vec<str> {
     out.sort(); out
 }
 
+priv fn export_jsonl_from_view(
+    data_dir: str, claims: [norma_core.Claim], blobs: BlobCatalog, expected_sig: DiskSig, space: Option<str>,
+) -> Option<(Vec<u8>, ExportReport)> needs { std.sys.Fs } fails { StoreError } {
+    let items: Vec<norma_core.Claim> = []
+    for c in claims {
+        if space is .Some(sp) && c.space != sp { continue }
+        items.push(c.clone())
+    }
+    let b = std.bytes.Bytes.new(); let blobs_exported: u64 = 0u64
+    for c in items { b.push_str(std.json.encode(c)); b.push_byte('\n') }
+    let bids = collect_referenced_blob_ids(items.view_of())
+    if !bids.is_empty() {
+        let missing: Option<str> = for bid in bids {
+            if !blobs.metas.contains_str(bid) { break .Some(bid.clone()) }
+        } else { .None }
+        if move missing is .Some(mbid) {
+            if current_disk_sig(data_dir) != expected_sig { return .None }
+            fail StoreError.NotFound { kind: "blob", id: move mbid }
+        }
+        let fd_opt = open_blobs_fd_checked(data_dir, expected_sig.blobs)?
+        let .Some(fd) = move fd_opt else { return .None }
+        defer std.sys.Fs.close_quiet(move fd)
+        for bid in bids {
+            let res = try read_blob_from_fd(fd, blobs, bid)
+            let (meta, raw) = match move res {
+                .Ok(pair) => move pair
+                .Err(e) => {
+                    if current_disk_sig(data_dir) != expected_sig { return .None }
+                    fail e
+                }
+            }
+            b.push_str(std.json.encode(JsonlBlobRecord { _norma_blob: true, meta: move meta, data_b64: std.enc.base64_str(raw.view_of(), .Standard) }))
+            b.push_byte('\n'); blobs_exported += 1u64
+        }
+    }
+    if current_disk_sig(data_dir) != expected_sig { return .None }
+    let digest = std.enc.hex_32(std.hash.blake3(b.view_of()))
+    .Some((b.into_vec(), ExportReport { format: "jsonl", claims_exported: items.len(), blobs_exported: blobs_exported, digest_hex: move digest }))
+}
+
 pub fn Store.export_jsonl_bytes(s: Store, space: Option<str>) -> (Vec<u8>, ExportReport) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let _ = std.time.wall_ns()
-    let items = s.all_claims(space); let b = std.bytes.Bytes.new(); let blobs_exported: u64 = 0u64
-    for c in items { b.push_str(std.json.encode(c)); b.push_byte('\n') }
-    for bid in collect_referenced_blob_ids(items.view_of()) {
-        let (meta, raw) = read_blob_raw_verified(s.data_dir, s.blobs, bid)?
-        b.push_str(std.json.encode(JsonlBlobRecord { _norma_blob: true, meta: move meta, data_b64: std.enc.base64_str(raw.view_of(), .Standard) }))
-        b.push_byte('\n'); blobs_exported += 1u64
+    let rlock: Option<std.os.Fd> = if s.lock_fd.is_some() { .None } else { acquire_read_lock(s.data_dir, .Shared)? }
+    defer release_file_lock(move rlock)
+    let attempt: u64 = 0u64
+    loop () {
+        let cur = current_disk_sig(s.data_dir)
+        let res_opt = if cur == s.disk_sig {
+            export_jsonl_from_view(s.data_dir, s.claims.view_of(), s.blobs, cur, space)?
+        } else {
+            let cr = read_store_files(s.data_dir)?
+            let live = move cr.snap.claims
+            for c in move cr.rep.claims { live.push(move c) }
+            export_jsonl_from_view(s.data_dir, live.view_of(), cr.blobs, cr.sig, space)?
+        }
+        if move res_opt is .Some(out) { break move out }
+        attempt += 1u64
+        if attempt >= 6u64 { fail StoreError.InvalidInput { field: "store", reason: "store changed during read, retry" } }
     }
-    let digest = std.enc.hex_32(std.hash.blake3(b.view_of()))
-    (b.into_vec(), ExportReport { format: "jsonl", claims_exported: items.len(), blobs_exported: blobs_exported, digest_hex: move digest })
 }
 
 pub fn is_reserved_store_filename(path: str) -> bool {
@@ -123,23 +246,53 @@ pub fn Store.export_jsonl(s: Store, out_path: str, space: Option<str>) -> Export
     rep
 }
 
-// Check every frame and all historical references against one captured file.
-// A writer may have compacted the source since this handle was opened.
-priv fn verified_blob_image(s: Store) -> (Vec<u8>, u64, bool) needs { std.sys.Fs } fails { StoreError } {
-    let raw = {
-        let lock: Option<std.os.Fd> = if s.lock_fd.is_some() { .None } else { acquire_read_lock(s.data_dir, .Shared)? }
-        defer release_file_lock(move lock)
-        let data = read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "read-blobs")?
-        if current_disk_sig(s.data_dir) != s.disk_sig {
-            fail StoreError.InvalidInput { field: "store", reason: "source changed during read, retry" }
+priv struct BackupSnapshot {
+    pub claims: Vec<norma_core.Claim>, pub head: u64, pub chain_hash: [u8; 32],
+    pub braw: Vec<u8>, pub bcnt: u64, pub torn: bool,
+}
+
+// Capture a single consistent (claims, head, chain_hash, blobs) image under
+// one shared read lock, reloading if a peer updated or compacted the store.
+priv fn capture_backup_snapshot(s: Store) -> BackupSnapshot needs { std.sys.Fs } fails { StoreError } {
+    let rlock: Option<std.os.Fd> = if s.lock_fd.is_some() { .None } else { acquire_read_lock(s.data_dir, .Shared)? }
+    defer release_file_lock(move rlock)
+    let attempt: u64 = 0u64
+    loop () {
+        let cur = current_disk_sig(s.data_dir)
+        if cur == s.disk_sig && !s.had_torn_tail {
+            let braw_res: Result<Vec<u8>, StoreError> = try read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "read-blobs")
+            if current_disk_sig(s.data_dir) == cur {
+                let braw = match move braw_res { .Ok(v) => move v, .Err(e) => fail e }
+                let cat = parse_blobs_catalog(braw.view_of(), true)?
+                for bid in collect_referenced_blob_ids(s.claims.view_of()) {
+                    if !cat.metas.contains_str(bid) { fail StoreError.RebuildRequired { reason: "missing referenced blob" } }
+                }
+                break BackupSnapshot {
+                    claims: s.claims.clone(), head: s.head, chain_hash: s.chain_hash,
+                    braw: move braw, bcnt: cat.metas.len(), torn: cat.had_torn_tail,
+                }
+            }
+        } else {
+            let cr = read_store_files(s.data_dir)?
+            let braw_res: Result<Vec<u8>, StoreError> = try read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "read-blobs")
+            if current_disk_sig(s.data_dir) == cr.sig {
+                let braw = match move braw_res { .Ok(v) => move v, .Err(e) => fail e }
+                let live = move cr.snap.claims
+                for c in move cr.rep.claims { live.push(move c) }
+                let cat = parse_blobs_catalog(braw.view_of(), true)?
+                for bid in collect_referenced_blob_ids(live.view_of()) {
+                    if !cat.metas.contains_str(bid) { fail StoreError.RebuildRequired { reason: "missing referenced blob" } }
+                }
+                let torn = cr.rep.had_torn_tail || cr.rep.had_stale_prefix || cat.had_torn_tail
+                break BackupSnapshot {
+                    claims: move live, head: cr.rep.head_seq, chain_hash: cr.rep.chain_hash,
+                    braw: move braw, bcnt: cat.metas.len(), torn: torn,
+                }
+            }
         }
-        move data
+        attempt += 1u64
+        if attempt >= 6u64 { fail StoreError.InvalidInput { field: "store", reason: "store changed during read, retry" } }
     }
-    let cat = parse_blobs_catalog(raw.view_of(), true)?
-    for bid in collect_referenced_blob_ids(s.claims.view_of()) {
-        if !cat.metas.contains_str(bid) { fail StoreError.RebuildRequired { reason: "missing referenced blob" } }
-    }
-    (move raw, cat.metas.len(), cat.had_torn_tail)
 }
 
 priv fn backup_target_occupied() -> StoreError {
@@ -157,9 +310,9 @@ priv fn check_no_backup_data(dir: str) needs { std.sys.Fs } fails { StoreError }
 pub fn Store.export_backup(s: Store, out_dir: str) -> ExportReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let _ = std.time.wall_ns()
     let clean_out = reject_export_target_inside_store(s.data_dir, out_dir, "out")?
-    let (braw, bcnt, torn) = verified_blob_image(s)?
-    if torn { fail StoreError.RebuildRequired { reason: "torn blob tail" } }
-    let snap = encode_snap_v3(s.head, s.chain_hash, s.claims.view_of())?
+    let bk = capture_backup_snapshot(s)?
+    if bk.torn { fail StoreError.RebuildRequired { reason: "torn store tail" } }
+    let snap = encode_snap_v3(bk.head, bk.chain_hash, bk.claims.view_of())?
     ensure_dir_0700(clean_out)?; check_dir_security(clean_out)?
     // Leave old, lockless backups untouched. Exclusive creation selects a
     // single exporter even if multiple processes observed an empty directory.
@@ -177,10 +330,10 @@ pub fn Store.export_backup(s: Store, out_dir: str) -> ExportReport needs { std.s
     }
     check_no_backup_data(clean_out)?
     // Publish the snapshot only after its attachments are durable.
-    if !braw.is_empty() { write_atomic_durable(std.path.join(clean_out, "norma.blobs"), braw.view_of(), 0o600u32, .Stable)? }
+    if !bk.braw.is_empty() { write_atomic_durable(std.path.join(clean_out, "norma.blobs"), bk.braw.view_of(), 0o600u32, .Stable)? }
     write_atomic_durable(std.path.join(clean_out, "norma.snap"), snap.view_of(), 0o600u32, .Stable)?
-    let h = std.hash.Blake3.new(); h.update(snap.view_of()); h.update(braw.view_of())
-    ExportReport { format: "snapshot", claims_exported: s.claims.len(), blobs_exported: bcnt, digest_hex: std.enc.hex_32(h.finish()) }
+    let h = std.hash.Blake3.new(); h.update(snap.view_of()); h.update(bk.braw.view_of())
+    ExportReport { format: "snapshot", claims_exported: bk.claims.len(), blobs_exported: bk.bcnt, digest_hex: std.enc.hex_32(h.finish()) }
 }
 
 pub fn Store.export_markdown_text(s: Store, space: Option<str>) -> (str, ExportReport) needs { std.sys.Clock } {
@@ -396,12 +549,23 @@ pub fn Store.sync_from_dir(mut s: Store, remote_dir: str, space: Option<str>) ->
             for c in move rclaims { if c.space == sp { filtered.push(move c) } }
             rclaims = move filtered
         }
-        let bcopy: Vec<(norma_core.BlobMeta, Vec<u8>)> = []
+        let need_blobs: Vec<str> = []
         for bid in collect_referenced_blob_ids(rclaims.view_of()) {
             // An unlocked local catalog may still contain a blob a peer swept.
             // Deduplicate only after refreshing under the local write lock.
             if (s.lock_fd.is_none() || !s.blobs.metas.contains_str(bid)) && cr.blobs.metas.contains_str(bid) {
-                bcopy.push(read_blob_raw_verified(remote_dir, cr.blobs, bid)?)
+                need_blobs.push(bid.clone())
+            }
+        }
+        let bcopy: Vec<(norma_core.BlobMeta, Vec<u8>)> = []
+        if !need_blobs.is_empty() {
+            let fd_opt = open_blobs_fd_checked(remote_dir, cr.sig.blobs)?
+            let .Some(fd) = move fd_opt else {
+                fail StoreError.InvalidInput { field: "sync", reason: "source changed during read, retry" }
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            for bid in need_blobs {
+                bcopy.push(read_blob_from_fd(fd, cr.blobs, bid)?)
             }
         }
         if cr.sig != current_disk_sig(remote_dir) {

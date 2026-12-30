@@ -52,6 +52,36 @@ priv fn stat_file_sig(path: str) -> FileSig needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => empty_file_sig() }
 }
 
+priv fn stat_fd_file_sig(fd: std.os.Fd) -> FileSig needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind == .File { FileSig { exists: true, dev: st.dev, inode: st.inode, inode_hi: st.inode_hi, len: st.len, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns } }
+        else { empty_file_sig() }
+    } catch { std.sys.IoError { .. } => empty_file_sig() }
+}
+
+priv fn same_file_identity(a: FileSig, b: FileSig) -> bool {
+    a.exists && b.exists && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn fd_matches_file_sig(fd: std.os.Fd, expected: FileSig) -> bool needs { std.sys.Fs } {
+    let got = stat_fd_file_sig(fd)
+    same_file_identity(got, expected) && got.len == expected.len && got.mtime_ns == expected.mtime_ns && got.ctime_ns == expected.ctime_ns
+}
+
+priv fn open_blobs_fd_checked(data_dir: str, expected: FileSig) -> Option<std.os.Fd> needs { std.sys.Fs } fails { StoreError } {
+    if !expected.exists { return .None }
+    let fd = try { std.sys.Fs.open(std.path.join(data_dir, "norma.blobs"), .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        e => fail io_err(e, "blob-open")
+    }
+    if !fd_matches_file_sig(fd, expected) {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
 priv fn current_disk_sig(data_dir: str) -> DiskSig needs { std.sys.Fs } {
     DiskSig { snap: stat_file_sig(std.path.join(data_dir, "norma.snap")), log: stat_file_sig(std.path.join(data_dir, "norma.log")), blobs: stat_file_sig(std.path.join(data_dir, "norma.blobs")) }
 }
@@ -152,18 +182,34 @@ priv fn read_opt_file(path: str, label: str) -> Vec<u8> needs { std.sys.Fs } fai
     try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind: .NotFound, .. } => [], e => fail io_err(e, label) }
 }
 
-priv fn read_file_tail(path: str, from: u64, expected_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
-    if expected_len <= from { return [] }
-    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { e => fail io_err(e, "log-tail-open") }
-    defer std.sys.Fs.close_quiet(move fd)
-    let out = std.bytes.Bytes.with_capacity(expected_len - from); let buf = std.bytes.Bytes.with_capacity(65_536u64); let off = from
-    while off < expected_len {
-        buf.clear(); let rem = expected_len - off; let req = if rem < 65_536u64 { rem } else { 65_536u64 }
-        let n = try { std.sys.Fs.read_at(fd, off, req, mut buf)? } catch { e => fail io_err(e, "log-tail-read") }
+priv fn read_exact_at(fd: std.os.Fd, from: u64, want: u64, label: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    if want == 0u64 { return [] }
+    let out = std.bytes.Bytes.with_capacity(want)
+    let buf_cap = if want < 65_536u64 { want } else { 65_536u64 }
+    let buf = std.bytes.Bytes.with_capacity(buf_cap)
+    let off = from; let end = from + want
+    while off < end {
+        buf.clear(); let rem = end - off; let req = if rem < 65_536u64 { rem } else { 65_536u64 }
+        let n = try { std.sys.Fs.read_at(fd, off, req, mut buf)? } catch { e => fail io_err(e, label) }
         if n == 0u64 { break }
         out.push_bytes(buf.view_of()); off += n
     }
     out.into_vec()
+}
+
+priv fn read_file_tail_checked(path: str, from: u64, expected: FileSig) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+    if expected.len <= from { return .Some([]) }
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        e => fail io_err(e, "log-tail-open")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsig = stat_fd_file_sig(fd)
+    if !same_file_identity(fsig, expected) || fsig.len < expected.len { return .None }
+    let want = expected.len - from
+    let raw = read_exact_at(fd, from, want, "log-tail-read")?
+    if raw.len() != want { return .None }
+    .Some(move raw)
 }
 
 priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
@@ -280,7 +326,7 @@ priv fn has_magic_after(raw: [u8], from: u64) -> bool {
 
 priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogReplay fails { StoreError } {
     if raw.len() == 0u64 { return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: false } }
-    if raw.len() >= 4u64 && !magic_eq4(raw, 0u64, LOG_MAGIC) && !is_all_zero(raw[0..4]) { fail StoreError.RebuildRequired { reason: "invalid log magic" } }
+    if raw.len() >= 4u64 && !magic_eq4(raw, 0u64, LOG_MAGIC) && !is_all_zero(raw[0..raw.len()]) { fail StoreError.RebuildRequired { reason: "invalid log magic" } }
     if raw.len() >= 8u64 && magic_eq4(raw, 0u64, LOG_MAGIC) { let v0 = std.bytes.load_u32_le(raw, 4u64); if v0 != STORE_FORMAT_VER && v0 != 0u32 { fail StoreError.RebuildRequired { reason: "unsupported log version" } } }
     if base_seq > 0u64 && raw.len() >= LOG_HDR_LEN && magic_eq4(raw, 0u64, LOG_MAGIC) {
         let first_seq = std.bytes.load_u64_le(raw, 8u64)
@@ -329,9 +375,15 @@ priv fn load_blobs_catalog(data_dir: str) -> BlobCatalog needs { std.sys.Fs } fa
 // decompression lazy until a client actually reads the corresponding frame.
 priv fn parse_blobs_catalog(s: [u8], verify_data: bool) -> BlobCatalog fails { StoreError } {
     let metas: Map<str, norma_core.BlobMeta> = Map.new(); let locs: Map<str, BlobLoc> = Map.new(); let pos: u64 = 0u64; let torn = false
-    if s.len() >= 4u64 && !magic_eq4(s, 0u64, BLOB_MAGIC) && !is_all_zero(s[0..4]) { fail StoreError.RebuildRequired { reason: "invalid blobs magic" } }
+    if s.len() >= 4u64 && !magic_eq4(s, 0u64, BLOB_MAGIC) && !is_all_zero(s[0..s.len()]) { fail StoreError.RebuildRequired { reason: "invalid blobs magic" } }
     while pos < s.len() {
-        if s.len() - pos < BLOB_HDR_LEN { torn = true; break }
+        let rem = s.len() - pos
+        if rem < BLOB_HDR_LEN {
+            if rem >= 4u64 && !magic_eq4(s, pos, BLOB_MAGIC) && !is_all_zero(s[pos..s.len()]) {
+                fail StoreError.RebuildRequired { reason: "corrupt blobs frame magic" }
+            }
+            torn = true; break
+        }
         if !magic_eq4(s, pos, BLOB_MAGIC) { if is_all_zero(s[pos..s.len()]) { torn = true; break }; fail StoreError.RebuildRequired { reason: "corrupt blobs frame magic" } }
         let mlen = std.bytes.load_u32_le(s, pos + 4u64); let zlen = std.bytes.load_u32_le(s, pos + 8u64); let rlen = std.bytes.load_u32_le(s, pos + 12u64); let crc = std.bytes.load_u32_le(s, pos + 16u64)
         let blen = mlen.to_u64() + zlen.to_u64(); if blen > MAX_LOG_FRAME_BYTES || pos + BLOB_HDR_LEN + blen > s.len() { torn = true; break }
@@ -373,22 +425,20 @@ priv fn decode_blob_data(meta: norma_core.BlobMeta, zbytes: [u8], raw_len: u64) 
     raw
 }
 
-priv fn read_blob_raw_verified(data_dir: str, cat: BlobCatalog, blob_id: str) -> (norma_core.BlobMeta, Vec<u8>) needs { std.sys.Fs } fails { StoreError } {
+priv fn read_blob_from_fd(fd: std.os.Fd, cat: BlobCatalog, blob_id: str) -> (norma_core.BlobMeta, Vec<u8>) needs { std.sys.Fs } fails { StoreError } {
     let .Some(meta_v) = cat.metas.get_view_str(blob_id) else { fail StoreError.NotFound { kind: "blob", id: blob_id.clone() } }
     let .Some(loc_v) = cat.locs.get_view_str(blob_id) else { fail StoreError.NotFound { kind: "blob", id: blob_id.clone() } }
     let meta = meta_v.to_owned(); let loc = loc_v.to_owned()
-    let fd = try { std.sys.Fs.open(std.path.join(data_dir, "norma.blobs"), .ReadNonBlockNoFollow)? } catch { e => fail io_err(e, "blob-open") }
-    defer std.sys.Fs.close_quiet(move fd)
-    let blen = loc.meta_len.to_u64() + loc.zstd_len.to_u64(); let buf = std.bytes.Bytes.with_capacity(blen)
-    let n = try { std.sys.Fs.read_at(fd, loc.offset + BLOB_HDR_LEN, blen, mut buf)? } catch { e => fail io_err(e, "blob-read") }
-    if n != blen { fail StoreError.RebuildRequired { reason: "truncated blob frame" } }
-    let body = buf.view_of(); if std.hash.crc32c(body) != loc.crc32c { fail StoreError.RebuildRequired { reason: "blob checksum mismatch" } }
+    let blen = loc.meta_len.to_u64() + loc.zstd_len.to_u64()
+    let raw_body = read_exact_at(fd, loc.offset + BLOB_HDR_LEN, blen, "blob-read")?
+    if raw_body.len() != blen { fail StoreError.RebuildRequired { reason: "truncated blob frame" } }
+    let body = raw_body.view_of(); if std.hash.crc32c(body) != loc.crc32c { fail StoreError.RebuildRequired { reason: "blob checksum mismatch" } }
     let raw = decode_blob_data(meta, body[loc.meta_len.to_u64()..blen], loc.raw_len.to_u64())?
     (move meta, move raw)
 }
 
-priv fn read_blob_slice(data_dir: str, cat: BlobCatalog, blob_id: str, byte_offset: u64, byte_limit: u64) -> BlobSlice needs { std.sys.Fs } fails { StoreError } {
-    let (meta, raw) = read_blob_raw_verified(data_dir, cat, blob_id)?; let total = raw.len()
+priv fn read_blob_slice_from_fd(fd: std.os.Fd, cat: BlobCatalog, blob_id: str, byte_offset: u64, byte_limit: u64) -> BlobSlice needs { std.sys.Fs } fails { StoreError } {
+    let (meta, raw) = read_blob_from_fd(fd, cat, blob_id)?; let total = raw.len()
     let start = if byte_offset < total { byte_offset } else { total }; let take = if byte_limit < (total - start) { byte_limit } else { total - start }
     let text_utf8: Option<str> = try { .Some(std.bytes.to_str(raw.view_of()[start..(start + take)])?) } catch { std.Malformed { .. } => .None }
     // A byte budget can split a UTF-8 scalar. Preserve a complete prefix

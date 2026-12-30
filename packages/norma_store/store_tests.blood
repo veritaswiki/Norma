@@ -410,6 +410,30 @@ test "normal batches sync accepted prefixes and recover failed barriers" {
     }
 }
 
+test "reads spanning peer compaction never combine a stale offset with a new blob file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/peer-compact"
+        let writer = Store.open(dir, StoreConfig { lazy_lock: true })?
+        defer Store.close(move writer)
+        let _ = writer.put_blob(PutBlobRequest { hint: "unreferenced", data: b"unreferenced".to_vec() })?
+        let kept = writer.claim(ClaimRequest {
+            slot: "report", payload: .Blob { blob_id: "", hint: "saved" }, inline_blob: .Some((.Text, b"body".to_vec())),
+        })?
+        let reader = Store.open_ro(dir)?
+        defer Store.close(move reader)
+        assert writer.compact(false)?.swept_blobs == 1u64
+        // This is the gap between a client's refresh and its file read.
+        provide { ReadOnlyFs } {
+            let response = reader.deref(DerefRequest { ids: kept.claim.blobs })?
+            assert response.blobs.len() == 1u64 && response.blobs[0].text_utf8 == .Some("body")
+            let (_, rep) = reader.export_jsonl_bytes(.None)?
+            assert rep.claims_exported == 1u64 && rep.blobs_exported == 1u64
+            let d = reader.doctor()
+            assert d.healthy && d.total_blobs == 1u64
+        }
+    }
+}
+
 test "lazy directory sync copies attachments swept since the last local read" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let local = Store.open("/copy-here", StoreConfig { lazy_lock: true })?
@@ -1619,5 +1643,261 @@ test "slot checks cover inline blobs, stored references and strict transfer befo
         assert s.head_seq() == 0u64
         let _ = s.claim(ClaimRequest { slot: "doc", payload: .Blob { blob_id: bid, hint: "build" } })?
         assert s.head_seq() == 1u64
+    }
+}
+
+test "exclusive writer calling deref, doctor, export_jsonl_bytes, and export_backup never self-deadlocks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("norma-excl-self-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = std.path.join(tmp.path(), "db")
+        let s = Store.open(db, StoreConfig { durability: .Full, lazy_lock: false })?
+        defer Store.close(move s)
+        let c1 = s.claim(fact_req("svc.port", "8080"))?
+        let c2 = s.claim(ClaimRequest {
+            slot: "svc.report", payload: .Blob { blob_id: "", hint: "notes" },
+            causes: [c1.claim.id.clone()],
+            inline_blob: .Some((.Text, b"exclusive-writer-blob".to_vec())),
+            now_ms: .Some(2_000i64),
+        })?
+        let dr = s.deref(DerefRequest { ids: [c2.claim.id.clone(), c2.claim.blobs[0].clone()], include_provenance: true })?
+        assert dr.claims.len() == 1u64 && dr.provenance.len() == 1u64
+        assert dr.blobs.len() == 1u64 && dr.blobs[0].text_utf8 == .Some("exclusive-writer-blob")
+        let doc = s.doctor()
+        assert doc.healthy && doc.head_seq == 2u64 && doc.total_claims == 2u64 && doc.total_blobs == 1u64
+        let (jbytes, jrep) = s.export_jsonl_bytes(.None)?
+        assert jrep.claims_exported == 2u64 && jrep.blobs_exported == 1u64
+        assert std.text.contains(std.text.from_utf8_lossy(jbytes.view_of()), "\"_norma_blob\"")
+        let bak = std.path.join(tmp.path(), "bak")
+        let brep = s.export_backup(bak)?
+        assert brep.claims_exported == 2u64 && brep.blobs_exported == 1u64
+        let bro = Store.open_ro(bak)?
+        defer Store.close(move bro)
+        assert bro.head_seq() == 2u64 && bro.doctor().healthy
+    }
+}
+
+test "lockless read-only handle spans peer compaction under ReadOnlyFs and fails closed on corrupt or missing blobs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/lockless-compact"
+        let kept_blobs: Vec<str> = {
+            let w = Store.open(dir, StoreConfig { lazy_lock: true })?
+            defer Store.close(move w)
+            let _ = w.put_blob(PutBlobRequest { hint: "orphan", data: b"drop-this-orphan".to_vec() })?
+            let kept = w.claim(ClaimRequest {
+                slot: "artifact", payload: .Blob { blob_id: "", hint: "kept" },
+                inline_blob: .Some((.Text, b"kept-body-data".to_vec())),
+            })?
+            kept.claim.blobs
+        }
+        std.sys.Fs.remove(std.path.join(dir, "norma.lock"))?
+        assert !(std.sys.Fs.exists(std.path.join(dir, "norma.lock"))?)
+        let reader = provide { ReadOnlyFs } { Store.open_ro(dir)? }
+        defer Store.close(move reader)
+        {
+            let compactor = Store.open(dir, StoreConfig { lazy_lock: true })?
+            defer Store.close(move compactor)
+            assert compactor.compact(false)?.swept_blobs == 1u64
+        }
+        std.sys.Fs.remove(std.path.join(dir, "norma.lock"))?
+        assert !(std.sys.Fs.exists(std.path.join(dir, "norma.lock"))?)
+        provide { ReadOnlyFs } {
+            let dr = reader.deref(DerefRequest { ids: kept_blobs.clone() })?
+            assert dr.blobs.len() == 1u64 && dr.blobs[0].text_utf8 == .Some("kept-body-data")
+            let (_, jrep) = reader.export_jsonl_bytes(.None)?
+            assert jrep.claims_exported == 1u64 && jrep.blobs_exported == 1u64
+            let d = reader.doctor()
+            assert d.healthy && d.head_seq == 1u64 && d.total_claims == 1u64 && d.total_blobs == 1u64
+        }
+        let brep = reader.export_backup("/lockless-bak")?
+        assert brep.claims_exported == 1u64 && brep.blobs_exported == 1u64
+        let bro = Store.open_ro("/lockless-bak")?
+        defer Store.close(move bro)
+        assert bro.doctor().healthy && bro.deref(DerefRequest { ids: kept_blobs })?.blobs[0].text_utf8 == .Some("kept-body-data")
+
+        // Corrupt norma.blobs -> doctor must fail closed (b_ok = false, "blobs:ok" absent, healthy = false)
+        let bpath = std.path.join(dir, "norma.blobs")
+        let orig_blobs = std.sys.Fs.read(bpath)?
+        write_atomic_durable(bpath, b"XXXXcorrupt-blobs", 0o600u32, .Stable)?
+        let d_bad = reader.doctor()
+        let has_blobs_ok_bad = for ck in d_bad.checks { if ck == "blobs:ok" { break true } } else { false }
+        assert !d_bad.healthy && !has_blobs_ok_bad
+        assert (try reader.export_backup("/lockless-bak-bad")) is .Err(StoreError.RebuildRequired { .. })
+
+        // Missing norma.blobs with referenced blob -> doctor must fail closed
+        std.sys.Fs.remove(bpath)?
+        let d_miss = reader.doctor()
+        let has_blobs_ok_miss = for ck in d_miss.checks { if ck == "blobs:ok" { break true } } else { false }
+        assert !d_miss.healthy && !has_blobs_ok_miss
+        assert (try reader.export_backup("/lockless-bak-miss")) is .Err(StoreError.RebuildRequired { .. })
+        write_atomic_durable(bpath, orig_blobs.view_of(), 0o600u32, .Stable)?
+    }
+}
+
+test "SystemFs multi-round reader and compactor maintain consistent views across rounds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("norma-sys-compact-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = std.path.join(tmp.path(), "db")
+        let writer = Store.open(db, StoreConfig { durability: .Full, lazy_lock: true })?
+        defer Store.close(move writer)
+        let _ = writer.put_blob(PutBlobRequest { hint: "seed-orphan", data: b"seed-orphan-bytes".to_vec() })?
+        let seed = writer.claim(ClaimRequest {
+            slot: "round.0", payload: .Blob { blob_id: "", hint: "r0" },
+            inline_blob: .Some((.Text, b"round-body-0".to_vec())),
+            now_ms: .Some(1_000i64),
+        })?
+        let kept_ids: Vec<str> = [seed.claim.blobs[0].clone()]
+        let expected_bodies: Vec<str> = ["round-body-0"]
+
+        let ro = Store.open_ro(db)?
+        defer Store.close(move ro)
+        let peer = Store.open(db, StoreConfig { lazy_lock: true })?
+        defer Store.close(move peer)
+
+        for r in 1u64..=4u64 {
+            let _ = writer.put_blob(PutBlobRequest { hint: "orphan-$r", data: std.bytes.of_str("orphan-payload-$r") })?
+            let body_s = "round-body-$r"
+            let c_blob = writer.claim(ClaimRequest {
+                slot: "round.$r", payload: .Blob { blob_id: "", hint: "r$r" },
+                inline_blob: .Some((.Text, std.bytes.of_str(body_s))),
+                now_ms: .Some(1_000i64 + r.to_i64() * 100i64),
+            })?
+            let _ = writer.claim(fact_req("round.note.$r", "note-$r"))?
+            kept_ids.push(c_blob.claim.blobs[0].clone())
+            expected_bodies.push(body_s)
+
+            // Peer incremental WAL tail sync before compaction does not bump reload_generation
+            let gen_before = peer.reload_generation()
+            peer.sync_from_disk_if_stale()?
+            assert peer.reload_generation() == gen_before && peer.head_seq() == writer.head_seq()
+
+            // Compact sweeps orphan blob and rewrites norma.blobs + norma.snap
+            let comp = writer.compact(false)?
+            assert comp.swept_blobs >= 1u64
+
+            // Unrefreshed RO handle spanning compaction reads all kept blobs accurately under ReadOnlyFs
+            provide { ReadOnlyFs } {
+                let dr = ro.deref(DerefRequest { ids: kept_ids.clone() })?
+                assert dr.blobs.len() == kept_ids.len()
+                for idx in 0u64..expected_bodies.len() {
+                    assert dr.blobs[idx].text_utf8 == .Some(expected_bodies[idx].clone())
+                }
+                let (_, jrep) = ro.export_jsonl_bytes(.None)?
+                assert jrep.claims_exported == writer.head_seq() && jrep.blobs_exported == kept_ids.len()
+                let doc = ro.doctor()
+                assert doc.healthy && doc.head_seq == writer.head_seq() && doc.total_claims == writer.head_seq() && doc.total_blobs == kept_ids.len()
+            }
+
+            // Peer sync after compaction performs full reload and bumps reload_generation
+            peer.sync_from_disk_if_stale()?
+            assert peer.reload_generation() == gen_before + 1u64
+            let pdr = peer.deref(DerefRequest { ids: [kept_ids[kept_ids.len() - 1u64].clone()] })?
+            assert pdr.blobs.len() == 1u64 && pdr.blobs[0].text_utf8 == .Some(expected_bodies[expected_bodies.len() - 1u64].clone())
+        }
+    }
+}
+
+test "Store.reload_generation increments monotonically on full reload and store replacement" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/reload-gen"
+        let writer = Store.open(dir, StoreConfig { lazy_lock: true })?
+        defer Store.close(move writer)
+        let _ = writer.claim(fact_req("k.0", "v0"))?
+        let reader = Store.open(dir, StoreConfig { lazy_lock: true })?
+        defer Store.close(move reader)
+        assert reader.reload_generation() == 0u64
+
+        // Incremental WAL append keeps reload_generation unchanged
+        let _ = writer.claim(fact_req("k.1", "v1"))?
+        reader.sync_from_disk_if_stale()?
+        assert reader.head_seq() == 2u64 && reader.reload_generation() == 0u64
+
+        // Blobs-only append keeps reload_generation unchanged
+        let _ = writer.put_blob(PutBlobRequest { hint: "extra", data: b"blob-only".to_vec() })?
+        reader.sync_from_disk_if_stale()?
+        assert reader.reload_generation() == 0u64
+
+        // Compaction triggers full reload -> gen == 1
+        let _ = writer.compact(false)?
+        reader.sync_from_disk_if_stale()?
+        assert reader.reload_generation() == 1u64
+
+        // No-op refresh keeps gen == 1
+        reader.sync_from_disk_if_stale()?
+        assert reader.reload_generation() == 1u64
+
+        // Second compaction triggers full reload -> gen == 2
+        let _ = writer.claim(fact_req("k.2", "v2"))?
+        let _ = writer.compact(false)?
+        reader.sync_from_disk_if_stale()?
+        assert reader.reload_generation() == 2u64
+
+        // Full store replacement (swapping in a fresh store's snapshot) -> gen == 3
+        {
+            let repl = Store.open("/reload-gen-repl", StoreConfig {})?
+            defer Store.close(move repl)
+            let _ = repl.claim(fact_req("fresh.slot", "fresh-val"))?
+            let _ = repl.compact(false)?
+        }
+        let fresh_snap = std.sys.Fs.read("/reload-gen-repl/norma.snap")?
+        write_atomic_durable(std.path.join(dir, "norma.snap"), fresh_snap.view_of(), 0o600u32, .Stable)?
+        write_atomic_durable(std.path.join(dir, "norma.log"), b"", 0o600u32, .Stable)?
+        reader.sync_from_disk_if_stale()?
+        assert reader.reload_generation() == 3u64 && reader.head_seq() == 1u64
+    }
+}
+
+test "scoped_idempotency_key hashes space and key without leaking raw strings" {
+    assert scoped_idempotency_key("default", .None).is_none()
+    assert scoped_idempotency_key("default", .Some("")).is_none()
+    let .Some(h1) = scoped_idempotency_key("secret-space-alpha", .Some("secret-token-xyz")) else { assert false; return }
+    assert std.text.starts_with(h1, "idemp:") && h1.len() == 70u64
+    assert !std.text.contains(h1, "secret-space-alpha") && !std.text.contains(h1, "secret-token-xyz")
+    assert scoped_idempotency_key("secret-space-alpha", .Some("secret-token-xyz")) == .Some(h1)
+    assert scoped_idempotency_key("ab", .Some("c")) != scoped_idempotency_key("a", .Some("bc"))
+    assert scoped_idempotency_key("a:b", .Some("c")) != scoped_idempotency_key("a", .Some("b:c"))
+    assert scoped_idempotency_key("space1", .Some("k")) != scoped_idempotency_key("space2", .Some("k"))
+}
+
+test "P3-5 partial-tail zero and magic symmetry in log and blob parsers" {
+    // pos == 0: 4..HDR_LEN bytes that are neither MAGIC nor all-zero fail closed
+    assert (try replay_log_bytes(b"\x00\x00\x00\x00BAD!", 0u64, zero_hash())) is .Err(StoreError.RebuildRequired { .. })
+    assert (try replay_log_bytes(b"BAD!XXXX", 0u64, zero_hash())) is .Err(StoreError.RebuildRequired { .. })
+    let zlog = replay_log_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00", 0u64, zero_hash())?
+    assert zlog.had_torn_tail && zlog.claims.is_empty()
+
+    assert (try parse_blobs_catalog(b"\x00\x00\x00\x00BAD!", false)) is .Err(StoreError.RebuildRequired { .. })
+    assert (try parse_blobs_catalog(b"XXXXYYYY", false)) is .Err(StoreError.RebuildRequired { .. })
+    let zblob = parse_blobs_catalog(b"\x00\x00\x00\x00\x00\x00", false)?
+    assert zblob.had_torn_tail && zblob.metas.is_empty()
+
+    // pos > 0 in parse_blobs_catalog: 4..BLOB_HDR_LEN bytes that are neither BLOB_MAGIC nor all-zero fail closed
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/p35-blob-tail"
+        {
+            let s = Store.open(dir, StoreConfig {})?
+            defer Store.close(move s)
+            let _ = s.put_blob(PutBlobRequest { hint: "ok", data: b"valid-blob".to_vec() })?
+        }
+        let valid = std.sys.Fs.read(std.path.join(dir, "norma.blobs"))?
+
+        let bad_tail = std.bytes.Bytes.with_capacity(valid.len() + 8u64)
+        bad_tail.push_bytes(valid.view_of()); bad_tail.push_bytes(b"DEADBEEF")
+        assert (try parse_blobs_catalog(bad_tail.view_of(), false)) is .Err(StoreError.RebuildRequired { .. })
+
+        let bad_zmix = std.bytes.Bytes.with_capacity(valid.len() + 8u64)
+        bad_zmix.push_bytes(valid.view_of()); bad_zmix.push_bytes(b"\x00\x00\x00\x00NOPE")
+        assert (try parse_blobs_catalog(bad_zmix.view_of(), false)) is .Err(StoreError.RebuildRequired { .. })
+
+        let ok_zero = std.bytes.Bytes.with_capacity(valid.len() + 8u64)
+        ok_zero.push_bytes(valid.view_of()); ok_zero.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00")
+        let cat_z = parse_blobs_catalog(ok_zero.view_of(), false)?
+        assert cat_z.had_torn_tail && cat_z.metas.len() == 1u64
+
+        let ok_magic = std.bytes.Bytes.with_capacity(valid.len() + 6u64)
+        ok_magic.push_bytes(valid.view_of()); ok_magic.push_bytes(b"BLB1\xde\xad")
+        let cat_m = parse_blobs_catalog(ok_magic.view_of(), false)?
+        assert cat_m.had_torn_tail && cat_m.metas.len() == 1u64
     }
 }

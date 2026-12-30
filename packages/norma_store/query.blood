@@ -519,11 +519,36 @@ priv fn resolve_blob_id(cat: BlobCatalog, id: str) -> Option<str> {
     if ambiguous { .None } else { found }
 }
 
-pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    let _ = std.time.wall_ns()
-    if req.byte_limit == 0u64 || req.byte_limit > norma_core.MAX_DEREF_BYTES { fail StoreError.InvalidInput { field: "byte_limit", reason: "must be in 1..=16384" } }
-    if req.ids.len() > MAX_DEREF_ITEMS { fail StoreError.InvalidInput { field: "ids", reason: "exceeds max 20 items" } }
+priv fn find_claim_in_slice(claims: [norma_core.Claim], id: str, space: Option<str>) -> Option<u64> {
+    for i in 0u64..claims.len() {
+        if claims[i].id == id {
+            return if space is .Some(sp) && claims[i].space != sp { .None } else { .Some(i) }
+        }
+    }
+    if id.len() < 4u64 { return .None }
+    let found: Option<u64> = .None
+    for i in 0u64..claims.len() {
+        if !std.text.starts_with(claims[i].id, id) || (space is .Some(sp) && claims[i].space != sp) { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
 
+priv fn close_opt_fd(move fd_opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move fd_opt is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn read_blob_slice_from_opt_fd(
+    fd_opt: Option<std.os.Fd>, cat: BlobCatalog, blob_id: str, byte_offset: u64, byte_limit: u64,
+) -> BlobSlice needs { std.sys.Fs } fails { StoreError } {
+    let .Some(fd) = fd_opt else { fail StoreError.InvalidInput { field: "store", reason: "store changed during read, retry" } }
+    read_blob_slice_from_fd(fd, cat, blob_id, byte_offset, byte_limit)?
+}
+
+priv fn deref_against_view(
+    s: Store, use_s_idx: bool, claims: [norma_core.Claim], blobs: BlobCatalog, expected_sig: DiskSig, req: DerefRequest,
+) -> Option<DerefResponse> needs { std.sys.Fs } fails { StoreError } {
     // Reserve the JSON envelope with the longest possible counter. Charge a
     // separator per entry so MCP can always return the structured result.
     let out = DerefResponse { claims: [], blobs: [], provenance: [], not_found: [], total_bytes: norma_core.MAX_DEREF_BYTES, truncated: false }
@@ -531,18 +556,34 @@ pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse needs { std.sys
     out.total_bytes = 0u64
     let blob_budget = req.byte_limit
     let pending: Vec<str> = []
+    let blob_fd: Option<std.os.Fd> = .None
+    defer close_opt_fd(move blob_fd)
+
     for raw_id in req.ids {
         let id = strip_handle(raw_id)
         if std.text.starts_with(id, "b3:") {
-            if resolve_blob_id(s.blobs, id) is .Some(fbid) {
+            if resolve_blob_id(blobs, id) is .Some(fbid) {
                 if blob_budget == 0u64 || remaining == 0u64 { out.truncated = true; continue }
                 let limit = if blob_budget < remaining { blob_budget } else { remaining }
-                let sl = read_blob_slice(s.data_dir, s.blobs, fbid, req.byte_offset, limit)?
+                if blob_fd.is_none() {
+                    match move open_blobs_fd_checked(s.data_dir, expected_sig.blobs)? {
+                        .Some(nfd) => if std.mem.replace(mut blob_fd, .Some(move nfd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+                        .None => return .None
+                    }
+                }
+                let sl_res = try read_blob_slice_from_opt_fd(blob_fd, blobs, fbid, req.byte_offset, limit)
+                let sl = match move sl_res {
+                    .Ok(v) => move v
+                    .Err(e) => {
+                        if current_disk_sig(s.data_dir) != expected_sig { return .None }
+                        fail e
+                    }
+                }
                 let size = std.json.encode(sl).len() + 1u64
                 while size > remaining && sl.text_utf8 is .Some(txt) && !txt.is_empty() {
                     let excess = size - remaining
-                    let limit = if txt.len() > excess { txt.len() - excess } else { txt.len() / 2u64 }
-                    let end = std.text.floor_char_boundary(txt, limit)
+                    let trim_lim = if txt.len() > excess { txt.len() - excess } else { txt.len() / 2u64 }
+                    let end = std.text.floor_char_boundary(txt, trim_lim)
                     sl.text_utf8 = .Some(txt[0..end].clone())
                     sl.byte_len = end
                     sl.truncated = true
@@ -558,15 +599,18 @@ pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse needs { std.sys
                 out.blobs.push(move sl)
                 continue
             }
-        } else if find_claim_o1(s, id, req.space) is .Some(ci) {
-            let c = s.claims[ci]
-            let size = std.json.encode(c).len()
-            if size + 1u64 > remaining { out.truncated = true; continue }
-            remaining -= size + 1u64
-            out.total_bytes += size
-            if req.include_provenance { for pid in c.causes { pending.push(pid.clone()) } }
-            out.claims.push(c.clone())
-            continue
+        } else {
+            let found_ci = if use_s_idx { find_claim_o1(s, id, req.space) } else { find_claim_in_slice(claims, id, req.space) }
+            if found_ci is .Some(ci) {
+                let c = claims[ci]
+                let size = std.json.encode(c).len()
+                if size + 1u64 > remaining { out.truncated = true; continue }
+                remaining -= size + 1u64
+                out.total_bytes += size
+                if req.include_provenance { for pid in c.causes { pending.push(pid.clone()) } }
+                out.claims.push(c.clone())
+                continue
+            }
         }
         let size = std.json.encode(raw_id).len() + 1u64
         if size > remaining { out.truncated = true; continue }
@@ -576,14 +620,19 @@ pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse needs { std.sys
 
     // Explicit requests take priority over ancestors. Traverse breadth first,
     // stopping at a space boundary or when the next claim no longer fits.
+    let prov_idx: Map<str, u64> = Map.new()
+    if !use_s_idx && !pending.is_empty() {
+        for i in 0u64..claims.len() { prov_idx.insert(claims[i].id.clone(), i) }
+    }
     let seen: Set<str> = Set.new()
     let next: u64 = 0u64
     while next < pending.len() {
         let pid = pending[next]
         next += 1u64
         if !seen.insert(pid.clone()) { continue }
-        let .Some(idx) = claim_idx_of(s, pid) else { continue }
-        let parent = s.claims[idx]
+        let idx_opt = if use_s_idx { claim_idx_of(s, pid) } else { prov_idx.get_cloned_str(pid) }
+        let .Some(idx) = idx_opt else { continue }
+        let parent = claims[idx]
         if req.space is .Some(sp) && parent.space != sp { continue }
         let size = std.json.encode(parent).len()
         if size + 1u64 > remaining { out.truncated = true; break }
@@ -593,7 +642,32 @@ pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse needs { std.sys
         out.provenance.push(parent.clone())
     }
     out.provenance.sort_by { a, b => if a.seq != b.seq { if a.seq > b.seq { .Less } else { .Greater } } else { std.text.cmp(a.id, b.id) } }
-    out
+    if current_disk_sig(s.data_dir) != expected_sig { return .None }
+    .Some(move out)
+}
+
+pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let _ = std.time.wall_ns()
+    if req.byte_limit == 0u64 || req.byte_limit > norma_core.MAX_DEREF_BYTES { fail StoreError.InvalidInput { field: "byte_limit", reason: "must be in 1..=16384" } }
+    if req.ids.len() > MAX_DEREF_ITEMS { fail StoreError.InvalidInput { field: "ids", reason: "exceeds max 20 items" } }
+
+    let rlock: Option<std.os.Fd> = if s.lock_fd.is_some() { .None } else { acquire_read_lock(s.data_dir, .Shared)? }
+    defer release_file_lock(move rlock)
+    let attempt: u64 = 0u64
+    loop () {
+        let cur = current_disk_sig(s.data_dir)
+        let res_opt = if cur == s.disk_sig {
+            deref_against_view(s, true, s.claims.view_of(), s.blobs, cur, req)?
+        } else {
+            let cr = read_store_files(s.data_dir)?
+            let live = move cr.snap.claims
+            for c in move cr.rep.claims { live.push(move c) }
+            deref_against_view(s, false, live.view_of(), cr.blobs, cr.sig, req)?
+        }
+        if move res_opt is .Some(out) { break move out }
+        attempt += 1u64
+        if attempt >= 6u64 { fail StoreError.InvalidInput { field: "store", reason: "store changed during read, retry" } }
+    }
 }
 
 // Sort small indices rather than cloning every payload before the limit.

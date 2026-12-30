@@ -23,7 +23,7 @@ priv struct StoreCache {
 pub linear struct Store {
     priv data_dir: str, priv cfg: StoreConfig, priv lock_fd: Option<std.os.Fd>, priv log_fd: Option<std.os.Fd>,
     priv log_size: u64, priv snap_size: u64, priv chain_hash: [u8; 32], priv head: u64,
-    priv disk_sig: DiskSig, priv had_torn_tail: bool, priv recovery_required: bool,
+    priv disk_sig: DiskSig, priv reload_gen: u64, priv had_torn_tail: bool, priv recovery_required: bool,
     priv claims: Vec<norma_core.Claim>, priv missing_parents: Set<str>,
     priv claim_id_first: Map<u64, u64>, priv claim_id_dups: Map<u64, Vec<u64>>,
     priv short_id_first: Map<u32, u64>, priv short_id_dups: Map<u32, Vec<u64>>,
@@ -89,7 +89,7 @@ priv fn open_finish(
     let ci = build_claim_indices(claims.view_of())
     Store {
         data_dir: data_dir.clone(), cfg: cfg, lock_fd: move lock_fd, log_fd: move log_fd,
-        log_size: log_size, snap_size: snap_size, chain_hash: chain_hash, head: head, disk_sig: move disk_sig, had_torn_tail: had_torn, recovery_required: false,
+        log_size: log_size, snap_size: snap_size, chain_hash: chain_hash, head: head, disk_sig: move disk_sig, reload_gen: 0u64, had_torn_tail: had_torn, recovery_required: false,
         claims: move claims, missing_parents: move ci.missing_parents, claim_id_first: move ci.id_f, claim_id_dups: move ci.id_d, short_id_first: move ci.sh_f, short_id_dups: move ci.sh_d,
         slot_hist_first: move ci.hi_f, slot_hist_rest: move ci.hi_r, space_counts: move ci.sp_c, anchored_slot_rep: move ci.anc_rep,
         idempotency_idx: Map.new(), blobs: move blobs,
@@ -150,11 +150,11 @@ priv fn open_ro_consistent(data_dir: str) -> ConsistentRead needs { std.sys.Fs }
 
 priv fn open_rw_inner(data_dir: str, cfg: StoreConfig, move lock_fd: std.os.Fd) -> Store needs { std.sys.Fs } fails { StoreError } {
     sweep_orphan_tmps(data_dir)
-    let snap = match try load_snap(data_dir) { .Ok(v) => move v, .Err(e) => { std.sys.Fs.close_quiet(move lock_fd); fail e } }
+    let snap = match try load_snap(data_dir) { .Ok(v) => move v, .Err(e) => { release_file_lock(.Some(move lock_fd)); fail e } }
     let log_path = std.path.join(data_dir, "norma.log")
-    let log_ex = match try std.sys.Fs.exists(log_path) { .Ok(v) => v, .Err(e) => { std.sys.Fs.close_quiet(move lock_fd); fail io_err(e, "log-exists") } }
+    let log_ex = match try std.sys.Fs.exists(log_path) { .Ok(v) => v, .Err(e) => { release_file_lock(.Some(move lock_fd)); fail io_err(e, "log-exists") } }
     let log_fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_path), .ReadWriteCreateNoFollow, 0o600u32) {
-        .Ok(fd) => move fd, .Err(e) => { std.sys.Fs.close_quiet(move lock_fd); fail io_err(e, "log-open") }
+        .Ok(fd) => move fd, .Err(e) => { release_file_lock(.Some(move lock_fd)); fail io_err(e, "log-open") }
     }
     let init_res: Result<(LogReplay, BlobCatalog), StoreError> = try {
         if !log_ex { try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))? } catch { e => fail io_err(e, "log-sync-dir") } }
@@ -170,7 +170,7 @@ priv fn open_rw_inner(data_dir: str, cfg: StoreConfig, move lock_fd: std.os.Fd) 
         (move rep, move blobs)
     }
     match move init_res {
-        .Err(e) => { std.sys.Fs.close_quiet(move log_fd); std.sys.Fs.close_quiet(move lock_fd); fail e }
+        .Err(e) => { std.sys.Fs.close_quiet(move log_fd); release_file_lock(.Some(move lock_fd)); fail e }
         .Ok(pair) => {
             let (rep, blobs) = move pair; let all = move snap.claims; for c in move rep.claims { all.push(move c) }
             open_finish(data_dir, cfg, .Some(move lock_fd), .Some(move log_fd), rep.valid_end, snap.snap_bytes, rep.head_seq, rep.chain_hash, move current_disk_sig(data_dir), false, move all, move blobs)
@@ -184,7 +184,7 @@ priv fn acquire_exclusive_lock(data_dir: str) -> std.os.Fd needs { std.sys.Fs } 
     let lex = try { std.sys.Fs.exists(lpath)? } catch { e => fail io_err(e, "lock-exists") }
     let lfd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lpath), .ReadWriteCreateNoFollow, 0o600u32)? } catch { e => fail io_err(e, "lock-open") }
     if (try std.sys.Fs.lock(lfd, .Exclusive)) is .Err(e) { std.sys.Fs.close_quiet(move lfd); fail io_err(e, "lock") }
-    if !lex { if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))) is .Err(e) { std.sys.Fs.close_quiet(move lfd); fail io_err(e, "lock-sync-dir") } }
+    if !lex { if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))) is .Err(e) { release_file_lock(.Some(move lfd)); fail io_err(e, "lock-sync-dir") } }
     move lfd
 }
 
@@ -210,6 +210,7 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 }
 
 pub fn Store.head_seq(s: Store) -> u64 { s.head }
+pub fn Store.reload_generation(s: Store) -> u64 { s.reload_gen }
 pub fn Store.all_claims(s: Store, space: Option<str>) -> Vec<norma_core.Claim> {
     let .Some(sp) = space else { return s.claims.clone() }
     let out: Vec<norma_core.Claim> = []; for c in s.claims { if c.space == sp { out.push(c.clone()) } }; out
@@ -219,7 +220,7 @@ priv fn reload_store_from_consistent(mut s: Store, move cr: ConsistentRead) {
     let torn = cr.rep.had_torn_tail || cr.rep.had_stale_prefix || cr.blobs.had_torn_tail
     let all = move cr.snap.claims; for c in move cr.rep.claims { all.push(move c) }
     let ci = build_claim_indices(all.view_of())
-    s.log_size = cr.rep.valid_end; s.snap_size = cr.snap.snap_bytes; s.head = cr.rep.head_seq; s.chain_hash = cr.rep.chain_hash; s.disk_sig = move cr.sig; s.had_torn_tail = torn
+    s.log_size = cr.rep.valid_end; s.snap_size = cr.snap.snap_bytes; s.head = cr.rep.head_seq; s.chain_hash = cr.rep.chain_hash; s.disk_sig = move cr.sig; s.reload_gen += 1u64; s.had_torn_tail = torn
     s.claims = move all; s.missing_parents = move ci.missing_parents; s.claim_id_first = move ci.id_f; s.claim_id_dups = move ci.id_d; s.short_id_first = move ci.sh_f; s.short_id_dups = move ci.sh_d
     s.slot_hist_first = move ci.hi_f; s.slot_hist_rest = move ci.hi_r; s.space_counts = move ci.sp_c; s.anchored_slot_rep = move ci.anc_rep; s.blobs = move cr.blobs; s.idempotency_idx.clear()
     s.cache.with_mutex { mut c => c.spaces.clear(); c.frames.clear(); c.active_anchors.clear() }
@@ -238,25 +239,47 @@ priv fn refresh_from_disk(mut s: Store, locked: bool) needs { std.sys.Fs } fails
     }
     let cur = current_disk_sig(s.data_dir)
     if cur == s.disk_sig { return }
-    if cur.snap == s.disk_sig.snap && cur.log.exists && s.disk_sig.log.exists &&
-        cur.log.dev == s.disk_sig.log.dev && cur.log.inode == s.disk_sig.log.inode && cur.log.inode_hi == s.disk_sig.log.inode_hi {
-        if cur.log.len > s.log_size && !s.had_torn_tail {
-            let tail = read_file_tail(std.path.join(s.data_dir, "norma.log"), s.log_size, cur.log.len)?
-            if tail.len() == cur.log.len - s.log_size && (try replay_log_bytes(tail.view_of(), s.head, s.chain_hash)) is .Ok(rep)
-                && !rep.had_stale_prefix && !rep.had_torn_tail && stat_file_sig(std.path.join(s.data_dir, "norma.snap")) == cur.snap {
-                if cur.blobs != s.disk_sig.blobs { s.blobs = load_blobs_catalog(s.data_dir)? }
-                for c in move rep.claims { ingest_claim_in_mem(mut s, move c) }
-                s.log_size += rep.valid_end; s.head = rep.head_seq; s.chain_hash = rep.chain_hash
-                s.had_torn_tail = s.blobs.had_torn_tail
-                s.disk_sig = move cur; return
+    let rlock: Option<std.os.Fd> = if locked { .None } else { acquire_read_lock(s.data_dir, .Shared)? }
+    defer release_file_lock(move rlock)
+    if !locked {
+        cur = current_disk_sig(s.data_dir)
+        if cur == s.disk_sig { return }
+    }
+    if cur.snap == s.disk_sig.snap && !s.had_torn_tail {
+        if same_file_identity(cur.log, s.disk_sig.log) && cur.log.len > s.log_size {
+            let tail_opt = read_file_tail_checked(std.path.join(s.data_dir, "norma.log"), s.log_size, cur.log)?
+            if move tail_opt is .Some(tail) && tail.len() == cur.log.len - s.log_size {
+                let rep_res = try replay_log_bytes(tail.view_of(), s.head, s.chain_hash)
+                if move rep_res is .Ok(rep) && !rep.had_stale_prefix && !rep.had_torn_tail {
+                    let blobs_res: Result<Option<BlobCatalog>, StoreError> = if cur.blobs != s.disk_sig.blobs {
+                        match try load_blobs_catalog(s.data_dir) {
+                            .Ok(nb) => .Ok(.Some(move nb))
+                            .Err(e) => .Err(e)
+                        }
+                    } else { .Ok(.None) }
+                    if current_disk_sig(s.data_dir) == cur {
+                        let new_blobs = match move blobs_res { .Ok(v) => move v, .Err(e) => fail e }
+                        if move new_blobs is .Some(nb) { s.blobs = move nb }
+                        for c in move rep.claims { ingest_claim_in_mem(mut s, move c) }
+                        s.log_size += rep.valid_end; s.head = rep.head_seq; s.chain_hash = rep.chain_hash
+                        s.had_torn_tail = s.blobs.had_torn_tail
+                        s.disk_sig = move cur
+                        return
+                    }
+                }
             }
-        } else if cur.log == s.disk_sig.log && !s.had_torn_tail {
-            s.blobs = load_blobs_catalog(s.data_dir)?
-            s.had_torn_tail = s.blobs.had_torn_tail
-            s.disk_sig = move cur; return
+        } else if cur.log == s.disk_sig.log {
+            let blobs_res = try load_blobs_catalog(s.data_dir)
+            if current_disk_sig(s.data_dir) == cur {
+                let new_blobs = match move blobs_res { .Ok(nb) => move nb, .Err(e) => fail e }
+                s.blobs = move new_blobs
+                s.had_torn_tail = s.blobs.had_torn_tail
+                s.disk_sig = move cur
+                return
+            }
         }
     }
-    let cr = if locked { read_store_files(s.data_dir)? } else { open_ro_consistent(s.data_dir)? }
+    let cr = read_store_files(s.data_dir)?
     reload_store_from_consistent(mut s, move cr)
 }
 
