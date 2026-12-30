@@ -58,7 +58,7 @@ Norma v2 is implemented in **Blood 0.0.26**, organized into **5 packages** with 
 - The index supports incremental updates and historical replay. Readers can share a private store with a writer. Offline sync checks referenced blobs before appending.
 - Four local MCP tools write, project, dereference and inspect claims. Inline blobs pass through redaction before the store generates previews.
 
-An [earlier main CI run](https://github.com/veritaswiki/Norma/actions/runs/52690429267) stopped at a missing dependency receipt. The build now verifies the compiler and fetches locked dependencies before frozen checks. The results below are local synthetic tests. Historical Rust scores are listed separately.
+Earlier main CI runs ([52690429267](https://github.com/veritaswiki/Norma/actions/runs/52690429267) and [52696822752](https://github.com/veritaswiki/Norma/actions/runs/52696822752)) stopped at a missing `bitmap` dependency receipt. The build now verifies the compiler and fetches locked dependencies before frozen checks. The current candidate incorporates `main` (`a0d02d4`) and post-review fixes and is pending a fresh independent review; native macOS builds are still unverified. The results below are local synthetic tests. Historical Rust scores are listed separately.
 
 **Choose the matching client.** The download below is the published 0.4.4 preview with seven tools and NMG1 storage. The CLI, four-tool MCP and evaluation examples use the 2.0.0 source tree. Start with a new directory and follow the [compatibility notes](docs/source-preview.md#compatibility-limits) for an existing store.
 
@@ -84,13 +84,13 @@ These local checks use a Linux release build with Blood `0.0.26` and synthetic d
 
 | Check | Result |
 | --- | --- |
-| CLI and stdio MCP processes | 26 tests covering concurrent updates, arbitration, read-only access, restarts, legacy rejection, paged reads and offline sync |
-| Client protocol | All four v2 tools exercised through Codex with a restart check. 11 AMB adapter tests passed |
+| CLI and stdio MCP processes | 39 tests covering concurrent updates, compaction-safe reads, logical-history idempotency vs store replacement, structured MCP bounds, anchor/lease deltas, arbitration, read-only access, restarts, legacy rejection, paged reads and offline sync |
+| Client protocol | 17 AMB adapter tests passed (incl. full Fact/Blob hydration and fast-fail errors). Live Codex 4-tool check with restart was recorded on the earlier combined candidate |
 | Memory value | 12/12 each for exact, anchor, paraphrase and translated queries. 6/6 hard checks |
 | [Domain retrieval](docs/domain-recall.md) | 48/48 first and visible. 0/16 false matches on negative queries. Fixed 256-token budget |
 | [State replay](docs/domain-recall.md) | 360/360 decisions in both projection modes. No ranking or context changes after restart. Separate phrasing controls scored 38/40 first and 40/40 in the top five |
 | Truth-Decay and CRDT | Zero stale hits after 500 updates. All 20 forks and merges passed |
-| G01–G25 and simulated power loss | 25/25 gates passed. 22 I/O edges and 720 recovery checks |
+| G01–G25 and simulated power loss | 25/25 gates passed. 21 I/O edges, 688 recovery checks, and expanded same-handle `FaultFs` matrix |
 | [Local Linux candidate](docs/source-preview.md#test-a-local-linux-candidate) | Clean rebuilds on the same toolchain. Binary and dependency inventory checked across `.pyz` and `.mcpb` |
 
 ### Historical v0.4.3 Strict Fair Benchmarks (Rust baseline vs BM25)

@@ -32,14 +32,14 @@ Choose a tier in [the verifier](scripts/verify-norma.py) that covers the change.
 | --- | --- |
 | `l0` | Architecture, frozen dependency check, lint, Python hygiene, release and MCP parity, MCP documentation and Codex tool names |
 | `l1` | Package tests and seeded property tests |
-| `l2` | Frozen release builds, multi-client CLI/MCP tests, Truth-Decay, G01–G10, memory value, [bilingual domain recall](docs/domain-recall.md), state replay, [transcript retrieval](docs/session-eval.md), AMB adapter and MCP tool calling |
+| `l2` | Frozen release builds, multi-client CLI/MCP tests, Truth-Decay, G01–G10, memory value, [bilingual domain recall](docs/domain-recall.md), state replay, [transcript retrieval](docs/session-eval.md), AMB adapter, MCP tool calling, and `test_v2_eval_scripts.py` (including a 2-trial `restart_probe` smoke test) |
 | `l3` | Release property and evaluation package tests, G11–G25 and the simulated power-loss sweep |
 
 ```bash
 python3 -B scripts/verify-norma.py --tier l1 --json
 ```
 
-For a combined performance run on an idle machine, use `python3 -B scripts/verify-norma.py --tier l3 --include-perf --json` to run all 25 gates together. Follow the [independent review requirements](SECURITY.md#security-change-review-triggers) for security and persistence changes.
+For a combined performance run on an idle machine, use `python3 -B scripts/verify-norma.py --tier l3 --include-perf --json` to run all 25 gates together. Pass `--include-offline-sync` with `--tier l2` or `--tier l3 --include-perf` to also run the opt-in `scripts/test-offline-sync.sh` rehearsal when GnuPG (`gpgconf` and `--assert-signer`) is installed. Follow the [independent review requirements](SECURITY.md#security-change-review-triggers) for security and persistence changes.
 
 For end-to-end checks, use the [CLI walkthrough](README.md#try-the-cli) for conflict handling, the [MCP examples](docs/mcp.md) for stdio, or the [v2 candidate instructions](docs/source-preview.md#test-a-local-linux-candidate) for packaging. The preview scripts are [package-linux.sh](scripts/package-linux.sh) and [test-preview.sh](scripts/test-preview.sh). Check release assets and the static site with `python3 -B scripts/check-release-parity.py --repo . --json`.
 

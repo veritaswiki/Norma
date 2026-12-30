@@ -10,18 +10,19 @@
 | --- | --- |
 | [主线 ca83e73](https://github.com/veritaswiki/Norma/commit/ca83e73b769252cfe21cb7cb08fdf346f684dc6e) | 保留 NVIDIA Inception 成员标识、双语说明和第三方声明。安装包包含声明文件，因此需要重新校验候选包字节 |
 | [主线 aa778c7](https://github.com/veritaswiki/Norma/commit/aa778c7f2125ef097f7a7bc3ed3c0c354708043d) | 在网站和中英文指南中区分 v2 源码与已发布的 0.4.4，保留两个版本的安装与恢复说明 |
+| [主线 a0d02d4](https://github.com/veritaswiki/Norma/commit/a0d02d40416edadbc4c1cafef8f965257703c026) | 纳入最新主线项目导向站点与双语 README 对齐（经 `7146fbe` 合并接入） |
 | [一致性分支 cb8c213](https://github.com/veritaswiki/Norma/commit/cb8c213586d66d88e99e65ebdd51c5c372961728) | 并发读写、因果更新、检索排序、附件分页与同步校验、重启回放、候选包和依赖锁校验 |
 | [v2.2 分支 0253aad](https://github.com/veritaswiki/Norma/commit/0253aad03eb8d4da2f1b048b7bf42b53d0ac0cf2) | 拆分写入、查询、同步、MCP Schema 和评测模块，扩展脱敏、锚点缓存、拼写修正、AMB 适配与 G22–G25 |
 
 v2.2 是工程里程碑，未改动发布版本号。合并后，附件先检查全文再生成摘要，检索区分已命中的前缀和需要纠错的词。长会话测试分别记录完整上下文可见的来源和增量区块中的来源。G22–G25 分别验证索引更新与重启一致、跨空间重试及严格同步、双语与短词纠错、MCP 脱敏与导出一致。
 
-[主线构建记录](https://github.com/veritaswiki/Norma/actions/runs/52690429267)显示新环境在首次冻结检查前缺少依赖记录。现有流程校验固定编译器，拉取六个锁定依赖，并确认 `package.lock` 保持原样。已在空用户目录中复跑。自动化结果和独立 L3 审阅分别记录。
+主线构建记录 [52690429267](https://github.com/veritaswiki/Norma/actions/runs/52690429267) 与 [52696822752](https://github.com/veritaswiki/Norma/actions/runs/52696822752) 均显示新环境在首次冻结检查前缺少 `bitmap` 依赖回执。现有流程校验固定编译器，拉取六个锁定依赖，并确认 `package.lock` 保持原样。已在 `08575c3` 的独立空用户目录中复跑 `fetch-blood-deps.sh` 并核实 L0 `10/10` 通过。自动化结果和独立 L3 审阅分别记录。
 
-## 联合候选的本地验证
+## 旧联合候选（6bdfa2e）历史验证基线
 
-本轮使用 Linux x86-64、Blood 0.0.26 和 Clang 21.1.8。以下为合成数据与本机进程测试。本地可执行文件 SHA-256 前 12 位为 `699d87879eb8`。独立审阅和发布复核仍须以对应提交为准。
+以下记录对应**审计修复前的旧联合候选提交 `6bdfa2e`**（Linux x86-64、Blood 0.0.26 和 Clang 21.1.8，合成数据与本机进程测试，当时可执行文件 SHA-256 前 12 位为 `699d87879eb8`），仅作历史基线保留，**未在当前修复版本上重跑**。
 
-| 验证项 | 本轮记录 |
+| 验证项 | `6bdfa2e` 历史记录 |
 | --- | --- |
 | 自动化验证 | 含性能检查的 L3 共 30 项全部通过。生产包 79 项、属性测试 9 项、Release 评测包 6 项通过。G01–G25 全过，SimFs 覆盖 22 个 I/O 切断点和 720 次恢复校验 |
 | [重启一致性](domain-recall.md#interleaved-writes-and-reads--交错读写) | 50 个临时库、7,000 次写入、250 次重新打开，8,750 对响应无差异 |
@@ -29,17 +30,33 @@ v2.2 是工程里程碑，未改动发布版本号。合并后，附件先检查
 | 负载波动 | 每秒调度 500 次请求且读写各半时，五组端到端 p99 分别为 3.22、4.37、6.00、89.00、33.25 毫秒。最慢一组排队 p99 为 78.68 毫秒，往返 p99 为 23.30 毫秒。这些分位数不能直接相加 |
 | 版本兼容 | 在隔离的 Codex 配置中分别调用 0.4.4 的七个工具与 v2 的四个工具，并重启读回。0.4.4 三个发布包及各自摘要与公开元数据一致 |
 
+## 当前修复范围与待独立审查状态（08575c3 起）
+
+基于对旧联合候选 `6bdfa2e` 的独立审计，本分支按阶段完成如下修复（工作区版本仍为 `2.0.0`）：
+
+- **前置修复（`7146fbe..08575c3`）**：写盘/同步/截断失败回滚与恢复标记（P0-1）、重叠敏感区间合并脱敏（P1-1）、`read_cut_seq` 与 `fold_space` 前沿统一（P1-2）、跨槽晚到父节点失效热缓存（P1-3）、相对 `--workspace-dir` 嵌套锚点单次拼接（P1-4）、备份前可达附件预检与暂存提交（P1-6）、`c.blobs` 与严格/脱敏同步一致性（P1-7）、MCP 外部附件刷新（P1-9），以及 P2-1/8/9 与 P3-1。
+- **本轮收尾修复（`e29c3ad` 起）**：
+  - 持久化与并发读取（P1-5/P3-5）：`refresh_from_disk`、`deref`、`export_jsonl_bytes`、`doctor`、`export_backup`、`sync_from_dir` 与 `verify_stored_blob_field` 引入共享读锁、三文件签名复验与单 fd 读取，保留惰性锁快速路径，并补充 `reload_generation()` 与 `history_generation()`；确保合法 `admin compact` 及并发追加后压缩保留同一逻辑历史的会话幂等，而替库、回滚或分叉历史即使 `head_seq` 相同也立即失效两层缓存。
+  - MCP 边界与协议（P2-4/P2-5/P3-3/P3-4）：`mem_project`（32 KiB）与 `mem_claim`/`mem_deref`/`mem_inspect`（16 KiB）均改为保留合法 schema 与明确 `truncated: true` 的结构化裁剪（不再用 `preview` 字符串包裹或在写入成功后误报错误）；`tools/call` 拒绝重复键，`ping` 校验可选对象参数。
+  - 查询、索引与投影（P2-2/P2-3/P2-7/P3-2/P3-3）：拒绝未来 `since_seq > head_seq`；`since_seq == head_seq` 下对过期租约与锚点漂移发出 `^ DRIFTED`；显式失配 `known_prefix_hash` 置 `prefix_unchanged: false` 并重发 `[ACTIVE_TRUTHS]`；`inspect(list_tentative=true)` 纳入非前沿 tentative 并新增可选 `space_claims`（保留全库 `total_claims`/`total_blobs` 口径）；`frame_cache` 校验时间推进与 `recency` 精确时刻。
+  - AMB 客户端（P1-8/P2-6/P3-4）：`NormaMemoryProvider.search()` 通过 `mem_deref` 补全长 `Fact` 与混合 `Blob` 文档并透传 `truncated`；`NormaMcpProcess` 对 `id: null` 错误快速失败；`NormaUdsAmbProvider` 截断时回退 CLI；双方均支持死会话重连。
+  - 评测、崩溃矩阵与 CI/架构检查（P2-10/P3-6）：扩展 4 组 `(Full|Normal) x (lazy false|true)` 同句柄 `FaultFs` 续写矩阵与 `SimFs` `ReadOnlyFs` 预检；加固 `arch-check.sh`（`test_caps` 与字段顺序无关 `Dep` 解析）、`release-preview.yml` 独立复构 DB、`verify-blood-compiler.sh` 可移植 SHA-256 及 Linux 与 Darwin arm64 `0.0.26` 二进制校验值离线校对；新增 `verify-norma.py --include-offline-sync` 与 `test_v2_eval_scripts.py` 中的 `restart_probe` 2-trial 冒烟测试。
+
+**最新本地 Linux 验证（合成数据，Linux x86-64、Blood 0.0.26、Clang 21.1.8，`--tier l3 --include-perf --include-offline-sync`）**：`31/31` 项通过（含默认 L3+性能 30 项与可选 GnuPG 离线同步 1 项），`blood lint` 为 `0 lint findings`，生产包测试 **102/102**、属性测试 **9/9**、Release 评测包 **6/6**、真实 CLI/MCP 进程测试 **39/39**、AMB 适配器测试 **17/17**、评测脚本单测 **5/5**、`G01–G25` **25/25**、`SimFs` 覆盖 **21 个 I/O 切断点 / 688 次恢复校验**并叠加 4 配置同句柄 `FaultFs` 矩阵。
+
+**当前状态说明：上述修复版本尚待新一轮独立 L3 审查，尚未获得合入或发布批准。macOS Apple Silicon 仅完成 `0.0.26` 编译器归档与二进制 SHA-256 离线校对，尚未在真实 Mac 机器上完成原生构建与运行测试。**
+
 复跑时使用[分层验证命令](../CONTRIBUTING.md#run-the-checks)、[候选包验收](source-preview.md#test-a-local-linux-candidate)及[离线交换演练](offline-sync.md)。独立审查要同时核对两个分支重叠的文件，优先顺序见[审阅入口](#审阅入口)。
 
 ## 进展总览
 
-| 工作 | 本轮实测 | 还需完成 |
+| 工作 | 当前状态 | 还需完成 |
 | --- | --- | --- |
-| 双客户端写入与恢复 | 26 项真实进程回归通过，覆盖冲突、跨进程写入、只读、重启、附件与同步 | 独立审计锁顺序、持久化、文件系统和 MCP 边界 |
-| Linux 候选包 | 相同工具链、独立目录和全新依赖缓存重建，程序、两种归档和摘要文件逐字节一致 | 另一台发布主机复核，确认签名与发布授权 |
-| macOS Apple Silicon | 已校验 0.4.4 下载摘要，更新 v2 原生构建流程，UUID 单测通过 | 在匹配的 macOS 镜像上完成两次原生构建、安装、重启、失败回退和卸载 |
+| 持久化、MCP 与多客户端一致性 | 本轮生产包 102 项、真实 CLI/MCP 进程 39 项、AMB 适配器 17 项通过，覆盖并发压缩读取、逻辑历史幂等、结构化上限、漂移增量与离线同步 | 对最新修复提交进行新一轮独立 L3 审计 |
+| Linux 候选包 | 相同工具链、独立目录和全新依赖缓存重建，程序、两种归档和摘要文件逐字节一致（旧候选基线） | 在最新提交上于另一台发布主机复核，确认签名与发布授权 |
+| macOS Apple Silicon | 已校验 0.4.4 下载摘要，离线核对 `0.0.26` 编译器归档与 Darwin arm64 二进制 SHA-256，更新 v2 原生构建流程，UUID 单测通过 | 在真实匹配的 macOS 镜像上完成两次原生构建、安装、重启、失败回退和卸载 |
 | 检索与状态 | 固定 256 token 的跨领域集首条命中 48/48。状态集 360 题两种投影方式全部通过 | 扩充独立样本，复测公开语料，保留预算、失败样本与上下文开销 |
-| 离线交接 | 本地目录和 JSONL 支持按空间合并。GnuPG 一次性密钥演练通过 | 确定实际的身份核验、密钥管理与灾难恢复流程 |
+| 离线交接 | 本地目录和 JSONL 支持按空间合并。`--include-offline-sync` 接入 GnuPG 一次性密钥演练 | 确定实际的身份核验、密钥管理与灾难恢复流程 |
 
 ## 先验证事实能否正确更新
 

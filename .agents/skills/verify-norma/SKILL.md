@@ -15,10 +15,10 @@ Follow [the contributor guide](../../../CONTRIBUTING.md#run-the-checks) and [ind
 | --- | --- | --- | --- |
 | `l0` | `python3 -B scripts/verify-norma.py --tier l0 --json` | `arch-check.sh`, `blood check --frozen`, `blood lint` (`0 lint findings`), `check-python-hygiene.py` (`--self-test` + scan), `check-release-parity.py`, `test_release_parity.py`, `test_macos_uuid.py`, `check-mcp-registry.py`, `test_mcp_registry.py`, MCP docs & `codex-tools.py` 4-tool subset | Docs, site, scripts, CI, or quick static check |
 | `l1` | `python3 -B scripts/verify-norma.py --tier l1 --json` | `l0` + `blood test` across `norma_core`, `norma_store`, `norma_mcp`, `norma_cli` + seeded `std.Tape` property tests (`--seeds 0:8`) | Local logic, scripts, or unit tests |
-| `l2` | `python3 -B scripts/verify-norma.py --tier l2 --json` | `l1` + `--release` builds (`norma`, `norma-eval`), `--truth-decay-bench`, `G01–G10`, `test_memory_value.py`, `verify-memory-value.py`, `test_eval_mcp_tool_calling.py`, `packaging/amb-adapter`, `test_v2_eval_scripts.py` | Storage, DAG fold, recall, redaction, CLI, or MCP changes |
+| `l2` | `python3 -B scripts/verify-norma.py --tier l2 --json` | `l1` + `--release` builds (`norma`, `norma-eval`), `test_client_consistency.py`, `--truth-decay-bench`, `G01–G10`, `test_memory_value.py`, `verify-memory-value.py`, `test_eval_mcp_tool_calling.py`, `packaging/amb-adapter`, `test_v2_eval_scripts.py` (incl. 2-trial `restart_probe` smoke) | Storage, DAG fold, recall, redaction, CLI, or MCP changes |
 | `l3` | `python3 -B scripts/verify-norma.py --tier l3 --json` | `l2` + `blood test --release --seeds 0:32`, `G11–G25`, and `SimFs` `sim_fs_cut_sweep()` + `FaultFs` crash sweep | Cross-package contracts, crash safety, retrieval/security gates, or releases |
 
-Pass `--include-perf` with `--tier l3` on an idle host to also run the combined `--ultra-strict` (`G01`–`G25`) pass.
+Pass `--include-perf` with `--tier l3` on an idle host to also run the combined `--ultra-strict` (`G01`–`G25`) pass. Pass `--include-offline-sync` with `--tier l2` or `--tier l3 --include-perf` to also run `scripts/test-offline-sync.sh` when GnuPG (`gpgconf`, `--assert-signer`) is available.
 
 ## User-Facing Flow Checks
 
