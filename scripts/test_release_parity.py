@@ -42,6 +42,8 @@ class ReleaseParityTests(unittest.TestCase):
             "docs/linux-preview.md",
             "docs/preview-release.md",
             "docs/clients.md",
+            "docs/source-preview.md",
+            "docs/mcp.md",
             "packaging/mcp-registry/server.json",
             "site/public/index.html",
         ]

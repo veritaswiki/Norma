@@ -13,6 +13,16 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 
 **[源码预览版](docs/source-preview.md)**：请在可信的单用户机器上使用临时目录与合成数据试用。导入数据前请阅读[安全与隐私说明](SECURITY.md)。
 
+## 最新开发进展 · 2026 年 12 月 29 日
+
+[v2.1 工程增强提交](https://github.com/veritaswiki/Norma/commit/693dbd9c0e5ddc4beaf8e870fcb9aecb74f297b5) 更新了基于 Blood 的 v2 源码预览（工作区版本 `2.0.0`），并非新的正式发布版本。
+
+- **增量索引与投影：** 增量维护索引、差量上下文、历史时间点回放与活跃锚点缓存。
+- **存储与并发：** 分块 v3 快照、并发只读访问、含 Blob 的 CRDT 同步与损坏时拒绝开启。
+- **原生 MCP：** 四个扁平 Schema 工具完成声明、投影、溯源和检查，默认读取路径保持本地化且无需模型。
+
+**发布状态：** 目前仅为源码预览。下方 21/21 本地门禁与 720 次模拟崩溃恢复校验为项目报告结果；[干净环境 GitHub Actions](https://github.com/veritaswiki/Norma/actions/runs/52507852019) 在锁定依赖校验阶段停止，尚未执行后续测试，未独立复现这些结果。历史 Rust 基准和已发布的 v0.4.4 二进制包不代表 v2。请使用新建临时库；旧版存储格式不能直接迁移。
+
 ### 已发布的二进制预览版（v0.4.4）
 
 **[Linux x86-64 预览版 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)
@@ -72,7 +82,7 @@ Norma v2 收敛为 **5 个 Blood 包**，能力边界由编译器强制校验（
 
 ## 复现实测结果
 
-### 本地 Norma v2 分层验证（`l0`–`l3`）
+### 项目报告的本地 Norma v2 分层验证（`l0`–`l3`）
 
 ```bash
 python3 -B scripts/verify-norma.py --tier l3 --include-perf --json

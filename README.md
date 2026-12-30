@@ -13,6 +13,16 @@ Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. W
 
 **[Source preview](docs/source-preview.md).** Use synthetic data in a disposable store on a trusted, single-user machine. Read [Security and privacy](SECURITY.md) before importing anything.
 
+## Latest development update · December 29, 2026
+
+The [v2.1 engineering update](https://github.com/veritaswiki/Norma/commit/693dbd9c0e5ddc4beaf8e870fcb9aecb74f297b5) advances the Blood-based v2 source preview (workspace version `2.0.0`); it is not a new published release.
+
+- **Incremental indexing and projection:** incrementally maintained index, delta context, point-in-time replay and cached active anchors.
+- **Storage and concurrency:** chunked v3 snapshots, read-only concurrent access, blob-aware CRDT synchronization and fail-closed recovery.
+- **Native MCP:** four flat-schema tools for claims, projection, provenance and inspection; the default read path remains local and model-free.
+
+**Release status:** source preview only. The project reports 21/21 local gates and 720 simulated crash-recovery checks in the results below. The [clean GitHub Actions run](https://github.com/veritaswiki/Norma/actions/runs/52507852019) stopped at frozen dependency verification before downstream tests; these local results have not yet been independently reproduced in that run. Historical Rust benchmark scores and the downloadable v0.4.4 preview are not v2 results. Use a fresh store; legacy stores are not migration-compatible.
+
 ### Published Binary Preview (v0.4.4)
 
 **[Linux x86-64 Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)
@@ -72,7 +82,7 @@ Norma v2 collapses the engine into **5 Blood packages** with compiler-enforced c
 
 ## Reproduce the results
 
-### Local Norma v2 verification (`l0`–`l3`)
+### Project-reported local Norma v2 verification (`l0`–`l3`)
 
 ```bash
 python3 -B scripts/verify-norma.py --tier l3 --include-perf --json

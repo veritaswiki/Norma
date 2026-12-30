@@ -6,7 +6,7 @@
     <title>Norma — Local memory for AI agents</title>
     <meta
       name="description"
-      content="Replace stale facts and surface conflicting evidence with Norma, an open-source local memory engine for AI agents. Linux CLI and stdio MCP for Codex."
+      content="Norma v2 is an open-source, local causal memory engine for AI agents: deterministic context, evidence provenance and conflict detection over CLI and stdio MCP."
     />
     <link rel="canonical" href="https://norma.wiki/" />
     <meta name="theme-color" content="#f8f7f0" />
@@ -766,9 +766,9 @@
         <div class="intro">
           <a
             class="eyebrow"
-            href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
-            data-zh="Linux 与 macOS 预览版 · v0.4.4"
-            >Linux &amp; macOS preview · v0.4.4</a
+            href="#current"
+            data-zh="Blood · v2 源码预览"
+            >Blood · v2 source preview</a
           >
           <h1>
             <span data-zh="让智能体记住">Agent memory</span><br /><span
@@ -777,23 +777,24 @@
             ><em data-zh="变化。">changes.</em>
           </h1>
           <p
-            data-zh="Norma 在本地记录事实和依据。明确替换过时记录，让互相矛盾的报告留在眼前，等你核实。"
+            data-zh="Norma 通过因果 Merkle-DAG 在本地记录事实与证据，明确替换旧值、标记冲突并生成预算内的确定性上下文。默认读取无需模型、向量服务或 API 密钥。"
           >
-            Norma keeps facts and evidence on your machine. Replace stale facts
-            by ID and flag conflicting reports before your agent acts.
+            Norma records facts and evidence in a local causal Merkle-DAG.
+            Supersede stale values, flag conflicts and project deterministic,
+            budgeted context without a model or embedding service on default reads.
           </p>
           <div class="actions">
-            <a class="primary" href="#install"
-              ><span data-zh="试用 Norma">Try Norma</span> ↓</a
-            ><a class="watch" href="#film" data-zh="45 秒实拍"
-              >Watch 45s demo</a
+            <a class="primary" href="#current"
+              ><span data-zh="了解 v2">Explore v2</span> ↓</a
+            ><a class="watch" href="#film" data-zh="历史版实拍 · 45 秒"
+              >Watch legacy demo · 45s</a
             >
           </div>
           <div
             class="platform"
-            data-zh="Linux x86-64 与苹果芯片 Mac · 无需编译或 API 密钥"
+            data-zh="v2 源码需 Blood 0.0.26 构建；已发布的 Linux / Mac 二进制预览仍是 v0.4.4"
           >
-            Linux x86-64 &amp; Apple Silicon · No build or API key
+            v2 builds from Blood 0.0.26 source; published Linux / Mac binary preview is v0.4.4.
           </div>
         </div>
         <div class="lab">
@@ -874,14 +875,52 @@
           </div>
         </div>
       </section>
+      <section class="band" id="current">
+        <div>
+          <small data-zh="00 / 最新工程进展 · 2026.12.29">00 / Engineering update · 2026.12.29</small>
+          <h2 data-zh="因果记忆，不止检索。">Causal memory, not just retrieval.</h2>
+          <p data-zh="v2.1 工程增强已进入主分支（工作区版本 2.0.0）。目前是源码预览，尚无 v2 公开安装包。">The v2.1 engineering update is on main (workspace version 2.0.0). This is a source preview, not a new binary release.</p>
+          <p style="margin-top: 16px">
+            <a href="https://github.com/veritaswiki/Norma/blob/main/docs/source-preview.md" data-zh="v2 源码试用指南 ↗">v2 source guide ↗</a><br />
+            <a href="https://github.com/veritaswiki/Norma/commit/693dbd9c0e5ddc4beaf8e870fcb9aecb74f297b5" data-zh="查看工程增强提交 ↗">Engineering update ↗</a>
+          </p>
+        </div>
+        <div class="stats">
+          <div class="stat-card">
+            <small data-zh="确定性记忆">Deterministic memory</small>
+            <b>NORM/2</b>
+            <span class="stat-desc" data-zh="因果替换、冲突仲裁、增量投影与历史回放，默认读取无需 LLM 或嵌入。">Causal supersession, conflict arbitration, delta projection and historical replay; no LLM or embeddings on default reads.</span>
+          </div>
+          <div class="stat-card">
+            <small data-zh="本地 MCP 契约">Local MCP contract</small>
+            <b data-zh="4 项工具">4 tools</b>
+            <span class="stat-desc">mem_claim · mem_project · mem_deref · mem_inspect</span>
+            <a href="https://github.com/veritaswiki/Norma/blob/main/docs/mcp.md" data-zh="运行示例 ↗">Runnable example ↗</a>
+          </div>
+          <div class="stat-card">
+            <small data-zh="项目报告 · 1 万条记录">Project-reported · 10k claims</small>
+            <b>345 µs</b>
+            <span class="stat-desc" data-zh="投影 P99、22 MiB RSS（本地合成门禁 G08）；不是通用生产性能承诺。">Projection P99, 22 MiB RSS in local synthetic gate G08; not a production-performance guarantee.</span>
+          </div>
+          <div class="stat-card">
+            <small data-zh="项目报告 · 本地验证">Project-reported · local checks</small>
+            <b>21/21</b>
+            <span class="stat-desc" data-zh="G01–G21 本地门禁，另有 720 次模拟崩溃恢复校验；分块快照、增量索引与只读并发路径。">Local G01–G21 gates and 720 simulated crash-recovery checks; chunked snapshots, incremental indexing and concurrent read paths.</span>
+          </div>
+          <p class="bench-footnote" style="grid-column: 1 / -1; max-width: none">
+            <span data-zh="验证边界：以上为项目本地报告；干净环境 CI 在锁定依赖校验阶段停止，后续测试尚未运行。历史 v0.4.x 测试与安装包不代表 v2。请使用合成数据和全新临时库。">Verification boundary: these are project-reported local results. Clean CI stopped at frozen dependency verification before downstream tests. Historical v0.4.x tests and binaries are not v2 results. Use synthetic data and a fresh disposable store.</span>
+            <a href="https://github.com/veritaswiki/Norma/actions/runs/52507852019" data-zh="查看 CI ↗">View CI ↗</a>
+          </p>
+        </div>
+      </section>
       <section class="band" id="install">
         <div>
           <small data-zh="01 / 快速试用">01 / Quick start</small>
-          <h2 data-zh="试跑临时库">Try it locally.</h2>
+          <h2 data-zh="试跑已发布预览">Try the published preview.</h2>
           <p
-            data-zh="Linux 用户可在 Bash 中下载并校验固定版本。退出后清理临时库。无需 root，不修改客户端。Mac 用户请展开下方的苹果芯片版说明。"
+            data-zh="下方是历史 v0.4.4 二进制预览，不是 v2。Linux 可在 Bash 中下载校验，退出清理临时库；无需 root，不修改客户端。Mac 请展开苹果芯片版说明。"
           >
-            On Linux, run this in Bash to download and verify the build.
+            This is the published v0.4.4 binary, not v2. On Linux, run this in Bash to download and verify the build.
             The demo removes its temporary store on exit. No root or client
             changes. On Mac, open the Apple Silicon instructions below.
           </p>
@@ -959,7 +998,7 @@
       <section class="band" id="codex">
         <div>
           <small>03 / stdio MCP</small>
-          <h2 data-zh="接入 Codex">Connect Codex.</h2>
+          <h2 data-zh="历史预览版接入 Codex">Connect Codex · v0.4.4.</h2>
           <p
             data-zh="安装与注册分开执行。仅在可信单用户环境中使用，每个配置使用独立数据目录。"
           >
@@ -1037,11 +1076,11 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
       <section class="band" id="clients">
         <div>
           <small>04 / Linux x86-64</small>
-          <h2 data-zh="客户端实测">Client checks.</h2>
+          <h2 data-zh="历史客户端实测">Historical client checks.</h2>
           <p
-            data-zh="程序调用实测，不代表模型能自主选择工具。不同客户端默认使用独立库。"
+            data-zh="以下为 v0.4.x 调用实测，不代表 v2 兼容性，也不代表模型能自主选择工具。不同客户端使用独立库。"
           >
-            These checks use client APIs. They do not test autonomous tool
+            These v0.4.x checks use client APIs. They do not establish v2 compatibility or test autonomous tool
             selection. Use a separate store per client.
           </p>
           <p>
@@ -1089,7 +1128,7 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
           <small data-zh="05 / 严公平评测 · v0.4.3"
             >05 / Strict fair benchmarks · v0.4.3</small
           >
-          <h2 data-zh="看原始证据">Check the data.</h2>
+          <h2 data-zh="历史公开基准">Historical benchmarks.</h2>
           <p
             data-zh="固定公开基准上的 v0.4.3 冻结实测，对比 BM25：同时披露零 LLM 检索优势、严公平问答收益，以及开放偏好合成的已知弱项。"
           >
@@ -1353,18 +1392,18 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
       const lines = [
         'svc:api.port = "8080"',
         'svc:api.port = "9090"',
-        "!CONFLICT → PROBE_REQUIRED",
+        "!CONFLICT → ARBITRATION_REQUIRED",
       ];
       const notes = [
         [
           "First observation saved. Keep its record ID.",
           "9090 replaces the original ID. 8080 leaves context.",
-          "7070 has no replacement ID. Verify before connecting.",
+          "7070 has no causal parent. Resolve the contested tips before acting.",
         ],
         [
           "记录 8080，保留这条记录的 ID。",
           "9090 明确替换旧记录，上下文不再包含 8080。",
-          "7070 未指定替换对象。请先核实服务。",
+          "7070 未声明因果前驱。请先核实并合并冲突分叉。",
         ],
       ];
       const buttons = [
