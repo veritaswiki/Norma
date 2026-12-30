@@ -15,12 +15,15 @@
     <meta property="og:title" content="Norma · Causal memory for AI agents" />
     <meta
       property="og:description"
-      content="An API moves to 9090. Another tool says 7070. Which port should your agent trust?"
+      content="Open-source causal memory for AI agents. Immutable claims, deterministic context, provenance and conflict detection. Local by design."
     />
     <meta
       property="og:image"
-      content="https://cdn.jsdelivr.net/gh/veritaswiki/Norma@v0.4.1/docs/norma-cover.png"
+      content="https://norma.wiki/assets/norma-social-v2.png"
     />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Norma — Causal memory for AI agents" />
     <meta name="twitter:card" content="summary_large_image" />
     <link
       rel="icon"
@@ -42,6 +45,34 @@ html:lang(zh) h1{font-size:clamp(46px,5.4vw,82px);letter-spacing:-.055em;line-he
 @media(max-width:880px){.wrap{max-width:720px;width:calc(100% - 48px)}header{height:69px}nav{gap:12px}.hero{grid-template-columns:1fr;gap:30px;padding-top:43px}.intro h1{font-size:clamp(64px,10vw,88px)}html:lang(zh) .intro h1{font-size:clamp(48px,8vw,68px)}.hero-description{max-width:600px}.lab-heading h2{font-size:34px}.hero-foot{margin-top:0}.architecture{padding:53px 0}.architecture-title,.band{grid-template-columns:1fr;gap:20px}.architecture-title p{max-width:65ch}.pipeline{grid-template-columns:repeat(2,minmax(0,1fr))}.stage:nth-child(3){border-left:0}.stage:nth-child(n+3){border-top:1px solid var(--line)}.stage{padding:18px}.band{padding:45px 0}.band p{max-width:65ch}.member-mark{gap:15px}.membership{grid-template-columns:1fr;gap:22px}}
 @media(max-width:560px){.wrap{width:calc(100% - 36px)}header{height:62px;gap:10px}.brand{font-size:26px}.brand svg{width:28px;height:28px}nav{gap:10px;font-size:12px}.hide-sm{display:none}.nav-github{padding:6px 9px}nav button{padding:5px 7px}.hero{padding-top:32px;gap:25px}.hero-kicker{margin-top:20px;font-size:10px}.intro h1{font-size:clamp(49px,12vw,68px);margin:10px 0 17px}html:lang(zh) .intro h1{font-size:clamp(40px,10.4vw,55px)}.hero-description{font-size:16px}.primary,.secondary{font-size:13px;gap:8px;padding:10px 12px}.actions{margin-top:23px}.platform{margin-top:17px;font-size:10px}.lab-top{padding:12px}.lab-heading{padding:15px 13px 0}.lab-heading h2{font-size:26px}.map .sub{font-size:13px}.map .num{font-size:25px}.label{font-size:9px}.projection{padding:13px}.bottom p{font-size:12px}.advance{font-size:10px;padding:8px}.hero-foot{grid-template-columns:1fr;gap:8px;text-align:left;padding:14px 0}.hero-foot span+span{border:0}.hero-foot span:before{content:"· ";color:var(--accent)}.architecture{padding:37px 0}.architecture-title{margin:11px 0 20px}.section-top{font-size:10px}.stage{padding:12px;gap:7px}.stage-head{font-size:9px;letter-spacing:0}.stage-visual{padding:6px 0}.stage code{font-size:11px}.stage h3{font-size:17px}.stage p{font-size:12px}.architecture-foot{flex-direction:column;align-items:flex-start;gap:8px}.band{padding:36px 0;gap:18px}.band h2{margin:9px 0 13px}.stat-card{padding:13px}.stat-card small{font-size:10px;letter-spacing:0;min-height:0}.stats b{font-size:32px}.stat-desc,.stat-meta{font-size:12px}.stats>.bench-footnote{padding:13px}.bench-block{padding:13px}.bench-table thead{display:none}.bench-table,.bench-table tbody,.bench-table tr,.bench-table td{display:block;width:100%}.bench-table tr{border-top:1px solid var(--line);padding:11px 0}.bench-table tr:first-child{border:0;padding-top:2px}.bench-table td{border:0;padding:3px 0;font-size:13px;overflow-wrap:anywhere}.bench-table td:first-child,.bench-table td:nth-child(2),.bench-table .num{white-space:normal}.bench-cell-label{display:inline;font:600 10px/1.4 var(--mono);text-transform:uppercase;color:var(--muted);margin-right:6px}article{padding:14px}pre{font-size:12px}.membership{padding:29px 0}.membership .brand{font-size:43px}.member-mark img{width:160px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+/* Project-first information architecture. Core graphic is explanatory, not a runtime simulation. */
+.project-hero{grid-template-columns:minmax(0,1fr) minmax(0,.94fr);gap:clamp(35px,5vw,76px);padding-top:68px}
+.project-hero .intro h1{font-size:clamp(56px,5.65vw,88px);line-height:1.04}
+html:lang(zh) .project-hero .intro h1{font-size:clamp(44px,4.75vw,73px);line-height:1.16}
+.project-hero .hero-description{max-width:560px;font-size:clamp(17px,1.45vw,21px)}
+.system-diagram{min-width:0;background:#172a21;color:#e9efe5;border:1px solid #415b47;border-radius:6px;overflow:hidden;box-shadow:0 22px 48px #15251b13}
+.system-top,.system-bottom{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 19px;font:600 11px/1.45 var(--mono);letter-spacing:.07em;color:#a9c0a4}
+.system-top{border-bottom:1px solid #455d48}.system-bottom{border-top:1px solid #455d48;font-size:10px;color:#d6e5cd}
+.system-core{padding:21px 24px 20px}
+.system-caption{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font:600 10px/1.5 var(--mono);letter-spacing:.03em;color:#b2c5ab}
+.system-caption>span:first-child{color:#e3a48c}.system-caption b{color:#f0f3e9;font-weight:700}.system-caption span:last-child{margin-left:auto}
+.claim-track{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;padding-top:12px}.claim-track i{height:15px;border:1px solid #577759;background:#243b2e;border-radius:2px;position:relative}.claim-track i:after{content:"";position:absolute;height:1px;background:#739578;width:52%;left:6px;top:6px}.claim-track i:nth-child(3),.claim-track i:nth-child(7){background:#9fbd8d;border-color:#9fbd8d}.claim-track i:nth-child(3):after,.claim-track i:nth-child(7):after{background:#2b4130}
+.flow-down{text-align:center;font:20px/1.6 var(--mono);color:#a9c795}
+.core-graph{border:1px solid #506e51;border-radius:4px;background:#20372a;overflow:hidden}
+.kernel-caption{font:600 10px/1.5 var(--mono);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;letter-spacing:.015em;color:#dddccf;padding:12px 13px 0}.kernel-status{color:#c4dcae}
+.core-graph svg{display:block;width:100%;height:auto}.graph-footer{display:flex;justify-content:space-between;border-top:1px solid #4c694d;padding:9px 11px;font:500 9px/1.4 var(--mono);color:#cbd8c4;gap:6px;text-transform:uppercase}.graph-footer span:nth-child(2){color:#f1ac90}
+.system-output{background:#c4dcae;color:#192821;border-radius:3px;padding:13px 15px;display:flex;justify-content:space-between;gap:10px;align-items:center}.system-output>div:first-child>span{font:700 10px/1.4 var(--mono);display:block}.system-output b{font:650 clamp(27px,3vw,42px)/1.1 var(--sans);letter-spacing:-.055em}.output-fields{font:600 10px/1.65 var(--mono);color:#344e3a;display:grid;gap:2px;text-align:right}
+.why,.use-cases{padding:65px 0;border-bottom:1px solid var(--line);scroll-margin-top:20px}
+.value-list{border-top:1px solid var(--line)}.value-row{display:grid;grid-template-columns:42px minmax(0,.8fr) minmax(0,1.2fr);gap:30px;border-bottom:1px solid var(--line);padding:25px 0;align-items:start}.value-row:last-child{border-bottom:0;padding-bottom:0}.value-num{font:600 12px var(--mono);color:var(--accent);padding-top:4px}.value-row h3,.value-answer b{font-size:21px;font-weight:650;letter-spacing:-.035em}.value-row p{font-size:14px;color:var(--muted);margin-top:6px;max-width:61ch}.value-answer{border-left:2px solid #92ad8a;padding-left:20px}.value-answer b{color:#305640}
+.architecture{padding-bottom:65px}
+.engine-layers{border:1px solid var(--line)}.engine-layer{display:grid;grid-template-columns:130px minmax(0,1fr) 145px;gap:23px;padding:24px 22px;border-bottom:1px solid var(--line);align-items:start}.engine-layer:last-child{border-bottom:0}.engine-layer code{font-size:12px;color:var(--accent);font-weight:700;overflow-wrap:anywhere}.engine-layer h3{margin:4px 0 6px;font-size:24px}.engine-layer p{font-size:14px;color:var(--muted);max-width:73ch}.layer-index,.layer-cap{font:600 11px/1.6 var(--mono);color:var(--muted)}.layer-cap{justify-self:end;text-align:right}.engine-pure{background:#20372a;color:#e8f0df}.engine-pure code{color:#c4dcae}.engine-pure p,.engine-pure .layer-cap,.engine-pure .layer-index{color:#bfd1b8}.engine-foot{margin-bottom:37px}.interface-title{margin-bottom:15px;display:flex;justify-content:space-between;align-items:center;gap:16px}.interface-title small{color:var(--accent)}.interface-title h3{font-size:21px;letter-spacing:-.035em}
+.use-cases{border-top:1px solid var(--line);border-bottom:0}.use-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid var(--line);border-bottom:1px solid var(--line)}.use-grid>div{padding:23px 24px 24px 0;min-width:0}.use-grid>div+div{padding-left:24px;border-left:1px solid var(--line)}.use-grid span{font:600 11px var(--mono);color:var(--accent)}.use-grid h3{font-size:23px;margin:10px 0 8px}.use-grid p{font-size:14px;color:var(--muted)}
+.boundaries{display:grid;grid-template-columns:1fr 1fr;background:#e9ece2;border:1px solid #ccd5c6;margin:0 0 55px}.boundaries>div{padding:23px;min-width:0}.boundaries>div+div{border-left:1px solid #ccd5c6}.boundaries small{color:var(--accent)}.boundaries p{font-size:14px;color:var(--muted);margin:8px 0}.boundaries a{font-size:13px;text-decoration:underline;text-underline-offset:3px;font-weight:650}
+.demo-band .lab-heading h3{font-size:clamp(21px,2.4vw,34px);font-weight:600;letter-spacing:-.035em;margin-top:7px}.demo-band .lab{align-self:start}
+@media(max-width:1150px){.project-hero{gap:34px}.system-core{padding:16px}.engine-layer{grid-template-columns:110px minmax(0,1fr) 120px;gap:15px}}
+@media(max-width:880px){.project-hero{grid-template-columns:1fr;padding-top:43px;gap:28px}.project-hero .intro h1{font-size:clamp(59px,10vw,80px)}html:lang(zh) .project-hero .intro h1{font-size:clamp(47px,8vw,70px)}.system-core{padding:20px}.why,.use-cases{padding:48px 0}.value-row{grid-template-columns:29px minmax(0,1fr) minmax(0,1.2fr);gap:14px;padding:20px 0}.value-answer{padding-left:14px}.architecture{padding-bottom:48px}.engine-layer{grid-template-columns:90px minmax(0,1fr) 105px;padding:17px 14px;gap:12px}.engine-layer h3{font-size:21px}.use-grid>div{padding:19px 14px 20px 0}.use-grid>div+div{padding-left:14px}.use-grid h3{font-size:20px}}
+@media(max-width:560px){.project-hero{padding-top:30px;gap:22px}.project-hero .intro h1{font-size:clamp(43px,11vw,58px);line-height:1.06}html:lang(zh) .project-hero .intro h1{font-size:clamp(35px,9.2vw,48px)}.project-hero .hero-description{font-size:16px}.system-top,.system-bottom{padding:12px;font-size:9px}.system-core{padding:12px}.system-caption{font-size:9px;gap:6px}.system-caption span:last-child{margin-left:0}.kernel-caption{font-size:9px;padding:9px 9px 0}.graph-footer{font-size:8px;padding:7px}.system-output{padding:10px}.output-fields{font-size:9px}.system-output b{font-size:31px}.why,.use-cases{padding:35px 0}.value-row{grid-template-columns:22px minmax(0,1fr);gap:8px 12px;padding:17px 0}.value-answer{grid-column:2;padding-left:12px}.value-row h3,.value-answer b{font-size:18px}.value-row p{font-size:13px}.engine-layer{grid-template-columns:minmax(0,1fr) auto;padding:15px;gap:8px}.engine-layer .layer-index{grid-column:1;grid-row:1}.engine-layer .layer-cap{grid-column:2;grid-row:1;font-size:9px}.engine-layer>div{grid-column:1/-1}.engine-layer h3{font-size:20px}.engine-layer p{font-size:13px}.engine-foot{margin-bottom:25px}.interface-title{display:block}.interface-title h3{margin-top:6px;font-size:19px}.use-grid,.boundaries{grid-template-columns:1fr}.use-grid>div,.use-grid>div+div{padding:18px 0;border-left:0}.use-grid>div+div{border-top:1px solid var(--line)}.boundaries{margin-bottom:35px}.boundaries>div{padding:17px}.boundaries>div+div{border-left:0;border-top:1px solid #ccd5c6}}
+
     </style>
   </head>
   <body>
@@ -59,72 +90,79 @@ html:lang(zh) h1{font-size:clamp(46px,5.4vw,82px);letter-spacing:-.055em;line-he
           >Norma</a
         >
         <nav aria-label="Main navigation">
+          <a class="hide-sm" href="#why" data-zh="项目">Project</a>
           <a class="hide-sm" href="#architecture" data-zh="架构">Architecture</a>
-          <a class="hide-sm" href="#current" data-zh="进展">Progress</a>
-          <a href="#install" data-zh="试用">Try it</a>
-          <a class="hide-sm" href="#evidence" data-zh="评测">Evidence</a>
+          <a class="hide-sm" href="#current" data-zh="验证">Evidence</a>
+          <a href="#install" data-zh="试用">Get started</a>
           <button id="lang" aria-label="Switch language">中文</button>
           <a class="nav-github" href="https://github.com/veritaswiki/Norma">GitHub ↗</a>
         </nav>
       </header>
-      <section class="hero" aria-labelledby="hero-title">
+      <section class="hero project-hero" aria-labelledby="hero-title">
         <div class="intro">
-          <a class="eyebrow" href="#current"><span class="status-dot"></span><span data-zh="开源 · v2 源码预览">OPEN SOURCE / V2 SOURCE PREVIEW</span></a>
-          <p class="hero-kicker" data-zh="为 AI 智能体打造的因果记忆引擎">CAUSAL MEMORY FOR AI AGENTS</p>
-          <h1 id="hero-title"><span data-zh="记忆有因。">Memory with</span><br /><em data-zh="上下文有据。">a history.</em></h1>
-          <p class="hero-description" data-zh="事实会变，证据不该消失。Norma 将事实、因果关系和来源保存在本地 Merkle-DAG 中，让智能体获得可追溯、可仲裁、确定性的上下文。">Facts change. Evidence shouldn't disappear. Norma stores claims, their causal relationships and provenance in a local Merkle-DAG, so agents can act on deterministic, traceable context.</p>
+          <a class="eyebrow" href="#current"><span class="status-dot"></span><span data-zh="开源项目 / V2 源码预览">OPEN SOURCE / V2 SOURCE PREVIEW</span></a>
+          <p class="hero-kicker">NORMA / MEMORY INFRASTRUCTURE</p>
+          <h1 id="hero-title"><span data-zh="AI 智能体的">Causal memory</span><br /><em data-zh="因果记忆引擎。">for AI agents.</em></h1>
+          <p class="hero-description" data-zh="Norma 是本地优先的开源记忆引擎。将事实、规则、过程与证据建模为不可变的因果 Merkle-DAG，并编译成确定性、可追溯、受 token 预算约束的 NORM/2 上下文。">Norma is an open-source, local-first memory engine. It models facts, rules, procedures and evidence as an immutable causal Merkle-DAG, then compiles them into deterministic, traceable, token-budgeted NORM/2 context.</p>
           <div class="actions">
-            <a class="primary" href="https://github.com/veritaswiki/Norma/blob/main/docs/source-preview.md"><span data-zh="探索 v2 源码">Explore the source</span> ↗</a>
-            <a class="secondary" href="#architecture"><span data-zh="理解工作原理">How it works</span> ↓</a>
+            <a class="primary" href="https://github.com/veritaswiki/Norma"><span data-zh="探索 Norma">Explore Norma</span> ↗</a>
+            <a class="secondary" href="#architecture"><span data-zh="了解技术架构">Read the architecture</span> ↓</a>
           </div>
-          <div class="platform"><span data-zh="Blood 0.0.26 构建">Built in Blood 0.0.26</span><span class="platform-sep"></span><span data-zh="Apache-2.0 · 本地优先">Apache-2.0 · Local-first</span></div>
+          <div class="platform"><span data-zh="纯 Blood 0.0.26">Pure Blood 0.0.26</span><span class="platform-sep"></span><span data-zh="Apache-2.0 · 本地优先">Apache-2.0 · Local-first</span></div>
         </div>
-        <div class="lab">
-          <div class="row lab-top">
-            <span class="label"><span class="lab-dot"></span><span data-zh="因果图谱 / 交互模拟">CAUSAL GRAPH / SIMULATION</span></span>
-            <button class="reset" id="reset">↺ <span data-zh="重置">Reset</span></button>
+        <div class="system-diagram" aria-label="Norma causal memory engine">
+          <div class="system-top"><span>NORMA / V2</span><span data-zh="架构示意">SYSTEM ARCHITECTURE</span></div>
+          <div class="system-core">
+            <div class="system-caption"><span>01</span><b data-zh="不可变记忆记录">IMMUTABLE CLAIMS</b><span data-zh="事实 · 规则 · 证据">FACTS · RULES · EVIDENCE</span></div>
+            <div class="claim-track" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="flow-down">↓</div>
+            <div class="core-graph">
+              <div class="kernel-caption"><span>02 / CAUSAL MERKLE-DAG</span><span class="kernel-status">STATE = FOLD(LOG)</span></div>
+              <svg viewBox="0 0 500 148" role="img" aria-label="Abstract causal graph with competing claim branches">
+                <defs><pattern id="system-dots" width="17" height="17" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".7" fill="#b5ccab" opacity=".21"/></pattern><marker id="sys-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0 0L7 3L0 6" fill="none" stroke="#a9c795" stroke-width="1.4"/></marker></defs>
+                <rect width="500" height="148" fill="url(#system-dots)"/>
+                <g fill="none" stroke="#a9c795" stroke-width="1.7" marker-end="url(#sys-arrow)"><path d="M56 74H116"/><path d="M144 74C180 74 196 33 224 33"/><path d="M144 74C180 74 196 115 224 115"/><path d="M253 33C294 33 314 74 351 74"/><path d="M253 115C294 115 314 74 351 74"/><path d="M379 74H439"/></g>
+                <g stroke-width="1.7"><circle cx="42" cy="74" r="13" fill="#253d2e" stroke="#789876"/><circle cx="130" cy="74" r="13" fill="#253d2e" stroke="#789876"/><rect x="225" y="20" width="26" height="26" rx="3" fill="#c4dcae" stroke="#c4dcae"/><rect x="225" y="102" width="26" height="26" rx="3" fill="#512f24" stroke="#f28b62"/><circle cx="365" cy="74" r="13" fill="#273f31" stroke="#a9c795"/><circle cx="453" cy="74" r="13" fill="#c4dcae" stroke="#c4dcae"/></g>
+              </svg>
+              <div class="graph-footer"><span data-zh="因果替换">SUPERSESSION</span><span data-zh="冲突仲裁">ARBITRATION</span><span data-zh="证据追溯">PROVENANCE</span></div>
+            </div>
+            <div class="flow-down">↓</div>
+            <div class="system-output"><div><span>03 / CONTEXT</span><b>NORM/2</b></div><div class="output-fields"><span>[ACTIVE_TRUTHS]</span><span>[LAZY_HANDLES]</span><span>[SCOPED_DELTA]</span></div></div>
           </div>
-          <div class="lab-heading">
-            <span class="graph-index">01 — 03 / SVC:API.PORT</span>
-            <h2><span data-zh="端口改变了，">The port changed.</span><br /><span data-zh="记忆也应该改变。">So should memory.</span></h2>
-          </div>
-          <div class="map">
-            <svg viewBox="0 0 580 260" aria-hidden="true">
-              <defs>
-                <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.8" fill="#a9b9ab" opacity=".22"/></pattern>
-                <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6" fill="none" stroke="#c0d8aa" stroke-width="1.3"/></marker>
-              </defs>
-              <rect width="580" height="260" fill="url(#dots)" />
-              <g class="gridlines"><path d="M104 18V242M315 18V242M456 18V242M16 135H564M16 80H564M16 189H564" fill="none" stroke="#738b7b" stroke-opacity=".23" stroke-dasharray="3 7"/></g>
-        
-              <path id="route" fill="none" stroke-width="2.5" stroke="#c0d8aa" marker-end="url(#arrow)" d="M156 135 C205 135 220 80 262 80"/>
-              <path id="fork" fill="none" stroke-width="2.5" stroke-dasharray="6 5" stroke="#ff784e" d="M367 80 C440 80 456 116 456 161"/>
-              <g id="p0" transform="translate(104 135)"><rect class="node" x="-51" y="-28" width="102" height="56" rx="4"/><text class="num" y="8">8080</text><text class="sub" y="49">01 / CLAIM</text></g>
-              <g id="p1" transform="translate(315 80)"><rect class="node" x="-51" y="-28" width="102" height="56" rx="4"/><text class="num" y="8">9090</text><text class="sub" y="-42">02 / UPDATE</text></g>
-              <g id="p2" transform="translate(456 189)"><rect class="node" x="-51" y="-28" width="102" height="56" rx="4"/><text class="num" y="8">7070</text><text class="sub" y="49">03 / COMPETING</text></g>
-            </svg>
-          </div>
-          <div class="steps">
-            <button data-zh="01 记录">01 Record</button><button data-zh="02 替换">02 Replace</button><button data-zh="03 冲突">03 Conflict</button>
-          </div>
-          <div class="projection" aria-live="polite">
-            <div class="projection-label"><span>OUTPUT / NORM/2</span><span id="state-label"></span></div>
-            <div class="result"></div>
-            <div class="bottom"><p id="explain"></p><button class="advance"></button></div>
-          </div>
+          <div class="system-bottom"><span>CLI + STDIO MCP</span><span data-zh="默认读取无需模型或嵌入">MODEL-FREE DEFAULT READS</span></div>
         </div>
         <div class="hero-foot">
-          <span data-zh="默认读取零 LLM / 零嵌入">NO MODEL OR EMBEDDINGS ON DEFAULT READS</span>
-          <span data-zh="确定性上下文">DETERMINISTIC CONTEXT</span>
-          <span data-zh="本地 CLI + STDIO MCP">LOCAL CLI + STDIO MCP</span>
+          <span data-zh="本地运行 / 不依赖云端向量服务">LOCAL / NO CLOUD VECTOR SERVICE REQUIRED</span>
+          <span data-zh="确定性 / 因果状态与历史回放">DETERMINISTIC / CAUSAL STATE &amp; REPLAY</span>
+          <span data-zh="可审计 / 来源与冲突显式保留">TRACEABLE / EXPLICIT EVIDENCE &amp; CONFLICTS</span>
+        </div>
+      </section>
+      <section class="why" id="why">
+        <div class="section-top"><small data-zh="01 / 项目的出发点">01 / WHY NORMA</small><span>MEMORY ≠ RETRIEVAL</span></div>
+        <div class="architecture-title">
+          <h2 data-zh="记忆不只是召回。">Memory is more than recall.</h2>
+          <p data-zh="相似性检索能找回信息，却不能单独确定哪条事实已经失效、不同来源是否冲突、哪些证据支持当前结论。Norma 将记忆视为持续演化的状态。">Similarity search can retrieve information, but it cannot by itself determine which facts have expired, which sources disagree, or which evidence supports current state. Norma treats memory as evolving state.</p>
+        </div>
+        <div class="value-list">
+          <div class="value-row"><span class="value-num">01</span><div><h3 data-zh="事实会改变">Facts change</h3><p data-zh="只找相似文本，可能把已失效的信息带回上下文。">Retrieving similar text can bring outdated facts back into context.</p></div><div class="value-answer"><b data-zh="显式因果替换">Causal supersession</b><p data-zh="通过前驱 ID 或已读取的状态切面建立替换关系，不默默覆盖历史。">Declare the predecessor or observed state; preserve history rather than silently overwriting it.</p></div></div>
+          <div class="value-row"><span class="value-num">02</span><div><h3 data-zh="来源会冲突">Sources disagree</h3><p data-zh="多会话或多工具可能留下并列、互相矛盾的记录。">Multiple sessions or tools can leave competing, contradictory records.</p></div><div class="value-answer"><b data-zh="显式冲突与仲裁">Explicit conflict arbitration</b><p data-zh="冲突值不进入有效事实投影；通过覆盖所有争议分叉的合并声明解决，不替用户判断真假。">Contested values are withheld from active projection until an explicit merge covers all contested tips.</p></div></div>
+          <div class="value-row"><span class="value-num">03</span><div><h3 data-zh="上下文存在成本">Context has a cost</h3><p data-zh="不断拼接历史文本会让上下文变长，且难以追溯依据。">Appending history indefinitely makes context grow and evidence harder to trace.</p></div><div class="value-answer"><b data-zh="确定性、有预算的投影">Deterministic, budgeted projection</b><p data-zh="NORM/2 支持增量更新、KV 前缀缓存与按需证据引用，默认读取不依赖模型或嵌入。">NORM/2 supports delta updates, KV-prefix caching and bounded evidence handles without models or embeddings on default reads.</p></div></div>
         </div>
       </section>
       <section class="architecture" id="architecture">
-        <div class="section-top"><small data-zh="01 / 核心架构">01 / THE ENGINE</small><span>MERKLE-DAG → NORM/2</span></div>
+        <div class="section-top"><small data-zh="02 / 核心架构">02 / THE ENGINE</small><span>MERKLE-DAG → NORM/2</span></div>
         <div class="architecture-title">
-          <h2 data-zh="从事实，到可信的上下文。">From claims to context.</h2>
-          <p data-zh="Norma 不只是找回相似的文本，而是保留记录之间的因果关系：有明确前驱才替换；并列冲突则等待仲裁。">Instead of just retrieving similar text, Norma tracks causal relationships between claims. A declared predecessor can be superseded; competing tips require arbitration.</p>
+          <h2 data-zh="记忆引擎的内部结构。">Inside the memory engine.</h2>
+          <p data-zh="五个 Blood 软件包形成分层架构：纯计算核心、本地持久化、CLI 与 MCP 接口、独立验证。以编译期能力约束隔离副作用。">Five Blood packages separate the pure computation core, local persistence, CLI and MCP interfaces, and independent evaluation. Compile-time capabilities constrain side effects.</p>
         </div>
+        <div class="engine-layers">
+          <div class="engine-layer engine-pure"><span class="layer-index">01 / CORE</span><div><code>norma_core</code><h3 data-zh="纯因果计算核心">Pure causal kernel</h3><p data-zh="不可变声明、状态折叠、因果替换、分叉仲裁、历史回放、CRDT 日志合并、确定性投影。">Immutable claims, state folding, causal supersession, contested forks, historical replay, CRDT log merging and deterministic projection.</p></div><span class="layer-cap">caps: []</span></div>
+          <div class="engine-layer"><span class="layer-index">02 / STORE</span><div><code>norma_store</code><h3 data-zh="本地持久化与检索">Local store &amp; retrieval</h3><p data-zh="追加日志、分块快照、Blob、增量索引、中英概念与混合检索、实时锚点检查、只读并发与失效关闭。">Append-only log, chunked snapshots, blobs, incremental indexes, bilingual concept and hybrid retrieval, live anchor checks, concurrent reads and fail-closed recovery.</p></div><span class="layer-cap">Fs · Clock</span></div>
+          <div class="engine-layer"><span class="layer-index">03 / INTERFACE</span><div><code>norma_cli / norma_mcp</code><h3 data-zh="面向智能体的本地接口">Local agent interfaces</h3><p data-zh="CLI 与本地 stdio MCP，四个原生工具；不提供公开网络或多租户服务。">CLI and local stdio MCP, with four native tools. No public network or multi-tenant service.</p></div><span class="layer-cap">Fs · Clock · Stdio<br />CLI: + Env</span></div>
+          <div class="engine-layer"><span class="layer-index">04 / VERIFY</span><div><code>norma_eval</code><h3 data-zh="独立评估与故障验证">Evaluation &amp; fault testing</h3><p data-zh="Truth-Decay、CRDT 收敛、G01–G21 门禁与 SimFs 断电恢复测试。">Truth-Decay, CRDT convergence, G01–G21 gates and SimFs power-loss recovery tests.</p></div><span class="layer-cap">Fs · Clock · Env<br />Stdio · Process</span></div>
+        </div>
+        <div class="architecture-foot engine-foot"><span data-zh="纯 Blood · 0 unsafe · 0 FFI · 核心无网络或数据库能力">PURE BLOOD / 0 UNSAFE / 0 FFI / NO NET OR DB CAPABILITIES</span><a href="https://github.com/veritaswiki/Norma#architecture" data-zh="查看完整架构 ↗">Full architecture ↗</a></div>
+        <div class="interface-title"><small data-zh="原生接口 / STDIO MCP">NATIVE INTERFACE / STDIO MCP</small><h3 data-zh="四项工具，覆盖记忆生命周期">Four tools for the memory lifecycle</h3></div>
         <div class="pipeline">
           <div class="stage">
             <div class="stage-head"><span>01</span><span>INPUT →</span></div>
@@ -149,9 +187,18 @@ html:lang(zh) h1{font-size:clamp(46px,5.4vw,82px);letter-spacing:-.055em;line-he
         </div>
         <div class="architecture-foot"><span data-zh="4 个原生 MCP 工具 · 本地进程 · 无 HTTP 服务依赖">4 NATIVE MCP TOOLS / LOCAL PROCESS / NO HTTP LISTENER</span><a href="https://github.com/veritaswiki/Norma/blob/main/docs/mcp.md" data-zh="查看 API 与真实运行示例 ↗">Read the MCP contract ↗</a></div>
       </section>
+      <section class="use-cases" id="developers">
+        <div class="section-top"><small data-zh="03 / 使用场景">03 / BUILT FOR DEVELOPERS</small><span>LOCAL FIRST</span></div>
+        <div class="architecture-title"><h2 data-zh="为智能体的长期工作而设计。">Built for agents that keep working.</h2><p data-zh="当前目标是可信单用户环境中的本地智能体与开发者，而非托管云记忆服务。">The current target is local agents and developers on trusted single-user machines, not a hosted cloud memory service.</p></div>
+        <div class="use-grid">
+          <div><span>01 / AGENTS</span><h3 data-zh="长期编码与代理任务">Long-running agent work</h3><p data-zh="记录项目事实、规则和过程；新会话可读取有范围约束的当前状态，按需追溯原始证据。">Persist project facts, rules and procedures. New sessions can retrieve scoped current state and evidence on demand.</p></div>
+          <div><span>02 / MULTI-SESSION</span><h3 data-zh="跨会话与本地协作">Cross-session continuity</h3><p data-zh="通过因果日志与 Blob 感知的 CRDT 同步，支持独立存储汇合；并列写入的冲突不会被静默覆盖。">Merge independent stores using causal logs and blob-aware CRDT sync; competing writes are not silently overwritten.</p></div>
+          <div><span>03 / EVALUATION</span><h3 data-zh="可复现的记忆评估">Reproducible memory evaluation</h3><p data-zh="使用合成数据，对事实变化、冲突、检索、确定性、崩溃恢复分别验证，不依赖模型生成结果作为唯一标准。">Test fact updates, conflicts, retrieval, determinism and crash recovery on synthetic data without using model output as the sole measure.</p></div>
+        </div>
+      </section>
       <section class="band" id="current">
         <div>
-          <small data-zh="02 / 最新工程进展 · 2026.12.29">02 / Engineering update · 2026.12.29</small>
+          <small data-zh="04 / 最新工程进展 · 2026.12.29">04 / Engineering update · 2026.12.29</small>
           <h2 data-zh="公开工程进展。">Built in the open.</h2>
           <p data-zh="v2.1 工程增强已进入主分支（工作区版本 2.0.0）。目前是源码预览，尚无 v2 公开安装包。">The v2.1 engineering update is on main (workspace version 2.0.0). This is a source preview, not a new binary release.</p>
           <p style="margin-top: 16px">
@@ -161,15 +208,14 @@ html:lang(zh) h1{font-size:clamp(46px,5.4vw,82px);letter-spacing:-.055em;line-he
         </div>
         <div class="stats">
           <div class="stat-card">
-            <small data-zh="确定性记忆">Deterministic memory</small>
-            <b>NORM/2</b>
-            <span class="stat-desc" data-zh="因果替换、冲突仲裁、增量投影与历史回放，默认读取无需 LLM 或嵌入。">Causal supersession, conflict arbitration, delta projection and historical replay; no LLM or embeddings on default reads.</span>
+            <small data-zh="项目报告 · 本地 Release 构建">Project-reported · Release build</small>
+            <b>3.23 MiB</b>
+            <span class="stat-desc" data-zh="Norma CLI 二进制体积，仅 libc.so.6 依赖；不是已公开的 v2 安装包。">Norma CLI binary size; libc.so.6 only. Not a published v2 binary.</span>
           </div>
           <div class="stat-card">
-            <small data-zh="本地 MCP 契约">Local MCP contract</small>
-            <b data-zh="4 项工具">4 tools</b>
-            <span class="stat-desc">mem_claim · mem_project · mem_deref · mem_inspect</span>
-            <a href="https://github.com/veritaswiki/Norma/blob/main/docs/mcp.md" data-zh="运行示例 ↗">Runnable example ↗</a>
+            <small data-zh="项目报告 · 模拟断电">Project-reported · Power-loss simulation</small>
+            <b>720</b>
+            <span class="stat-desc" data-zh="22 个 I/O 边界，720 次模拟崩溃恢复检查，项目报告未发现失败。">720 simulated recovery checks across 22 I/O edges, with zero failures reported by the project.</span>
           </div>
           <div class="stat-card">
             <small data-zh="项目报告 · 1 万条记录">Project-reported · 10k claims</small>
@@ -179,7 +225,7 @@ html:lang(zh) h1{font-size:clamp(46px,5.4vw,82px);letter-spacing:-.055em;line-he
           <div class="stat-card">
             <small data-zh="项目报告 · 本地验证">Project-reported · local checks</small>
             <b>21/21</b>
-            <span class="stat-desc" data-zh="G01–G21 本地门禁，另有 720 次模拟崩溃恢复校验；分块快照、增量索引与只读并发路径。">Local G01–G21 gates and 720 simulated crash-recovery checks; chunked snapshots, incremental indexing and concurrent read paths.</span>
+            <span class="stat-desc" data-zh="G01–G21 本地门禁，覆盖分块快照、增量索引与只读并发路径。">Local G01–G21 gates covering chunked snapshots, incremental indexing and concurrent read paths.</span>
           </div>
           <p class="bench-footnote" style="grid-column: 1 / -1; max-width: none">
             <span data-zh="验证边界：以上为项目本地报告；干净环境 CI 在锁定依赖校验阶段停止，后续测试尚未运行。历史 v0.4.x 测试与安装包不代表 v2。请使用合成数据和全新临时库。">Verification boundary: these are project-reported local results. Clean CI stopped at frozen dependency verification before downstream tests. Historical v0.4.x tests and binaries are not v2 results. Use synthetic data and a fresh disposable store.</span>
@@ -187,221 +233,11 @@ html:lang(zh) h1{font-size:clamp(46px,5.4vw,82px);letter-spacing:-.055em;line-he
           </p>
         </div>
       </section>
-      <section class="band" id="install">
-        <div>
-          <small data-zh="03 / 快速试用">03 / Quick start</small>
-          <h2 data-zh="运行 Norma。">Run Norma.</h2>
-          <div class="source-callout"><small>V2 / SOURCE</small><p data-zh="从最新 Blood 源码构建，体验 4 工具 MCP 和 NORM/2。仅使用临时测试库。">Build the new Blood source for the four-tool MCP and NORM/2. Use a disposable test store.</p><a href="https://github.com/veritaswiki/Norma/blob/main/docs/source-preview.md" data-zh="源码构建指南 ↗">Source build guide ↗</a></div>
-          <p
-            data-zh="下方是历史 v0.4.4 二进制预览，不是 v2。Linux 可在 Bash 中下载校验，退出清理临时库；无需 root，不修改客户端。Mac 请展开苹果芯片版说明。"
-          >
-            This is the published v0.4.4 binary, not v2. On Linux, run this in Bash to download and verify the build.
-            The demo removes its temporary store on exit. No root or client
-            changes. On Mac, open the Apple Silicon instructions below.
-          </p>
-        </div>
-        <div>
-          <article>
-            <div class="row">
-              <small>Linux x86-64 · Bash · v0.4.4</small
-              ><button class="copy" data-zh="复制命令">Copy command</button>
-            </div>
-            <pre>
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")</pre>
-          </article>
-          <p>
-            <span
-              data-zh="上方一键命令适用于 Linux x86-64（实测 Debian 13，需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录）。请仅用模拟数据。"
-              >Linux x86-64 one-liner above, tested on Debian 13. Requires
-              Python 3.9+, glibc 2.39+, libgcc_s, curl, sha256sum, /proc and an
-              executable temp directory. Use synthetic data.</span
-            >
-            <a
-              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
-              data-zh="下载与校验 ↗"
-              >Downloads &amp; checksums ↗</a
-            >
-          </p>
-          <details id="other-downloads">
-            <summary data-zh="macOS 苹果芯片版和 Linux 原生 MCP 包">Apple Silicon and native Linux MCP downloads</summary>
-            <p>
-              <a href="https://github.com/veritaswiki/Norma/blob/main/docs/linux-preview.md#macos"
-                data-zh="macOS 安装说明 ↗">macOS instructions ↗</a>
-              <span data-zh="需要 macOS 13+ 和原生 arm64 的 Python 3.9+。">Use macOS 13+ and native arm64 Python 3.9+.</span>
-            </p>
-            <pre>norma-0.4.4-darwin-arm64.pyz SHA-256
-4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d</pre>
-            <p>
-              <a href="https://github.com/veritaswiki/Norma/blob/main/docs/linux-preview.md#native-mcp-bundle--原生-mcp-包"
-                data-zh="Linux x86-64 原生 MCP 包 ↗">Linux x86-64 native MCP bundle ↗</a>
-              <span data-zh="需要客户端支持原生 MCP 包。请为每个客户端选择独立的私有目录。">Requires native bundle support. Choose a private directory for each client.</span>
-            </p>
-            <pre>norma-0.4.4-linux-x64.mcpb SHA-256
-7f56595275e047b1558912a55ad9828ff0ae09ce2fc4bab9168557b2679ecb23</pre>
-          </details>
-        </div>
-      </section>
-      <section class="band" id="film">
-        <div>
-          <small data-zh="04 / 终端实拍 · 0.4.1"
-            >04 / Terminal recording · 0.4.1</small
-          >
-          <h2 data-zh="该信哪个端口？">Which port wins?</h2>
-          <p
-            data-zh="真实终端，模拟数据。MCP 隐藏冲突值，CLI 展示两个候选。Norma 不会探测端口，也不会替你判断真假。"
-          >
-            Real terminal, synthetic data. MCP hides disputed values; the CLI
-            shows both. Norma does not probe your network or decide which report
-            is true.
-          </p>
-          <p>
-            <a
-              href="https://github.com/veritaswiki/Norma/releases/download/v0.4.4/norma-45s.mp4"
-              data-zh="下载视频 ↓"
-              >Download MP4 ↓</a
-            >
-          </p>
-        </div>
-        <video
-          controls
-          playsinline
-          preload="none"
-          poster="https://cdn.jsdelivr.net/gh/veritaswiki/Norma@v0.4.1/docs/norma-cover.png"
-          src="https://cdn.jsdelivr.net/gh/veritaswiki/Norma@v0.4.1/docs/norma-45s.mp4"
-        ></video>
-      </section>
-      <section class="band" id="codex">
-        <div>
-          <small>05 / stdio MCP</small>
-          <h2 data-zh="历史预览版接入 Codex">Connect Codex · v0.4.4.</h2>
-          <p
-            data-zh="安装与注册分开执行。仅在可信单用户环境中使用，每个配置使用独立数据目录。"
-          >
-            Install and register separately. Use a trusted single-user machine
-            and a dedicated store per profile.
-          </p>
-        </div>
-        <div>
-          <details open>
-            <summary data-zh="1. 校验并安装到用户目录">
-              1. Verify and install for your user
-            </summary>
-            <p>
-              <a
-                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
-                data-zh="下载 .pyz 与 .sha256"
-                >Download the .pyz and .sha256</a
-              >
-              <span data-zh="到同一目录。先核对上方摘要，校验失败请停止。"
-                >into one directory. Compare the digest above. Stop on
-                mismatch.</span
-              >
-            </p>
-            <article>
-              <div class="row">
-                <small>Bash</small
-                ><button class="copy" data-zh="复制">Copy</button>
-              </div>
-              <pre>
-sha256sum -c norma-0.4.4-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.4-linux-x86_64.pyz --install</pre>
-            </article>
-          </details>
-          <details>
-            <summary data-zh="2. 明确授权注册本地 MCP">
-              2. Register the local MCP server
-            </summary>
-            <p
-              data-zh="这一步会修改当前 Codex 配置，新建独立读写库并打印路径，遇同名注册停止。重启 Codex，查看 /mcp。"
-            >
-              This edits the current Codex profile and prints the new private
-              store path. An existing entry blocks registration. Restart Codex
-              and check /mcp.
-            </p>
-            <article>
-              <div class="row">
-                <small>Codex CLI</small
-                ><button class="copy" data-zh="复制">Copy</button>
-              </div>
-              <pre>
-python3 norma-0.4.4-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
-            </article>
-          </details>
-          <details>
-            <summary data-zh="3. 移除注册与卸载，保留数据">
-              3. Disconnect and uninstall, keeping data
-            </summary>
-            <p
-              data-zh="先停止客户端。仅移除你自己创建的注册；没注册则跳过第一行。升级失败保留旧链接。"
-            >
-              Stop clients. Skip the first line unless you created this
-              registration. A failed upgrade leaves the previous link in place.
-            </p>
-            <article>
-              <div class="row">
-                <small>Bash</small
-                ><button class="copy" data-zh="复制">Copy</button>
-              </div>
-              <pre>
-codex mcp remove norma-preview
-python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
-            </article>
-          </details>
-        </div>
-      </section>
-      <section class="band" id="clients">
-        <div>
-          <small>06 / Linux x86-64</small>
-          <h2 data-zh="历史客户端实测">Historical client checks.</h2>
-          <p
-            data-zh="以下为 v0.4.x 调用实测，不代表 v2 兼容性，也不代表模型能自主选择工具。不同客户端使用独立库。"
-          >
-            These v0.4.x checks use client APIs. They do not establish v2 compatibility or test autonomous tool
-            selection. Use a separate store per client.
-          </p>
-          <p>
-            <a
-              href="https://github.com/veritaswiki/Norma/blob/main/docs/clients.md"
-              data-zh="配置、版本与移除说明 ↗"
-              >Setup, versions and removal ↗</a
-            >
-          </p>
-        </div>
-        <dl>
-          <dt>v0.4.4 · Codex</dt>
-          <dd
-            data-zh="调用了全部 7 项工具，重启后可读回模拟记录。另用 MCPB SDK 解包并生成启动命令，复测通过。"
-          >
-            All seven tools worked and a restart preserved the test record.
-            The same checks passed with the launch command generated by the
-            MCPB SDK.
-          </dd>
-          <dt>v0.4.2 · Codex · Pi · VS Code</dt>
-          <dd
-            data-zh="各自跑通 7/7 工具。依次交接同一临时库，重启后仍能看到 9090 与 7070 的冲突。"
-          >
-            7/7 tools each. With one client at a time on a temporary store, all
-            three retained the 9090 vs 7070 conflict after restart.
-          </dd>
-          <dt>v0.4.2 · Amp · Claude Code</dt>
-          <dd
-            data-zh="Amp 发现 7 项工具，Claude Code 连接成功。未验证工具调用。"
-          >
-            Amp discovered 7 tools. Claude Code connected. Tool calls
-            unverified.
-          </dd>
-          <dt>v0.4.2 · Antigravity CLI · Cursor · T3 Code</dt>
-          <dd
-            data-zh="反重力仅确认配置已启用。Cursor 需要登录。T3 尚未验证提供方会话。"
-          >
-            Antigravity listed the configuration. Cursor required sign-in. T3
-            provider sessions remain unverified.
-          </dd>
-        </dl>
-      </section>
+      <div class="boundaries"><div><small data-zh="当前边界">CURRENT BOUNDARIES</small><p data-zh="可信本地单用户；不提供应用级静态加密或远程多租户服务。权限不等于加密，旧版数据库不兼容 v2。">Trusted local single-user environment only. No application-level at-rest encryption or remote multi-tenant service. File permissions are not encryption; legacy stores are incompatible.</p><a href="https://github.com/veritaswiki/Norma/blob/main/SECURITY.md" data-zh="安全说明 ↗">Security &amp; privacy ↗</a></div><div><small data-zh="下一阶段">WHAT'S NEXT</small><p data-zh="修复干净构建及 CI，发布多平台 v2 安装包，重跑公开问答与长上下文基准。">Clean builds and CI, multi-platform v2 binary previews, and a new public QA and long-context benchmark run.</p><a href="https://github.com/veritaswiki/Norma/blob/main/ROADMAP.md" data-zh="查看路线图 ↗">Read the roadmap ↗</a></div></div>
       <section class="band" id="evidence">
         <div>
-          <small data-zh="07 / 严公平评测 · v0.4.3"
-            >07 / Strict fair benchmarks · v0.4.3</small
+          <small data-zh="05 / 历史评测 · v0.4.3"
+            >05 / Historical benchmarks · v0.4.3</small
           >
           <h2 data-zh="历史公开基准">Historical benchmarks.</h2>
           <p
@@ -649,6 +485,259 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
             open-ended preference synthesis, or production workload performance.
           </p>
         </div>
+      </section>
+      <section class="band demo-band" id="demo">
+        <div>
+          <small data-zh="06 / 辅助交互示例">06 / ILLUSTRATIVE EXAMPLE</small>
+          <h2 data-zh="看见因果记忆。">See causal memory in action.</h2>
+          <p data-zh="这个浏览器交互模拟展示一个事实从记录、替换到冲突的变化。端口只是示例；它不是 Norma 的产品范围，也不是运行时性能测试。">This browser simulation demonstrates a fact being recorded, superseded and contested. The port is simply an example, not the scope of Norma or a runtime benchmark.</p>
+          <p><a href="https://github.com/veritaswiki/Norma/blob/main/docs/mcp.md" data-zh="查看真实 v2 MCP 代码示例 ↗">Read the actual v2 MCP walkthrough ↗</a></p>
+        </div>
+        <div class="lab">
+          <div class="row lab-top">
+            <span class="label"><span class="lab-dot"></span><span data-zh="示例 / 浏览器模拟">EXAMPLE / BROWSER SIMULATION</span></span>
+            <button class="reset" id="reset">↺ <span data-zh="重置">Reset</span></button>
+          </div>
+          <div class="lab-heading">
+            <span class="graph-index">01 — 03 / SVC:API.PORT</span>
+            <h3 data-zh="一个端口变化的例子">An example of changing facts</h3>
+          </div>
+          <div class="map">
+            <svg viewBox="0 0 580 260" aria-hidden="true">
+              <defs>
+                <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.8" fill="#a9b9ab" opacity=".22"/></pattern>
+                <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6" fill="none" stroke="#c0d8aa" stroke-width="1.3"/></marker>
+              </defs>
+              <rect width="580" height="260" fill="url(#dots)" />
+              <g class="gridlines"><path d="M104 18V242M315 18V242M456 18V242M16 135H564M16 80H564M16 189H564" fill="none" stroke="#738b7b" stroke-opacity=".23" stroke-dasharray="3 7"/></g>
+
+              <path id="route" fill="none" stroke-width="2.5" stroke="#c0d8aa" marker-end="url(#arrow)" d="M156 135 C205 135 220 80 262 80"/>
+              <path id="fork" fill="none" stroke-width="2.5" stroke-dasharray="6 5" stroke="#ff784e" d="M367 80 C440 80 456 116 456 161"/>
+              <g id="p0" transform="translate(104 135)"><rect class="node" x="-51" y="-28" width="102" height="56" rx="4"/><text class="num" y="8">8080</text><text class="sub" y="49">01 / CLAIM</text></g>
+              <g id="p1" transform="translate(315 80)"><rect class="node" x="-51" y="-28" width="102" height="56" rx="4"/><text class="num" y="8">9090</text><text class="sub" y="-42">02 / UPDATE</text></g>
+              <g id="p2" transform="translate(456 189)"><rect class="node" x="-51" y="-28" width="102" height="56" rx="4"/><text class="num" y="8">7070</text><text class="sub" y="49">03 / COMPETING</text></g>
+            </svg>
+          </div>
+          <div class="steps">
+            <button data-zh="01 记录">01 Record</button><button data-zh="02 替换">02 Replace</button><button data-zh="03 冲突">03 Conflict</button>
+          </div>
+          <div class="projection" aria-live="polite">
+            <div class="projection-label"><span>OUTPUT / NORM/2</span><span id="state-label"></span></div>
+            <div class="result"></div>
+            <div class="bottom"><p id="explain"></p><button class="advance"></button></div>
+          </div>
+        </div>
+      </section>
+      <section class="band" id="install">
+        <div>
+          <small data-zh="07 / 快速试用">07 / Quick start</small>
+          <h2 data-zh="运行 Norma。">Run Norma.</h2>
+          <div class="source-callout"><small>V2 / SOURCE</small><p data-zh="从最新 Blood 源码构建，体验 4 工具 MCP 和 NORM/2。仅使用临时测试库。">Build the new Blood source for the four-tool MCP and NORM/2. Use a disposable test store.</p><a href="https://github.com/veritaswiki/Norma/blob/main/docs/source-preview.md" data-zh="源码构建指南 ↗">Source build guide ↗</a></div>
+          <p
+            data-zh="下方是历史 v0.4.4 二进制预览，不是 v2。Linux 可在 Bash 中下载校验，退出清理临时库；无需 root，不修改客户端。Mac 请展开苹果芯片版说明。"
+          >
+            This is the published v0.4.4 binary, not v2. On Linux, run this in Bash to download and verify the build.
+            The demo removes its temporary store on exit. No root or client
+            changes. On Mac, open the Apple Silicon instructions below.
+          </p>
+        </div>
+        <div>
+          <article>
+            <div class="row">
+              <small>Linux x86-64 · Bash · v0.4.4</small
+              ><button class="copy" data-zh="复制命令">Copy command</button>
+            </div>
+            <pre>
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")</pre>
+          </article>
+          <p>
+            <span
+              data-zh="上方一键命令适用于 Linux x86-64（实测 Debian 13，需 Python 3.9+、glibc 2.39+、libgcc_s、curl、sha256sum、/proc 和可执行临时目录）。请仅用模拟数据。"
+              >Linux x86-64 one-liner above, tested on Debian 13. Requires
+              Python 3.9+, glibc 2.39+, libgcc_s, curl, sha256sum, /proc and an
+              executable temp directory. Use synthetic data.</span
+            >
+            <a
+              href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
+              data-zh="下载与校验 ↗"
+              >Downloads &amp; checksums ↗</a
+            >
+          </p>
+          <details id="other-downloads">
+            <summary data-zh="macOS 苹果芯片版和 Linux 原生 MCP 包">Apple Silicon and native Linux MCP downloads</summary>
+            <p>
+              <a href="https://github.com/veritaswiki/Norma/blob/main/docs/linux-preview.md#macos"
+                data-zh="macOS 安装说明 ↗">macOS instructions ↗</a>
+              <span data-zh="需要 macOS 13+ 和原生 arm64 的 Python 3.9+。">Use macOS 13+ and native arm64 Python 3.9+.</span>
+            </p>
+            <pre>norma-0.4.4-darwin-arm64.pyz SHA-256
+4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d</pre>
+            <p>
+              <a href="https://github.com/veritaswiki/Norma/blob/main/docs/linux-preview.md#native-mcp-bundle--原生-mcp-包"
+                data-zh="Linux x86-64 原生 MCP 包 ↗">Linux x86-64 native MCP bundle ↗</a>
+              <span data-zh="需要客户端支持原生 MCP 包。请为每个客户端选择独立的私有目录。">Requires native bundle support. Choose a private directory for each client.</span>
+            </p>
+            <pre>norma-0.4.4-linux-x64.mcpb SHA-256
+7f56595275e047b1558912a55ad9828ff0ae09ce2fc4bab9168557b2679ecb23</pre>
+          </details>
+        </div>
+      </section>
+      <section class="band" id="film">
+        <div>
+          <small data-zh="历史材料 / 终端实拍 · 0.4.1"
+            >ARCHIVE / Terminal recording · 0.4.1</small
+          >
+          <h2 data-zh="该信哪个端口？">Which port wins?</h2>
+          <p
+            data-zh="真实终端，模拟数据。MCP 隐藏冲突值，CLI 展示两个候选。Norma 不会探测端口，也不会替你判断真假。"
+          >
+            Real terminal, synthetic data. MCP hides disputed values; the CLI
+            shows both. Norma does not probe your network or decide which report
+            is true.
+          </p>
+          <p>
+            <a
+              href="https://github.com/veritaswiki/Norma/releases/download/v0.4.4/norma-45s.mp4"
+              data-zh="下载视频 ↓"
+              >Download MP4 ↓</a
+            >
+          </p>
+        </div>
+        <video
+          controls
+          playsinline
+          preload="none"
+          poster="https://cdn.jsdelivr.net/gh/veritaswiki/Norma@v0.4.1/docs/norma-cover.png"
+          src="https://cdn.jsdelivr.net/gh/veritaswiki/Norma@v0.4.1/docs/norma-45s.mp4"
+        ></video>
+      </section>
+      <section class="band" id="codex">
+        <div>
+          <small>ARCHIVE / stdio MCP</small>
+          <h2 data-zh="历史预览版接入 Codex">Connect Codex · v0.4.4.</h2>
+          <p
+            data-zh="安装与注册分开执行。仅在可信单用户环境中使用，每个配置使用独立数据目录。"
+          >
+            Install and register separately. Use a trusted single-user machine
+            and a dedicated store per profile.
+          </p>
+        </div>
+        <div>
+          <details open>
+            <summary data-zh="1. 校验并安装到用户目录">
+              1. Verify and install for your user
+            </summary>
+            <p>
+              <a
+                href="https://github.com/veritaswiki/Norma/releases/tag/v0.4.4"
+                data-zh="下载 .pyz 与 .sha256"
+                >Download the .pyz and .sha256</a
+              >
+              <span data-zh="到同一目录。先核对上方摘要，校验失败请停止。"
+                >into one directory. Compare the digest above. Stop on
+                mismatch.</span
+              >
+            </p>
+            <article>
+              <div class="row">
+                <small>Bash</small
+                ><button class="copy" data-zh="复制">Copy</button>
+              </div>
+              <pre>
+sha256sum -c norma-0.4.4-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.4-linux-x86_64.pyz --install</pre>
+            </article>
+          </details>
+          <details>
+            <summary data-zh="2. 明确授权注册本地 MCP">
+              2. Register the local MCP server
+            </summary>
+            <p
+              data-zh="这一步会修改当前 Codex 配置，新建独立读写库并打印路径，遇同名注册停止。重启 Codex，查看 /mcp。"
+            >
+              This edits the current Codex profile and prints the new private
+              store path. An existing entry blocks registration. Restart Codex
+              and check /mcp.
+            </p>
+            <article>
+              <div class="row">
+                <small>Codex CLI</small
+                ><button class="copy" data-zh="复制">Copy</button>
+              </div>
+              <pre>
+python3 norma-0.4.4-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
+            </article>
+          </details>
+          <details>
+            <summary data-zh="3. 移除注册与卸载，保留数据">
+              3. Disconnect and uninstall, keeping data
+            </summary>
+            <p
+              data-zh="先停止客户端。仅移除你自己创建的注册；没注册则跳过第一行。升级失败保留旧链接。"
+            >
+              Stop clients. Skip the first line unless you created this
+              registration. A failed upgrade leaves the previous link in place.
+            </p>
+            <article>
+              <div class="row">
+                <small>Bash</small
+                ><button class="copy" data-zh="复制">Copy</button>
+              </div>
+              <pre>
+codex mcp remove norma-preview
+python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
+            </article>
+          </details>
+        </div>
+      </section>
+      <section class="band" id="clients">
+        <div>
+          <small>ARCHIVE / Linux x86-64</small>
+          <h2 data-zh="历史客户端实测">Historical client checks.</h2>
+          <p
+            data-zh="以下为 v0.4.x 调用实测，不代表 v2 兼容性，也不代表模型能自主选择工具。不同客户端使用独立库。"
+          >
+            These v0.4.x checks use client APIs. They do not establish v2 compatibility or test autonomous tool
+            selection. Use a separate store per client.
+          </p>
+          <p>
+            <a
+              href="https://github.com/veritaswiki/Norma/blob/main/docs/clients.md"
+              data-zh="配置、版本与移除说明 ↗"
+              >Setup, versions and removal ↗</a
+            >
+          </p>
+        </div>
+        <dl>
+          <dt>v0.4.4 · Codex</dt>
+          <dd
+            data-zh="调用了全部 7 项工具，重启后可读回模拟记录。另用 MCPB SDK 解包并生成启动命令，复测通过。"
+          >
+            All seven tools worked and a restart preserved the test record.
+            The same checks passed with the launch command generated by the
+            MCPB SDK.
+          </dd>
+          <dt>v0.4.2 · Codex · Pi · VS Code</dt>
+          <dd
+            data-zh="各自跑通 7/7 工具。依次交接同一临时库，重启后仍能看到 9090 与 7070 的冲突。"
+          >
+            7/7 tools each. With one client at a time on a temporary store, all
+            three retained the 9090 vs 7070 conflict after restart.
+          </dd>
+          <dt>v0.4.2 · Amp · Claude Code</dt>
+          <dd
+            data-zh="Amp 发现 7 项工具，Claude Code 连接成功。未验证工具调用。"
+          >
+            Amp discovered 7 tools. Claude Code connected. Tool calls
+            unverified.
+          </dd>
+          <dt>v0.4.2 · Antigravity CLI · Cursor · T3 Code</dt>
+          <dd
+            data-zh="反重力仅确认配置已启用。Cursor 需要登录。T3 尚未验证提供方会话。"
+          >
+            Antigravity listed the configuration. Cursor required sign-in. T3
+            provider sessions remain unverified.
+          </dd>
+        </dl>
       </section>
       <section class="membership" aria-label="Program membership">
         <a class="brand" href="/" aria-label="Norma"><svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="4" aria-hidden="true"><path d="M4 32V5L31 31V4M13 32V23M22 13V4" /><circle cx="31" cy="5" r="4" fill="#cc4d22" stroke="none" /></svg>Norma</a>
