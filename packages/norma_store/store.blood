@@ -271,34 +271,44 @@ priv fn refresh_from_disk(mut s: Store, locked: bool) needs { std.sys.Fs } fails
     }
     if cur.snap == s.disk_sig.snap && !s.had_torn_tail {
         if same_file_identity(cur.log, s.disk_sig.log) && cur.log.len > s.log_size {
-            let tail_opt = read_file_tail_checked(std.path.join(s.data_dir, "norma.log"), s.log_size, cur.log)?
-            if move tail_opt is .Some(tail) && tail.len() == cur.log.len - s.log_size {
-                let rep_res = try replay_log_bytes(tail.view_of(), s.head, s.chain_hash)
-                if move rep_res is .Ok(rep) && !rep.had_stale_prefix && !rep.had_torn_tail {
-                    let blobs_res: Result<Option<BlobCatalog>, StoreError> = if cur.blobs != s.disk_sig.blobs {
-                        match try load_blobs_catalog(s.data_dir) {
-                            .Ok(nb) => .Ok(.Some(move nb))
-                            .Err(e) => .Err(e)
+            let blobs_changed = cur.blobs != s.disk_sig.blobs
+            let blobs_fast_ok = !blobs_changed || (same_file_identity(cur.blobs, s.disk_sig.blobs) && cur.blobs.len >= s.disk_sig.blobs.len)
+            if blobs_fast_ok {
+                let tail_opt = read_file_tail_checked(std.path.join(s.data_dir, "norma.log"), s.log_size, cur.log)?
+                if move tail_opt is .Some(tail) && tail.len() == cur.log.len - s.log_size {
+                    let rep_res = try replay_log_bytes(tail.view_of(), s.head, s.chain_hash)
+                    if move rep_res is .Ok(rep) && !rep.had_stale_prefix && !rep.had_torn_tail {
+                        let blobs_res: Result<Option<BlobCatalog>, StoreError> = if blobs_changed {
+                            match try load_blobs_catalog(s.data_dir) {
+                                .Ok(nb) => .Ok(.Some(move nb))
+                                .Err(e) => .Err(e)
+                            }
+                        } else { .Ok(.None) }
+                        if current_disk_sig(s.data_dir) == cur {
+                            let new_blobs = match move blobs_res { .Ok(v) => move v, .Err(e) => fail e }
+                            if move new_blobs is .Some(nb) { s.blobs = move nb }
+                            for c in move rep.claims { ingest_claim_in_mem(mut s, move c) }
+                            if blobs_changed {
+                                s.cache.with_mutex { mut c => c.frames.clear() }
+                                s.reload_gen += 1u64
+                            }
+                            s.log_size += rep.valid_end; s.head = rep.head_seq; s.chain_hash = rep.chain_hash
+                            s.had_torn_tail = s.blobs.had_torn_tail
+                            s.disk_sig = move cur
+                            return
                         }
-                    } else { .Ok(.None) }
-                    if current_disk_sig(s.data_dir) == cur {
-                        let new_blobs = match move blobs_res { .Ok(v) => move v, .Err(e) => fail e }
-                        if move new_blobs is .Some(nb) { s.blobs = move nb }
-                        for c in move rep.claims { ingest_claim_in_mem(mut s, move c) }
-                        s.log_size += rep.valid_end; s.head = rep.head_seq; s.chain_hash = rep.chain_hash
-                        s.had_torn_tail = s.blobs.had_torn_tail
-                        s.disk_sig = move cur
-                        return
                     }
                 }
             }
-        } else if cur.log == s.disk_sig.log {
+        } else if cur.log == s.disk_sig.log && same_file_identity(cur.blobs, s.disk_sig.blobs) && cur.blobs.len >= s.disk_sig.blobs.len {
             let blobs_res = try load_blobs_catalog(s.data_dir)
             if current_disk_sig(s.data_dir) == cur {
                 let new_blobs = match move blobs_res { .Ok(nb) => move nb, .Err(e) => fail e }
                 s.blobs = move new_blobs
                 s.had_torn_tail = s.blobs.had_torn_tail
                 s.disk_sig = move cur
+                s.cache.with_mutex { mut c => c.frames.clear() }
+                s.reload_gen += 1u64
                 return
             }
         }
@@ -638,9 +648,11 @@ priv fn append_claim_to_log(mut s: Store, claim: norma_core.Claim, pending: Opti
 // Normal batches have one durability barrier. If a later item is rejected,
 // the already accepted prefix still needs that barrier before releasing the lock.
 priv fn finish_batch<T>(mut s: Store, before: u64, label: str, move result: Result<T, StoreError>) -> T needs { std.sys.Fs } fails { StoreError } {
+    let io_err_res = result is .Err(e) && e is .Io { .. }
+    if io_err_res { s.recovery_required = true }
     if s.head != before && s.cfg.durability == .Normal && s.log_fd is .Some(fd) {
-        try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, label) }
-        s.disk_sig = current_disk_sig(s.data_dir)
+        try { std.sys.Fs.sync(fd, .Stable)? } catch { e => { s.recovery_required = true; fail io_err(e, label) } }
+        if !io_err_res { s.disk_sig = current_disk_sig(s.data_dir) }
     }
     match move result { .Ok(v) => move v, .Err(e) => fail e }
 }

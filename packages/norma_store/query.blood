@@ -780,7 +780,7 @@ pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse needs { std.sys
     let attempt: u64 = 0u64
     loop () {
         let cur = current_disk_sig(s.data_dir)
-        let res_opt = if cur == s.disk_sig {
+        let res_opt = if cur == s.disk_sig && !s.recovery_required {
             deref_against_view(s, true, s.claims.view_of(), s.blobs, cur, req)?
         } else {
             let cr = read_store_files(s.data_dir)?

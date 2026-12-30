@@ -255,17 +255,210 @@ priv struct FaultMatrixResult {
     pub detail: str
 }
 
+priv const FAULT_SMALL_BLOB_BODY: str = "small-blob-ok"
+
+priv fn ro_post_blob_check_step(dir: str, expected: [(str, str)]) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    provide { norma_store.ReadOnlyFs } {
+        let ro_r: Result<bool, norma_store.StoreError> = try {
+            let ro = norma_store.Store.open_ro(dir)?
+            defer norma_store.Store.close(move ro)
+            let rd = ro.doctor()
+            if !rd.healthy || !rd.log_chain_ok || rd.had_torn_tail { return false }
+            for pair in expected {
+                if !deref_blob_matches(ro, pair.0, pair.1) { return false }
+            }
+            true
+        }
+        match ro_r { .Ok(v) => v, .Err(_) => false }
+    }
+}
+
+priv fn fault_same_handle_blob_step(mut s: norma_store.Store, spec: norma_store.FaultSpec) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    provide { norma_store.FaultFs(spec) } {
+        let res: Result<bool, norma_store.StoreError> = try {
+            let _ = s.claim(norma_store.ClaimRequest {
+                space: "default", slot: "svc:f.blob_torn",
+                payload: norma_core.Payload.Blob { blob_id: "", hint: "torn-blob-attempt" },
+                trust: .Verified, session: "s", evidence: "ev:btorn",
+                inline_blob: .Some((
+                    norma_core.BlobKind.Text,
+                    std.bytes.of_str("blob_torn_payload_0123456789_abcdefghijklmnopqrstuvwxyz_ABCDEFGHIJKLMNOPQRSTUVWXYZ_exceeding_24_bytes"),
+                )),
+                now_ms: .Some(FIXED_BASE_MS + 2i64),
+            })?
+            false
+        }
+        match res { .Ok(v) => v, .Err(_) => true }
+    }
+}
+
+priv fn run_same_handle_blob_fault_case(dir: str, cfg: norma_store.StoreConfig, spec: norma_store.FaultSpec) -> bool {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let kept_id = blob_id_for_text(FAULT_KEPT_BLOB_BODY)
+        let small_id = blob_id_for_text(FAULT_SMALL_BLOB_BODY)
+        let mk_res: Result<bool, std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        }
+        if mk_res is .Err(_) { return false }
+        let live_res: Result<bool, norma_store.StoreError> = try {
+            let s = norma_store.Store.open(dir, cfg)?
+            defer norma_store.Store.close(move s)
+            let _ = s.claim(fact_req("default", "svc:f.k", "before_ok", .Verified, "s", "ev", [], FIXED_BASE_MS))?
+            let _ = s.claim(norma_store.ClaimRequest {
+                space: "default", slot: "svc:f.blob",
+                payload: norma_core.Payload.Blob { blob_id: "", hint: "kept" },
+                trust: .Verified, session: "s", evidence: "ev:b",
+                inline_blob: .Some((norma_core.BlobKind.Text, std.bytes.of_str(FAULT_KEPT_BLOB_BODY))),
+                now_ms: .Some(FIXED_BASE_MS + 1i64),
+            })?
+            let injected = fault_same_handle_blob_step(mut s, spec)
+            if !injected { return false }
+            if !ro_pre_check_step(dir, kept_id, FAULT_KEPT_BLOB_BODY) { return false }
+            let _ = s.claim(norma_store.ClaimRequest {
+                space: "default", slot: "svc:f.blob_ok",
+                payload: norma_core.Payload.Blob { blob_id: "", hint: "small" },
+                trust: .Verified, session: "s", evidence: "ev:bsmall",
+                inline_blob: .Some((norma_core.BlobKind.Text, std.bytes.of_str(FAULT_SMALL_BLOB_BODY))),
+                now_ms: .Some(FIXED_BASE_MS + 3i64),
+            })?
+            if !ro_post_blob_check_step(dir, [(kept_id.clone(), FAULT_KEPT_BLOB_BODY), (small_id.clone(), FAULT_SMALL_BLOB_BODY)]) { return false }
+            true
+        }
+        if !(match live_res { .Ok(v) => v, .Err(_) => false }) { return false }
+        let reopen_res: Result<bool, norma_store.StoreError> = try {
+            let s2 = norma_store.Store.open(dir, cfg)?
+            defer norma_store.Store.close(move s2)
+            let doc = s2.doctor()
+            let p = s2.project(norma_store.ProjectRequest { space: "default", query: "svc:f k", max_tokens: 256u32, now_ms: .Some(FIXED_BASE_MS + 5i64) })?
+            doc.healthy
+                && doc.log_chain_ok
+                && !doc.had_torn_tail
+                && std.text.contains(p.full_text, "before_ok")
+                && deref_blob_matches(s2, kept_id, FAULT_KEPT_BLOB_BODY)
+                && deref_blob_matches(s2, small_id, FAULT_SMALL_BLOB_BODY)
+        }
+        match reopen_res { .Ok(v) => v, .Err(_) => false }
+    }
+}
+
+priv fn run_blob_cfg_matrix(prefix: str, spec: norma_store.FaultSpec) -> bool {
+    let cfgs: [norma_store.StoreConfig; 4] = [
+        norma_store.StoreConfig { durability: .Full, lazy_lock: false },
+        norma_store.StoreConfig { durability: .Normal, lazy_lock: false },
+        norma_store.StoreConfig { durability: .Full, lazy_lock: true },
+        norma_store.StoreConfig { durability: .Normal, lazy_lock: true },
+    ]
+    let ok = true
+    for i in 0u64..4u64 {
+        if !run_same_handle_blob_fault_case("$prefix-$i", cfgs[i], spec) { ok = false }
+    }
+    ok
+}
+
+priv fn fault_normal_batch_step(mut s: norma_store.Store) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    provide { norma_store.FaultFs(norma_store.FaultSpec {
+        fail_write_after: .Some(1u64), truncate_write_bytes: .Some(24u64), fail_truncate: true,
+    }) } {
+        let res: Result<bool, norma_store.StoreError> = try {
+            let _ = s.claim_batch([
+                fact_req("default", "svc:f.b1", "batch_one", .Verified, "s", "ev:b1", [], FIXED_BASE_MS + 2i64),
+                fact_req("default", "svc:f.b2", "batch_two_torn_payload_exceeding_24_bytes", .Verified, "s", "ev:b2", [], FIXED_BASE_MS + 3i64),
+            ])?
+            false
+        }
+        match res { .Ok(v) => v, .Err(norma_store.StoreError.Io { .. }) => true, .Err(_) => false }
+    }
+}
+
+priv fn run_normal_batch_torn_case(dir: str, lazy: bool) -> bool {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let kept_id = blob_id_for_text(FAULT_KEPT_BLOB_BODY)
+        let cfg = norma_store.StoreConfig { durability: .Normal, lazy_lock: lazy }
+        let mk_res: Result<bool, std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        }
+        if mk_res is .Err(_) { return false }
+        let live_res: Result<bool, norma_store.StoreError> = try {
+            let s = norma_store.Store.open(dir, cfg)?
+            defer norma_store.Store.close(move s)
+            let _ = s.claim(fact_req("default", "svc:f.k", "before_ok", .Verified, "s", "ev", [], FIXED_BASE_MS))?
+            let _ = s.claim(norma_store.ClaimRequest {
+                space: "default", slot: "svc:f.blob",
+                payload: norma_core.Payload.Blob { blob_id: "", hint: "kept" },
+                trust: .Verified, session: "s", evidence: "ev:b",
+                inline_blob: .Some((norma_core.BlobKind.Text, std.bytes.of_str(FAULT_KEPT_BLOB_BODY))),
+                now_ms: .Some(FIXED_BASE_MS + 1i64),
+            })?
+            let batch_failed = fault_normal_batch_step(mut s)
+            if !batch_failed { return false }
+            let doc_torn = s.doctor()
+            if !doc_torn.had_torn_tail { return false }
+            let bak_rej = match try s.export_backup("$dir-bak-torn") {
+                .Err(norma_store.StoreError.RebuildRequired { .. }) => true
+                _ => false
+            }
+            if !bak_rej { return false }
+            if !ro_pre_check_step(dir, kept_id, FAULT_KEPT_BLOB_BODY) { return false }
+            let _ = s.claim(fact_req("default", "svc:f.ok", "ok", .Verified, "s", "ev:ok", [], FIXED_BASE_MS + 4i64))?
+            let doc_ok = s.doctor()
+            if !doc_ok.healthy || doc_ok.had_torn_tail { return false }
+            let _ = s.export_backup("$dir-bak-ok")?
+            true
+        }
+        if !(match live_res { .Ok(v) => v, .Err(_) => false }) { return false }
+        let reopen_res: Result<bool, norma_store.StoreError> = try {
+            let s2 = norma_store.Store.open(dir, cfg)?
+            defer norma_store.Store.close(move s2)
+            let doc = s2.doctor()
+            let p = s2.project(norma_store.ProjectRequest { space: "default", query: "svc:f k b1 ok", max_tokens: 256u32, now_ms: .Some(FIXED_BASE_MS + 10i64) })?
+            doc.healthy
+                && doc.log_chain_ok
+                && !doc.had_torn_tail
+                && std.text.contains(p.full_text, "before_ok")
+                && std.text.contains(p.full_text, "batch_one")
+                && std.text.contains(p.full_text, "\"ok\"")
+                && deref_blob_matches(s2, kept_id, FAULT_KEPT_BLOB_BODY)
+        }
+        match reopen_res { .Ok(v) => v, .Err(_) => false }
+    }
+}
+
 priv fn run_fault_fs_matrix_detailed() -> FaultMatrixResult {
     let sync_base_ok = run_cfg_matrix("/fault-sync", norma_store.FaultSpec { fail_sync_after: .Some(0u64) }, false, false)
     let same_trunc_ok = run_cfg_matrix("/fault-same-trunc", norma_store.FaultSpec { truncate_write_bytes: .Some(24u64) }, false, true)
     let same_sync_ok = run_cfg_matrix("/fault-same-sync", norma_store.FaultSpec { fail_sync_after: .Some(0u64) }, false, true)
     let same_ctrun_ok = run_cfg_matrix("/fault-same-ctrunc", norma_store.FaultSpec { fail_truncate: true }, true, true)
-    let rename_ok = run_cfg_matrix("/fault-rename", norma_store.FaultSpec { fail_rename: true }, true, false)
-    let sync_ok = sync_base_ok && same_trunc_ok && same_sync_ok && same_ctrun_ok
+    let blob_trunc_ok = run_blob_cfg_matrix("/fault-blob-trunc", norma_store.FaultSpec { truncate_write_bytes: .Some(24u64), fail_truncate: false })
+    let blob_ft_ok = run_blob_cfg_matrix("/fault-blob-ft", norma_store.FaultSpec { truncate_write_bytes: .Some(24u64), fail_truncate: true })
+    let post_trunc_log_ok = run_cfg_matrix("/fault-post-trunc-log", norma_store.FaultSpec { truncate_write_bytes: .Some(24u64), fail_sync_after_truncate: true }, false, true)
+    let post_trunc_blob_ok = run_blob_cfg_matrix("/fault-post-trunc-blob", norma_store.FaultSpec { truncate_write_bytes: .Some(24u64), fail_sync_after_truncate: true })
+    let post_trunc_cmp_ok = run_cfg_matrix("/fault-post-trunc-cmp", norma_store.FaultSpec { fail_sync_after_truncate: true }, true, true)
+    let normal_batch_ok = run_normal_batch_torn_case("/fault-normal-batch-eager", false) && run_normal_batch_torn_case("/fault-normal-batch-lazy", true)
+    let rename_reopen_ok = run_cfg_matrix("/fault-rename", norma_store.FaultSpec { fail_rename: true }, true, false)
+    let same_rename_ok = run_cfg_matrix("/fault-same-rename", norma_store.FaultSpec { fail_rename: true }, true, true)
+    let sync_ok = sync_base_ok
+        && same_trunc_ok
+        && same_sync_ok
+        && same_ctrun_ok
+        && blob_trunc_ok
+        && blob_ft_ok
+        && post_trunc_log_ok
+        && post_trunc_blob_ok
+        && post_trunc_cmp_ok
+        && normal_batch_ok
+    let rename_ok = rename_reopen_ok && same_rename_ok
     FaultMatrixResult {
         sync_ok: sync_ok,
         rename_ok: rename_ok,
-        detail: "fault_sync=$sync_ok(base=$sync_base_ok,trunc=$same_trunc_ok,sync=$same_sync_ok,ctrunc=$same_ctrun_ok) fault_rename=$rename_ok",
+        detail: "fault_sync=$sync_ok(base=$sync_base_ok,trunc=$same_trunc_ok,sync=$same_sync_ok,ctrunc=$same_ctrun_ok,blob_trunc=$blob_trunc_ok,blob_ft=$blob_ft_ok,post_trunc_log=$post_trunc_log_ok,post_trunc_blob=$post_trunc_blob_ok,post_trunc_cmp=$post_trunc_cmp_ok,normal_batch=$normal_batch_ok) fault_rename=$rename_ok(reopen=$rename_reopen_ok,same=$same_rename_ok)",
     }
 }
 

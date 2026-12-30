@@ -112,7 +112,7 @@ priv fn read_stored_blob_consistent(s: Store, blob_id: str) -> (norma_core.BlobM
     let attempt: u64 = 0u64
     loop () {
         let cur = current_disk_sig(s.data_dir)
-        if cur == s.disk_sig {
+        if cur == s.disk_sig && !s.recovery_required {
             if !s.blobs.metas.contains_str(blob_id) {
                 if current_disk_sig(s.data_dir) == cur { fail StoreError.NotFound { kind: "blob", id: blob_id.clone() } }
             } else {

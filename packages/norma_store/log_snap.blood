@@ -114,6 +114,19 @@ priv fn compute_chunk_hash(raw_len: u32, zlen: u32, zbytes: [u8]) -> [u8; 32] {
     let h = std.hash.Blake3.new(); h.update(hdr.view_of()); h.update(zbytes); h.finish()
 }
 
+priv fn check_claim_frame_size_for_seq(claim: norma_core.Claim, seq: u64) fails { StoreError } {
+    let payload_len = if claim.seq == seq {
+        std.bytes.of_str(std.json.encode(claim)).len()
+    } else {
+        let probe = claim.clone()
+        probe.seq = seq
+        std.bytes.of_str(std.json.encode(probe)).len()
+    }
+    if payload_len > MAX_CLAIM_FRAME_BYTES {
+        fail StoreError.InvalidInput { field: "claim", reason: "encoded claim frame exceeds 4 MiB bound; offload large values as blobs" }
+    }
+}
+
 priv fn encode_log_frame(claim: norma_core.Claim, prev: [u8; 32]) -> (Vec<u8>, [u8; 32]) fails { StoreError } {
     let json = std.json.encode(claim); let payload = std.bytes.of_str(json)
     if payload.len() > MAX_CLAIM_FRAME_BYTES { fail StoreError.InvalidInput { field: "claim", reason: "encoded claim frame exceeds 4 MiB bound; offload large values as blobs" } }
@@ -344,6 +357,14 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
     }
     let out: Vec<norma_core.Claim> = []; let pos: u64 = 0u64; let valid_end: u64 = 0u64; let cur_seq = base_seq; let cur_hash = base_hash; let torn = false
     while pos < raw.len() {
+        // Under power loss with out-of-order 512B sector persistence (verified by
+        // SimDisk/SimFs, e.g., frame 2 appended at pos=482..960 where sector 1 at
+        // offset 512 lands on disk while sector 0's tail 482..512 remains zeroed),
+        // a pos > 0 tail can lack LOG_MAGIC and still hold non-zero trailing bytes.
+        // Failing closed on tail-only bytes without a later LOG_MAGIC would turn a
+        // recoverable crash tail into unrecoverable corruption. pos == 0, mid-log
+        // magic/CRC corruption, chain mismatch, and corrupt JSON remain fail-closed;
+        // doctor() flags had_torn_tail and export_backup() rejects "torn store tail".
         if raw.len() - pos < LOG_HDR_LEN { torn = true; break }
         if !magic_eq4(raw, pos, LOG_MAGIC) {
             if is_all_zero(raw[pos..raw.len()]) { torn = true; break }
@@ -352,7 +373,7 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
         }
         if std.bytes.load_u32_le(raw, pos + 4u64) != STORE_FORMAT_VER { fail StoreError.RebuildRequired { reason: "unsupported log version" } }
         let seq = std.bytes.load_u64_le(raw, pos + 8u64); let plen = std.bytes.load_u32_le(raw, pos + 16u64); let crc = std.bytes.load_u32_le(raw, pos + 20u64)
-        if plen.to_u64() > MAX_LOG_FRAME_BYTES { if pos == 0u64 { fail StoreError.RebuildRequired { reason: "oversized log frame" } }; torn = true; break }
+        if plen.to_u64() > MAX_CLAIM_FRAME_BYTES { if pos == 0u64 { fail StoreError.RebuildRequired { reason: "oversized log frame" } }; torn = true; break }
         let fend = pos + LOG_HDR_LEN + plen.to_u64(); if fend > raw.len() { torn = true; break }
         let prev_h = read_hash32(raw, pos + 24u64); let frame_h = read_hash32(raw, pos + 56u64); let payload = raw[(pos + LOG_HDR_LEN)..fend]
         if std.hash.crc32c(payload) != crc || !hash_eq(compute_log_hash(seq, plen, crc, prev_h, payload), frame_h) {

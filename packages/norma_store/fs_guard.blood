@@ -118,7 +118,7 @@ priv fn fault_write_action(spec: FaultSpec, c: view std.sync.Shared<std.sync.Mut
         let cut = match spec.truncate_write_bytes { .Some(n) => if n < len { n } else { len }, .None => 0u64 }
         return (true, cut)
     }
-    if spec.truncate_write_bytes is .Some(n) && n < len { return (true, n) }
+    if spec.fail_write_after.is_none() && spec.truncate_write_bytes is .Some(n) && n < len { return (true, n) }
     (false, len)
 }
 

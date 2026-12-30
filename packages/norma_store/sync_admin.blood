@@ -3,19 +3,19 @@ namespace norma_store
 pub fn Store.doctor(s: Store) -> DoctorReport needs { std.sys.Fs, std.sys.Clock } {
     let _ = std.time.wall_ns(); let checks: Vec<str> = []; let errors: Vec<str> = []; let warnings: Vec<str> = []
     let p_ok = try { check_dir_security(s.data_dir)?; checks.push("permissions:ok"); true } catch { e => { errors.push("permissions:$e"); false } }
-    let orphans = list_orphan_tmps(s.data_dir).len()
     let lock_res: Result<Option<std.os.Fd>, StoreError> = if s.lock_fd.is_some() { .Ok(.None) } else { try acquire_read_lock(s.data_dir, .Shared) }
     let rlock: Option<std.os.Fd> = match move lock_res {
         .Ok(fd_opt) => move fd_opt
         .Err(e) => { errors.push("lock:$e"); .None }
     }
     defer release_file_lock(move rlock)
+    let orphans = list_orphan_tmps(s.data_dir).len()
 
     let report_head = s.head; let report_claims = s.claims.len(); let report_blobs = s.blobs.metas.len()
     let had_torn = false; let l_ok = false; let b_ok = false
     let cur_sig = current_disk_sig(s.data_dir)
     let fast_done = false
-    if cur_sig == s.disk_sig && !s.had_torn_tail {
+    if cur_sig == s.disk_sig && !s.had_torn_tail && !s.recovery_required {
         let braw_res: Result<Vec<u8>, StoreError> = try read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "doctor-blobs")
         if current_disk_sig(s.data_dir) == cur_sig {
             fast_done = true
@@ -216,7 +216,7 @@ pub fn Store.export_jsonl_bytes(s: Store, space: Option<str>) -> (Vec<u8>, Expor
     let attempt: u64 = 0u64
     loop () {
         let cur = current_disk_sig(s.data_dir)
-        let res_opt = if cur == s.disk_sig {
+        let res_opt = if cur == s.disk_sig && !s.recovery_required {
             export_jsonl_from_view(s.data_dir, s.claims.view_of(), s.blobs, cur, space)?
         } else {
             let cr = read_store_files(s.data_dir)?
@@ -259,7 +259,7 @@ priv fn capture_backup_snapshot(s: Store) -> BackupSnapshot needs { std.sys.Fs }
     let attempt: u64 = 0u64
     loop () {
         let cur = current_disk_sig(s.data_dir)
-        if cur == s.disk_sig && !s.had_torn_tail {
+        if cur == s.disk_sig && !s.had_torn_tail && !s.recovery_required {
             let braw_res: Result<Vec<u8>, StoreError> = try read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "read-blobs")
             if current_disk_sig(s.data_dir) == cur {
                 let braw = match move braw_res { .Ok(v) => move v, .Err(e) => fail e }
@@ -388,6 +388,13 @@ priv fn parse_jsonl_bundle(in_path: str, space: Option<str>) -> TransferBundle n
             let raw = try { std.enc.base64_decode_vec(br.data_b64, .Standard)? } catch { std.Malformed => fail StoreError.InvalidInput { field: "jsonl", reason: "invalid blob base64" } }
             if raw.len() != br.meta.byte_len || raw.len() > MAX_LOG_FRAME_BYTES { fail StoreError.InvalidInput { field: "jsonl", reason: "invalid blob length" } }
             if norma_core.compute_blob_id(raw.view_of()) != br.meta.blob_id { fail StoreError.InvalidInput { field: "jsonl", reason: "blob blake3 mismatch" } }
+            let mbytes = std.bytes.of_str(std.json.encode(br.meta))
+            if raw.len() + mbytes.len() + 256u64 > MAX_LOG_FRAME_BYTES {
+                let zbytes = std.compress.zstd.compress(raw.view_of())
+                if mbytes.len() + zbytes.len() > MAX_LOG_FRAME_BYTES {
+                    fail StoreError.InvalidInput { field: "data", reason: "encoded blob frame exceeds 64 MiB bound" }
+                }
+            }
             blobs.push((move br.meta, move raw)); continue
         }
         let c = try { std.json.decode<norma_core.Claim>(line_s)? } catch { std.json.Bad { .. } => fail StoreError.InvalidInput { field: "jsonl", reason: "invalid claim json" } }
@@ -400,6 +407,7 @@ priv fn parse_jsonl_bundle(in_path: str, space: Option<str>) -> TransferBundle n
         } catch { e => fail core_err(e) }
         if norma_core.compute_payload_hash(c.payload) != c.payload_hash { fail StoreError.InvalidInput { field: "jsonl", reason: "claim payload_hash mismatch" } }
         if c.id != norma_core.compute_claim_id(c.space, c.scope, c.slot, c.payload_hash, c.trust, c.session, c.causes.view_of(), c.anchors.view_of(), c.created_ms) { fail StoreError.InvalidInput { field: "jsonl", reason: "claim id mismatch" } }
+        check_claim_frame_size_for_seq(c, c.seq)?
         if space is .Some(sp) && c.space != sp { continue }
         claims.push(move c)
     }
@@ -452,6 +460,13 @@ priv fn check_transfer(s: Store, bundle: TransferBundle) needs { std.sys.Fs } fa
     if s.cfg.redact_mode == .StrictReject {
         for c in bundle.claims { verify_claim_strict_cached(s.cache, c)? }
     }
+    let merged = norma_core.merge_claim_logs(s.claims.view_of(), bundle.claims.view_of())
+    let next_seq = s.head
+    for c in merged {
+        if claim_idx_of(s, c.id) is .Some(_) { continue }
+        next_seq += 1u64
+        check_claim_frame_size_for_seq(c, next_seq)?
+    }
 }
 
 priv fn restore_missing_blobs(mut s: Store, move blobs: Vec<(norma_core.BlobMeta, Vec<u8>)>) -> u64 needs { std.sys.Fs } fails { StoreError } {
@@ -487,16 +502,20 @@ pub fn Store.merge_claims(mut s: Store, remote_claims: Vec<norma_core.Claim>) ->
     let res: Result<SyncReport, StoreError> = try {
         let local_before = s.claims.len(); let remote_seen = remote_claims.len(); let before = s.head
         let strict = s.cfg.redact_mode == .StrictReject
-        for rc in remote_claims {
+        let merged = norma_core.merge_claim_logs(s.claims.view_of(), remote_claims.view_of())
+        let next_seq = s.head
+        for rc in merged {
             if claim_idx_of(s, rc.id) is .Some(_) { continue }
+            next_seq += 1u64
             if strict { verify_claim_strict_cached(s.cache, rc)? }
             for bid in claim_blob_ids(rc.payload, rc.blobs.view_of()) {
                 verify_stored_blob_field(s, rc.slot, bid)?
             }
+            check_claim_frame_size_for_seq(rc, next_seq)?
         }
         let appended: Result<u64, StoreError> = try {
             let added: u64 = 0u64
-            for c in move norma_core.merge_claim_logs(s.claims.view_of(), remote_claims.view_of()) {
+            for c in move merged {
                 if claim_idx_of(s, c.id) is .Some(_) { continue }
                 let assigned = norma_core.Claim { id: c.id, seq: s.head + 1u64, space: c.space, scope: c.scope, slot: c.slot, payload: c.payload, payload_hash: c.payload_hash, trust: c.trust, session: c.session, evidence: c.evidence, causes: c.causes, anchors: c.anchors, blobs: c.blobs, created_ms: c.created_ms }
                 append_claim_to_log(mut s, assigned, .None, s.cfg.durability == .Full)?; added += 1u64
@@ -565,7 +584,17 @@ pub fn Store.sync_from_dir(mut s: Store, remote_dir: str, space: Option<str>) ->
             }
             defer std.sys.Fs.close_quiet(move fd)
             for bid in need_blobs {
-                bcopy.push(read_blob_from_fd(fd, cr.blobs, bid)?)
+                let res = try read_blob_from_fd(fd, cr.blobs, bid)
+                let pair = match move res {
+                    .Ok(p) => move p
+                    .Err(e) => {
+                        if cr.sig != current_disk_sig(remote_dir) {
+                            fail StoreError.InvalidInput { field: "sync", reason: "source changed during read, retry" }
+                        }
+                        fail e
+                    }
+                }
+                bcopy.push(move pair)
             }
         }
         if cr.sig != current_disk_sig(remote_dir) {
