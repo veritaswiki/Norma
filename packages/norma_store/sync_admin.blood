@@ -3,12 +3,16 @@ namespace norma_store
 pub fn Store.doctor(s: Store) -> DoctorReport needs { std.sys.Fs, std.sys.Clock } {
     let _ = std.time.wall_ns(); let checks: Vec<str> = []; let errors: Vec<str> = []; let warnings: Vec<str> = []
     let p_ok = try { check_dir_security(s.data_dir)?; checks.push("permissions:ok"); true } catch { e => { errors.push("permissions:$e"); false } }
-    let orphans = list_orphan_tmps(s.data_dir).len(); let cur_sig = current_disk_sig(s.data_dir); let had_torn = s.had_torn_tail; let l_ok = false; let b_ok = false
-    if cur_sig == s.disk_sig && !s.had_torn_tail { checks.push("log_chain:ok"); checks.push("blobs:ok"); l_ok = true; b_ok = true }
+    let orphans = list_orphan_tmps(s.data_dir).len(); let cur_sig = current_disk_sig(s.data_dir); let had_torn = s.had_torn_tail; let l_ok = false
+    if cur_sig == s.disk_sig && !s.had_torn_tail { checks.push("log_chain:ok"); l_ok = true }
     else {
         l_ok = try { let sn = load_snap(s.data_dir)?; let rep = replay_log_bytes(read_opt_file(std.path.join(s.data_dir, "norma.log"), "doctor-log")?.view_of(), sn.head_seq, sn.root_hash)?; if rep.had_torn_tail || rep.had_stale_prefix { had_torn = true }; checks.push("log_chain:ok"); true } catch { e => { errors.push("log_chain:$e"); false } }
-        b_ok = try { let bc = load_blobs_catalog(s.data_dir)?; if bc.had_torn_tail { had_torn = true }; checks.push("blobs:ok"); true } catch { e => { errors.push("blobs:$e"); false } }
     }
+    let b_ok = try {
+        let (_, _, torn) = verified_blob_image(s)?
+        if torn { had_torn = true }
+        checks.push("blobs:ok"); true
+    } catch { e => { errors.push("blobs:$e"); false } }
     if had_torn { warnings.push("unrecovered torn tail or stale prefix in store files") }; if orphans > 0u64 { warnings.push("$orphans orphan temp file(s) found in store directory") }
     let r_ok = redactor_self_test_cached(s.cache); if r_ok { checks.push("redactor:ok") } else { errors.push("redactor:self_test failed") }
     DoctorReport { healthy: p_ok && l_ok && b_ok && r_ok && errors.is_empty(), version: norma_core.NORMA_VERSION, head_seq: s.head, total_claims: s.claims.len(), total_blobs: s.blobs.metas.len(), log_chain_ok: l_ok, redactor_ok: r_ok, permissions_ok: p_ok, checks: move checks, errors: move errors, had_torn_tail: had_torn, orphan_tmp_count: orphans, warnings: move warnings }
@@ -119,19 +123,41 @@ pub fn Store.export_jsonl(s: Store, out_path: str, space: Option<str>) -> Export
     rep
 }
 
+// Check every frame and all historical references against one captured file.
+// A writer may have compacted the source since this handle was opened.
+priv fn verified_blob_image(s: Store) -> (Vec<u8>, u64, bool) needs { std.sys.Fs } fails { StoreError } {
+    let raw = {
+        let lock: Option<std.os.Fd> = if s.lock_fd.is_some() { .None } else { acquire_read_lock(s.data_dir, .Shared)? }
+        defer release_read_lock(move lock)
+        let data = read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "read-blobs")?
+        if current_disk_sig(s.data_dir) != s.disk_sig {
+            fail StoreError.InvalidInput { field: "store", reason: "source changed during read, retry" }
+        }
+        move data
+    }
+    let cat = parse_blobs_catalog(raw.view_of(), true)?
+    for bid in collect_referenced_blob_ids(s.claims.view_of()) {
+        if !cat.metas.contains_str(bid) { fail StoreError.RebuildRequired { reason: "missing referenced blob" } }
+    }
+    (move raw, cat.metas.len(), cat.had_torn_tail)
+}
+
 pub fn Store.export_backup(s: Store, out_dir: str) -> ExportReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let _ = std.time.wall_ns()
     let clean_out = reject_export_target_inside_store(s.data_dir, out_dir, "out")?
+    let (braw, bcnt, torn) = verified_blob_image(s)?
+    if torn { fail StoreError.RebuildRequired { reason: "torn blob tail" } }
+    let snap = encode_snap_v3(s.head, s.chain_hash, s.claims.view_of())?
     ensure_dir_0700(clean_out)?; check_dir_security(clean_out)?
     for path in ["norma.log", "norma.snap", "norma.blobs", "norma.lock"] {
         if try { std.sys.Fs.exists(std.path.join(clean_out, path))? } catch { e => fail io_err(e, "backup-target") } {
             fail StoreError.InvalidInput { field: "out", reason: "destination contains a store, choose a new backup directory" }
         }
     }
-    let _ = save_snap(clean_out, s.head, s.chain_hash, s.claims.view_of())?
-    let h = std.hash.Blake3.new(); h.update((try { std.sys.Fs.read(std.path.join(clean_out, "norma.snap"))? } catch { e => fail io_err(e, "backup-read") }).view_of())
-    let braw = read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "backup-blobs-read")?; let bcnt: u64 = 0u64
-    if !braw.is_empty() { write_atomic_durable(std.path.join(clean_out, "norma.blobs"), braw.view_of(), 0o600u32, .Stable)?; h.update(braw.view_of()); bcnt = s.blobs.metas.len() }
+    // Publish the snapshot only after its attachments are durable.
+    if !braw.is_empty() { write_atomic_durable(std.path.join(clean_out, "norma.blobs"), braw.view_of(), 0o600u32, .Stable)? }
+    write_atomic_durable(std.path.join(clean_out, "norma.snap"), snap.view_of(), 0o600u32, .Stable)?
+    let h = std.hash.Blake3.new(); h.update(snap.view_of()); h.update(braw.view_of())
     ExportReport { format: "snapshot", claims_exported: s.claims.len(), blobs_exported: bcnt, digest_hex: std.enc.hex_32(h.finish()) }
 }
 

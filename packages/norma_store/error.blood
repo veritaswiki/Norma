@@ -39,7 +39,7 @@ impl std.Show for StoreError {
     fn show(x: StoreError, mut s: str) {
         match x {
             .Core(e) => s.push("$e")
-            .RebuildRequired { reason } => s.push("corrupt or incompatible store ($reason): rebuild required (run 'norma admin doctor' or restore from backup)")
+            .RebuildRequired { reason } => s.push("corrupt or incompatible store ($reason): rebuild required (run 'norma inspect --doctor' or restore from backup)")
             .PermissionDenied { reason } => s.push("permission denied: $reason")
             .Io { kind, label } => s.push("io error ($label): $kind")
             .InvalidInput { field, reason } => s.push("invalid $field: $reason")

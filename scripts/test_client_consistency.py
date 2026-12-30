@@ -569,6 +569,49 @@ class ClientConsistency(unittest.TestCase):
         self.cli("admin", "sync", self.store, store=peer, error="missing referenced blob")
         self.assertEqual(fingerprint(peer), before)
 
+    def test_backup_rejects_unreadable_historical_attachments_before_writing(self):
+        item = self.cli("claim", "--kind", "blob", "--slot", SLOT, "--hint", "log",
+                        "--blob-data", "first payload")
+        ref, = item["claim"]["blobs"]
+        self.claim("superseded")
+        self.cli("admin", "compact")
+        path = self.store / "norma.blobs"
+        original = path.read_bytes()
+        peer = self.store.parent / "other"
+        self.cli("claim", "--kind", "blob", "--slot", SLOT, "--hint", "log",
+                 "--blob-data", "other payload", store=peer)
+        # The raw length is a frame header field, outside the body checksum.
+        wrong_length = original[:12] + (42).to_bytes(4, "little") + original[16:]
+        for name, data in (("missing", None), ("torn", original[:-3]),
+                           ("unrelated", (peer / "norma.blobs").read_bytes()),
+                           ("wrong-length", wrong_length)):
+            with self.subTest(name=name):
+                if data is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(data)
+                    path.chmod(0o600)
+                before = fingerprint(self.store)
+                out = self.store.parent / name
+                self.cli("admin", "export", "--format", "backup", "--out", out, error="rebuild required")
+                self.assertFalse(out.exists())
+                diagnosis = subprocess.run(
+                    [BIN, "--data-dir", self.store, "inspect", "--doctor", "--json"],
+                    env=self.env, input="", capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(diagnosis.returncode, 1)
+                report = json.loads(diagnosis.stdout)
+                self.assertFalse(report["healthy"])
+                self.assertNotIn("blobs:ok", report["checks"])
+                with self.mcp(read_only=True) as reader:
+                    self.assertFalse(self.call(reader, "mem_inspect", include_doctor=True)["doctor"]["healthy"])
+                self.assertEqual(fingerprint(self.store), before)
+        path.write_bytes(original)
+        out = self.store.parent / "backup"
+        self.assertEqual(self.cli("admin", "export", "--format", "backup", "--out", out)["blobs_exported"], 1)
+        self.assertTrue(self.cli("inspect", "--doctor", store=out)["healthy"])
+        self.assertEqual(self.cli("deref", ref, store=out)["blobs"][0]["text_utf8"], "first payload")
+
     def test_invalid_transfer_or_backup_preserves_existing_data(self):
         self.cli("claim", "--kind", "blob", "--slot", "demo.log", "--hint", "demo", "--blob-data", "sample")
         exported = self.store.parent / "good.jsonl"

@@ -301,7 +301,13 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
 }
 
 priv fn load_blobs_catalog(data_dir: str) -> BlobCatalog needs { std.sys.Fs } fails { StoreError } {
-    let raw = read_opt_file(std.path.join(data_dir, "norma.blobs"), "read-blobs")?; let s = raw.view_of()
+    let raw = read_opt_file(std.path.join(data_dir, "norma.blobs"), "read-blobs")?
+    parse_blobs_catalog(raw.view_of(), false)?
+}
+
+// A backup must validate the exact bytes it will write. Ordinary open keeps
+// decompression lazy until a client actually reads the corresponding frame.
+priv fn parse_blobs_catalog(s: [u8], verify_data: bool) -> BlobCatalog fails { StoreError } {
     let metas: Map<str, norma_core.BlobMeta> = Map.new(); let locs: Map<str, BlobLoc> = Map.new(); let pos: u64 = 0u64; let torn = false
     if s.len() >= 4u64 && !magic_eq4(s, 0u64, BLOB_MAGIC) && !is_all_zero(s[0..4]) { fail StoreError.RebuildRequired { reason: "invalid blobs magic" } }
     while pos < s.len() {
@@ -312,6 +318,7 @@ priv fn load_blobs_catalog(data_dir: str) -> BlobCatalog needs { std.sys.Fs } fa
         let body = s[(pos + BLOB_HDR_LEN)..(pos + BLOB_HDR_LEN + blen)]
         if std.hash.crc32c(body) != crc { if pos + BLOB_HDR_LEN + blen < s.len() { fail StoreError.RebuildRequired { reason: "corrupt blobs checksum" } }; torn = true; break }
         let meta = try { std.json.decode_bytes<norma_core.BlobMeta>(body[0..mlen.to_u64()])? } catch { std.json.Bad { .. } => fail StoreError.RebuildRequired { reason: "corrupt blob metadata" } }
+        if verify_data { let _ = decode_blob_data(meta, body[mlen.to_u64()..blen], rlen.to_u64())? }
         let id = meta.blob_id.clone(); metas.insert(id.clone(), move meta)
         locs.insert(move id, BlobLoc { offset: pos, meta_len: mlen, zstd_len: zlen, raw_len: rlen, crc32c: crc }); pos += BLOB_HDR_LEN + blen
     }
@@ -340,6 +347,14 @@ priv fn append_blob_frame(data_dir: str, mut cat: BlobCatalog, meta: norma_core.
     cat.file_len = off + frame.len()
 }
 
+priv fn decode_blob_data(meta: norma_core.BlobMeta, zbytes: [u8], raw_len: u64) -> Vec<u8> fails { StoreError } {
+    if raw_len != meta.byte_len || raw_len > MAX_LOG_FRAME_BYTES { fail StoreError.RebuildRequired { reason: "invalid blob length" } }
+    let raw = try { std.compress.zstd.decompress(zbytes, raw_len + 1u64)? } catch { _ => fail StoreError.RebuildRequired { reason: "corrupt blob zstd" } }
+    if raw.len() != raw_len { fail StoreError.RebuildRequired { reason: "blob length mismatch" } }
+    if norma_core.compute_blob_id(raw.view_of()) != meta.blob_id { fail StoreError.RebuildRequired { reason: "blob blake3 integrity mismatch" } }
+    raw
+}
+
 priv fn read_blob_raw_verified(data_dir: str, cat: BlobCatalog, blob_id: str) -> (norma_core.BlobMeta, Vec<u8>) needs { std.sys.Fs } fails { StoreError } {
     let .Some(meta_v) = cat.metas.get_view_str(blob_id) else { fail StoreError.NotFound { kind: "blob", id: blob_id.clone() } }
     let .Some(loc_v) = cat.locs.get_view_str(blob_id) else { fail StoreError.NotFound { kind: "blob", id: blob_id.clone() } }
@@ -350,9 +365,7 @@ priv fn read_blob_raw_verified(data_dir: str, cat: BlobCatalog, blob_id: str) ->
     let n = try { std.sys.Fs.read_at(fd, loc.offset + BLOB_HDR_LEN, blen, mut buf)? } catch { e => fail io_err(e, "blob-read") }
     if n != blen { fail StoreError.RebuildRequired { reason: "truncated blob frame" } }
     let body = buf.view_of(); if std.hash.crc32c(body) != loc.crc32c { fail StoreError.RebuildRequired { reason: "blob checksum mismatch" } }
-    let raw = try { std.compress.zstd.decompress(body[loc.meta_len.to_u64()..blen], loc.raw_len.to_u64() + 1u64)? } catch { _ => fail StoreError.RebuildRequired { reason: "corrupt blob zstd" } }
-    if raw.len() != loc.raw_len.to_u64() { fail StoreError.RebuildRequired { reason: "blob length mismatch" } }
-    if norma_core.compute_blob_id(raw.view_of()) != blob_id { fail StoreError.RebuildRequired { reason: "blob blake3 integrity mismatch" } }
+    let raw = decode_blob_data(meta, body[loc.meta_len.to_u64()..blen], loc.raw_len.to_u64())?
     (move meta, move raw)
 }
 
