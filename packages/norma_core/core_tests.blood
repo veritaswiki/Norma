@@ -263,6 +263,26 @@ test "v2 DAG Anc_E0 anti-laundering, stale resurrection, and live RealityCheck d
     assert f_dr.frontiers.get_view_str(slot_key(Scope.global(), "k.retdrift")) is .Some(.Retracted)
 }
 
+test "redactor covers the entire union of overlapping matches without swallowing surrounding text" {
+    let r = Redactor.compiled()
+    let pem = "-----BEGIN RSA "; pem.push("PRIVATE KEY-----\nSYNTHETIC_BODY\n-----END RSA "); pem.push("PRIVATE KEY-----")
+    let token = "sk-proj-"; token.push("AbCdEfGhIjKl_SAMPLE_TAIL_1234567890")
+    for raw in ["private_key=pem:$pem", "Cookie: session=abc$pem", "a@b.co-$token"] {
+        let text = "开始\n$raw\n结束"
+        let (clean, hits) = r.redact_text(text, .Redact)?
+        assert hits.len() == 1u64 && hits[0].count == 1u64
+        assert !clean.contains("SYNTHETIC_BODY") && !clean.contains("SAMPLE_TAIL") && !clean.contains("PRIVATE KEY")
+        assert clean.starts_with("开始\n") && clean.ends_with("\n结束")
+        let (twice, extra) = r.redact_text(clean, .Redact)?
+        assert twice == clean && extra.is_empty()
+        assert (try r.redact_text(text, .StrictReject)) is .Err(CoreError.SecretRejected { .. })
+    }
+    let invalid = Payload.Blob { blob_id: token.clone(), hint: "doc" }
+    assert (try r.redact_claim_payload("docs", invalid, .StrictReject)) is .Err(CoreError.SecretRejected { .. })
+    let (safe, _) = r.redact_claim_payload("docs", invalid, .Redact)?
+    assert !std.json.encode(safe).contains("SAMPLE_TAIL")
+}
+
 test "v2 Redactor 28+ canary classes, StrictReject, idempotence, and 0% benign FP" {
     let r = Redactor.compiled()
     assert r.self_test()

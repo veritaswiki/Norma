@@ -538,8 +538,21 @@ pub fn Redactor.redact_text(mut r: Redactor, text: str, mode: RedactMode) -> (st
         else { std.text.cmp(a.rule_id, b.rule_id) }
     }
     let resolved: Vec<SpanMatch> = []
-    let cursor: u64 = 0u64
-    for sp in move raw { if sp.lo >= cursor { cursor = sp.hi; resolved.push(move sp) } }
+    for sp in move raw {
+        if resolved.is_empty() || sp.lo >= resolved[resolved.len() - 1u64].hi {
+            resolved.push(move sp)
+            continue
+        }
+        // A short match (for example a header value) can end in the
+        // middle of another rule. Cover the union, including chained
+        // overlaps, and label it with the highest-priority rule.
+        let last = resolved.len() - 1u64
+        if sp.hi > resolved[last].hi { resolved[last].hi = sp.hi }
+        if sp.priority < resolved[last].priority {
+            resolved[last].priority = sp.priority
+            resolved[last].rule_id = move sp.rule_id
+        }
+    }
     if mode == .StrictReject { fail CoreError.SecretRejected { rule_id: resolved[0].rule_id.clone() } }
     let out = std.text.Builder.with_capacity(text.len() + 32u64)
     let counts: Map<str, u64> = Map.new()
@@ -637,7 +650,7 @@ pub fn Redactor.redact_claim_payload(mut r: Redactor, slot: str, payload: Payloa
             for st in steps { s2.push(redact_slot_token(mut r, slot, st, mode, mut acc)?) }
             Payload.Procedure { triggers: move t2, steps: move s2, expect: redact_slot_token(mut r, slot, expect, mode, mut acc)? }
         }
-        .Blob { blob_id, hint } => Payload.Blob { blob_id: blob_id.clone(), hint: redact_slot_token(mut r, slot, hint, mode, mut acc)? }
+        .Blob { blob_id, hint } => Payload.Blob { blob_id: redact_accum(mut r, blob_id, mode, mut acc)?, hint: redact_slot_token(mut r, slot, hint, mode, mut acc)? }
         .Retract { reason } => Payload.Retract { reason: redact_slot_token(mut r, slot, reason, mode, mut acc)? }
     }
     (move out, counts_to_hits(acc))
