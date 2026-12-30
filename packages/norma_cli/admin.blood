@@ -153,6 +153,10 @@ priv fn cmd_admin_bench(args: [str], mut g: GlobalOpts)
     if count == 0u64 || count > MAX_BENCH_COUNT {
         fail CliError.InvalidArgument { msg: "--count must be between 1 and $MAX_BENCH_COUNT" }
     }
+    let space = opt_space_or(g, "bench")
+    if std.text.trim_view(space).is_empty() {
+        fail CliError.InvalidArgument { msg: "--space must not be empty" }
+    }
     let explicit_dir: Option<str> = match g.data_dir {
         .Some(d) => if !d.is_empty() { .Some(d.clone()) } else { std.sys.Env.var_non_empty("NORMA_DATA_DIR") }
         .None => std.sys.Env.var_non_empty("NORMA_DATA_DIR")
@@ -164,7 +168,6 @@ priv fn cmd_admin_bench(args: [str], mut g: GlobalOpts)
     defer {
         if cleanup_tmp { let _ = try std.sys.Fs.remove_tree(bench_dir) }
     }
-    let space = opt_space_or(g, "bench")
     let store = norma_store.Store.open(bench_dir, norma_store.StoreConfig { durability: .Normal })?
     defer norma_store.Store.close(move store)
     let t0 = std.perf.now_ns()

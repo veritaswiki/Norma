@@ -461,7 +461,7 @@ priv fn compute_frontier_deltas(
                     }
                     let emitted_drifted: Set<str> = Set.new()
                     for c in post_slice {
-                        if c.scope == scope && c.slot == slot && post_fl.drifted_ids.contains_str(c.id) && emitted_drifted.insert(c.id.clone()) {
+                        if c.scope == scope && c.slot == slot && !(eff_as_of is .Some(cut) && c.created_ms > cut) && post_fl.drifted_ids.contains_str(c.id) && emitted_drifted.insert(c.id.clone()) {
                             deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(c.clone()) })
                         }
                     }
@@ -478,9 +478,17 @@ priv fn compute_frontier_deltas(
                     deltas.push(norma_core.FrontierDelta { kind: kind, slot: slot.clone(), claim: .Some(tip.clone()), effective_trust: .Some(eff_t) })
                 }
             }
-            .Contested { conflict_id, tips } => if !tips.is_empty() { deltas.push(norma_core.FrontierDelta { kind: .Contested, slot: slot.clone(), conflict: .Some(norma_core.ContestedNotice { slot: slot.clone(), conflict_id: conflict_id.clone(), count: tips.len(), tips: tips.clone() }) }) }
+            .Contested { conflict_id, tips } => if !tips.is_empty() {
+                let emitted_drifted: Set<str> = Set.new()
+                for c in post_slice {
+                    if c.scope == scope && c.slot == slot && !(eff_as_of is .Some(cut) && c.created_ms > cut) && post_fl.drifted_ids.contains_str(c.id) && emitted_drifted.insert(c.id.clone()) {
+                        deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(c.clone()) })
+                    }
+                }
+                deltas.push(norma_core.FrontierDelta { kind: .Contested, slot: slot.clone(), conflict: .Some(norma_core.ContestedNotice { slot: slot.clone(), conflict_id: conflict_id.clone(), count: tips.len(), tips: tips.clone() }) })
+            }
             .Drifted { tips } => for tip in tips { deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(tip.clone()) }) }
-            .Retracted => { let ret_c: Option<norma_core.Claim> = .None; for c in post_slice { if c.slot == slot && c.scope == scope && c.payload is .Retract { .. } { ret_c = .Some(c.clone()) } }; deltas.push(norma_core.FrontierDelta { kind: .Retracted, slot: slot.clone(), claim: move ret_c }) }
+            .Retracted => { let ret_c: Option<norma_core.Claim> = .None; for c in post_slice { if c.slot == slot && c.scope == scope && !(eff_as_of is .Some(cut) && c.created_ms > cut) && c.payload is .Retract { .. } { ret_c = .Some(c.clone()) } }; deltas.push(norma_core.FrontierDelta { kind: .Retracted, slot: slot.clone(), claim: move ret_c }) }
             .Tentative { .. } => ()
         }
     }
@@ -630,6 +638,22 @@ priv fn find_claim_o1(s: Store, id: str, space: Option<str>) -> Option<u64> {
         }
     }
     found
+}
+
+pub enum BlobHandleLookup { Found(norma_core.BlobMeta), Ambiguous, NotFound }
+
+pub fn Store.lookup_blob_handle(s: Store, raw_id: str) -> BlobHandleLookup {
+    let id = strip_handle(raw_id)
+    if s.blobs.metas.get_view_str(id) is .Some(m) { return .Found(m.to_owned()) }
+    if id.len() < 6u64 { return .NotFound }
+    let found: Option<norma_core.BlobMeta> = .None
+    let ambiguous = false
+    s.blobs.metas.for_each { k, mv =>
+        if !ambiguous && std.text.starts_with(k, id) {
+            if found.is_some() { ambiguous = true } else { found = .Some(mv.clone()) }
+        }
+    }
+    if ambiguous { .Ambiguous } else { match move found { .Some(m) => .Found(move m), .None => .NotFound } }
 }
 
 priv fn resolve_blob_id(cat: BlobCatalog, id: str) -> Option<str> {

@@ -1413,3 +1413,71 @@ test "NEW-P2-2 & NEW-P3-10: composite/prefix/delimiter redaction, short standalo
     let .Some(vcauses) = vc.get_view("causes") else { assert false; return }
     assert vcauses.len() < 260u64 && vcauses.len() > 0u64
 }
+
+test "R68-P3-3 MCP rejects explicit blank anchor_file/anchor_digest and reports ambiguous blob handles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/mcp-r68-ws")?
+        std.sys.Fs.write("/mcp-r68-ws/a.txt", b"hello")?
+        let store = norma_store.Store.open("/mcp-r68", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig { workspace_dir: .Some("/mcp-r68-ws") })
+        defer McpSession.close(move sess)
+
+        // 1. Explicit blank anchor_file / anchor_digest rejected with tool isError
+        let blank_cases: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"a.1\",\"value\":\"v\",\"anchor_file\":\"\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"a.2\",\"value\":\"v\",\"anchor_file\":\"   \"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"a.3\",\"value\":\"v\",\"anchor_file\":\"a.txt\",\"anchor_digest\":\"\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"a.4\",\"value\":\"v\",\"anchor_file\":\"a.txt\",\"anchor_digest\":\"   \"}}}",
+        ]
+        for k in 0u64..blank_cases.len() {
+            let .Some(rb) = sess.handle_line_bytes(std.bytes.of_str(blank_cases[k])) else { assert false; return }
+            let msg = assert_tool_is_error(assert_valid_json(rb)?)
+            if k < 2u64 { assert std.text.contains(msg, "invalid anchor_file") }
+            else { assert std.text.contains(msg, "invalid anchor_digest") }
+        }
+
+        // Omitted anchor_file / anchor_digest remains compatible
+        let ok_omitted = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"a.ok\",\"value\":\"v\"}}}"
+        let .Some(ob) = sess.handle_line_bytes(ok_omitted) else { assert false; return }
+        let _ = assert_tool_ok_payload(assert_valid_json(ob)?)?
+
+        // 2. Ambiguous short b3: blob handle vs missing blob
+        let seen_pfx: Map<str, str> = Map.new()
+        let body_a = ""; let body_b = ""; let pfx6 = ""
+        for n in 0u64..10_000u64 {
+            let cand = "r68-amb-blob-$n"
+            let p = norma_core.compute_blob_id(std.bytes.of_str(cand))[0..6].clone()
+            if seen_pfx.get_cloned_str(p) is .Some(prev) {
+                body_a = prev; body_b = cand; pfx6 = p; break
+            }
+            seen_pfx.insert(p, cand)
+        }
+        assert !pfx6.is_empty()
+
+        let up_a = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"b\",\"slot\":\"b.a\",\"kind\":\"blob\",\"blob_data\":\"$body_a\",\"hint\":\"ha\"}}}"
+        let .Some(uab) = sess.handle_line_bytes(std.bytes.of_str(up_a)) else { assert false; return }
+        let uap = assert_tool_ok_payload(assert_valid_json(uab)?)?
+        let .Some(uac) = uap.get_view("claim") else { assert false; return }
+        let .Some(uab_arr) = uac.get_view("blobs") else { assert false; return }
+        let .Some(id_a_v) = uab_arr.at_view(0u64) else { assert false; return }
+        let .Some(id_a) = id_a_v.as_str() else { assert false; return }
+
+        let up_b = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"b\",\"slot\":\"b.b\",\"kind\":\"blob\",\"blob_data\":\"$body_b\",\"hint\":\"hb\"}}}"
+        let .Some(ubb) = sess.handle_line_bytes(std.bytes.of_str(up_b)) else { assert false; return }
+        let _ = assert_tool_ok_payload(assert_valid_json(ubb)?)?
+
+        let amb_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"b\",\"slot\":\"b.amb\",\"kind\":\"blob\",\"value\":\"$pfx6\"}}}"
+        let .Some(ab) = sess.handle_line_bytes(std.bytes.of_str(amb_req)) else { assert false; return }
+        let amb_err = assert_tool_is_error(assert_valid_json(ab)?)
+        assert std.text.contains(amb_err, "ambiguous blob handle")
+
+        let miss_req = b"{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"b\",\"slot\":\"b.miss\",\"kind\":\"blob\",\"value\":\"b3:0000000000000000000000000000000000000000000000000000000000000000\"}}}"
+        let .Some(mb) = sess.handle_line_bytes(miss_req) else { assert false; return }
+        let miss_err = assert_tool_is_error(assert_valid_json(mb)?)
+        assert std.text.contains(miss_err, "blob not found")
+
+        let full_req = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"b\",\"slot\":\"b.ok\",\"kind\":\"blob\",\"value\":\"$id_a\"}}}"
+        let .Some(fb) = sess.handle_line_bytes(std.bytes.of_str(full_req)) else { assert false; return }
+        let _ = assert_tool_ok_payload(assert_valid_json(fb)?)?
+    }
+}

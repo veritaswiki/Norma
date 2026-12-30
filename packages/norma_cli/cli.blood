@@ -214,6 +214,12 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
     let eff_ws = norma_store.confine_workspace_dir(.None, workspace_dir, false)?
     let rs_str = match region_start { .Some(v) => v, .None => "" }
     if region_end.is_some() && rs_str.is_empty() { fail CliError.InvalidArgument { msg: "--region-end requires --region-start" } }
+    if anchor_file is .Some(af) && std.text.trim_view(af).is_empty() {
+        fail CliError.InvalidArgument { msg: "--anchor-file must not be empty" }
+    }
+    if anchor_digest is .Some(ad) && std.text.trim_view(ad).is_empty() {
+        fail CliError.InvalidArgument { msg: "--anchor-digest must not be empty" }
+    }
     if anchor_digest.is_some() && anchor_file.is_none() { fail CliError.InvalidArgument { msg: "--anchor-digest requires --anchor-file" } }
     if anchor_file is .Some(path) {
         let explicit_d: Option<str> = match anchor_digest {

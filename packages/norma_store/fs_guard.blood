@@ -264,10 +264,29 @@ priv fn resolve_anchor_path(path: str, workspace_dir: Option<str>) -> str needs 
     resolve_inside_workspace(ws_clean, path, "anchor")?
 }
 
+priv fn check_anchor_file_leaf(clean: str, ws_clean: Option<str>) needs { std.sys.Fs } fails { StoreError } {
+    if clean == "." || clean == "/" {
+        fail StoreError.InvalidInput { field: "anchor_path", reason: "must name a file, not a directory" }
+    }
+    if ws_clean is .Some(ws) && clean == ws {
+        fail StoreError.InvalidInput { field: "anchor_path", reason: "must name a file, not a directory" }
+    }
+    match try std.sys.Fs.stat(clean) {
+        .Ok(st) => if st.kind != .File { fail StoreError.InvalidInput { field: "anchor_path", reason: "not a regular file" } }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+        .Err(e) => fail io_err(e, "anchor-stat")
+    }
+}
+
 // A caller-supplied digest permits a missing file, but still requires a
 // confined workspace. Validate existing components without reading the file.
 pub fn check_supplied_anchor_path(path: str, workspace_dir: Option<str>) needs { std.sys.Fs } fails { StoreError } {
-    if path.is_empty() || std.text.contains(path, "\x00") { fail StoreError.InvalidInput { field: "anchor_path", reason: "empty or contains nul" } }
+    if std.text.trim_view(path).is_empty() || std.text.contains(path, "\x00") {
+        fail StoreError.InvalidInput { field: "anchor_path", reason: "empty or contains nul" }
+    }
+    if std.text.ends_with(path, "/") {
+        fail StoreError.InvalidInput { field: "anchor_path", reason: "must name a file, not a directory" }
+    }
     let .Some(ws) = workspace_dir else { fail StoreError.PermissionDenied { reason: "workspace_dir is required for file anchor operations" } }
     let ws_clean = walk_no_symlinks(ws, "workspace", false)?; require_dir(ws_clean)?
     let full = if std.path.is_abs(path) {
@@ -275,11 +294,19 @@ pub fn check_supplied_anchor_path(path: str, workspace_dir: Option<str>) needs {
         if !std.text.starts_with(path, prefix) { fail StoreError.PermissionDenied { reason: "anchor path escapes workspace" } }
         path.clone()
     } else { std.path.join(ws_clean, path) }
-    let _ = walk_no_symlinks(full, "anchor", true)?
+    let clean = walk_no_symlinks(full, "anchor", true)?
+    check_anchor_file_leaf(clean, .Some(ws_clean))?
 }
 
 pub fn check_supplied_anchor_path_unconfined(path: str) needs { std.sys.Fs } fails { StoreError } {
-    let _ = walk_no_symlinks(path, "anchor", true)?
+    if std.text.trim_view(path).is_empty() || std.text.contains(path, "\x00") {
+        fail StoreError.InvalidInput { field: "anchor_path", reason: "empty or contains nul" }
+    }
+    if std.text.ends_with(path, "/") {
+        fail StoreError.InvalidInput { field: "anchor_path", reason: "must name a file, not a directory" }
+    }
+    let clean = walk_no_symlinks(path, "anchor", true)?
+    check_anchor_file_leaf(clean, .None)?
 }
 
 priv fn read_regular_file_checked(full: str, max_bytes: u64, label: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {

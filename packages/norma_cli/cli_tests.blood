@@ -720,3 +720,56 @@ test "NEW-P3-9 CLI rejects empty --region-start and multi-source blob while pres
         assert f_blobs.len() == 0u64
     }
 }
+
+test "R68-P3-4 CLI rejects blank/dir anchor paths and blank bench --space with zero writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        std.sys.Fs.make_dir_all("/r68ws/nested")?
+
+        // admin bench with blank --space rejects before creating store dir
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/r68-bench-1", "--space", "", "admin", "bench", "--count", "1"]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/r68-bench-1")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_args(["--data-dir", "/r68-bench-2", "--space", "   ", "admin", "bench", "--count", "1"]) == EXIT_INVALID_ARG
+        assert !std.sys.Fs.exists("/r68-bench-2")?
+
+        // Explicit blank --anchor-file and --anchor-digest rejected with zero writes
+        let bad_blank: Vec<Vec<str>> = [
+            ["--data-dir", "/r68-a-1", "claim", "--slot", "a.1", "--value", "v", "--anchor-file", ""],
+            ["--data-dir", "/r68-a-2", "claim", "--slot", "a.2", "--value", "v", "--anchor-file", "   "],
+            ["--data-dir", "/r68-a-3", "claim", "--slot", "a.3", "--value", "v", "--anchor-file", "nested/absent.md", "--workspace-dir", "/r68ws/", "--anchor-digest", ""],
+            ["--data-dir", "/r68-a-4", "claim", "--slot", "a.4", "--value", "v", "--anchor-file", "nested/absent.md", "--workspace-dir", "/r68ws/", "--anchor-digest", "   "],
+        ]
+        for k in 0u64..bad_blank.len() {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(bad_blank[k].clone()) == EXIT_INVALID_ARG
+            let idx = k + 1u64
+            assert !std.sys.Fs.exists("/r68-a-$idx")?
+        }
+
+        // Directory / trailing-slash / dot / root anchor paths rejected even with explicit --anchor-digest
+        let bad_dirs: Vec<Vec<str>> = [
+            ["--data-dir", "/r68-d-1", "claim", "--slot", "d.1", "--value", "v", "--workspace-dir", "/r68ws/", "--anchor-file", "nested/", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/r68-d-2", "claim", "--slot", "d.2", "--value", "v", "--workspace-dir", "/r68ws/", "--anchor-file", "nested", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/r68-d-3", "claim", "--slot", "d.3", "--value", "v", "--workspace-dir", "/r68ws/", "--anchor-file", ".", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/r68-d-4", "claim", "--slot", "d.4", "--value", "v", "--workspace-dir", "/r68ws/", "--anchor-file", "/r68ws/", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/r68-d-5", "claim", "--slot", "d.5", "--value", "v", "--anchor-file", "/r68ws/", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/r68-d-6", "claim", "--slot", "d.6", "--value", "v", "--anchor-file", "/r68ws/nested", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/r68-d-7", "claim", "--slot", "d.7", "--value", "v", "--anchor-file", ".", "--anchor-digest", digest.clone()],
+            ["--data-dir", "/r68-d-8", "claim", "--slot", "d.8", "--value", "v", "--anchor-file", "/", "--anchor-digest", digest.clone()],
+        ]
+        for k in 0u64..bad_dirs.len() {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(bad_dirs[k].clone()) != EXIT_OK
+            let idx = k + 1u64
+            assert !std.sys.Fs.exists("/r68-d-$idx")?
+        }
+
+        // Control: missing file inside trailing-slash workspace still succeeds
+        let _ = assert_cli_ok_json([
+            "--data-dir", "/r68-ok", "--json", "claim", "--slot", "ok.1", "--value", "v",
+            "--workspace-dir", "/r68ws/", "--anchor-file", "nested/absent.md", "--anchor-digest", digest,
+        ])?
+    }
+}
