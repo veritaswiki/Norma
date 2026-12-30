@@ -128,7 +128,7 @@ pub fn Store.export_jsonl(s: Store, out_path: str, space: Option<str>) -> Export
 priv fn verified_blob_image(s: Store) -> (Vec<u8>, u64, bool) needs { std.sys.Fs } fails { StoreError } {
     let raw = {
         let lock: Option<std.os.Fd> = if s.lock_fd.is_some() { .None } else { acquire_read_lock(s.data_dir, .Shared)? }
-        defer release_read_lock(move lock)
+        defer release_file_lock(move lock)
         let data = read_opt_file(std.path.join(s.data_dir, "norma.blobs"), "read-blobs")?
         if current_disk_sig(s.data_dir) != s.disk_sig {
             fail StoreError.InvalidInput { field: "store", reason: "source changed during read, retry" }
@@ -142,6 +142,18 @@ priv fn verified_blob_image(s: Store) -> (Vec<u8>, u64, bool) needs { std.sys.Fs
     (move raw, cat.metas.len(), cat.had_torn_tail)
 }
 
+priv fn backup_target_occupied() -> StoreError {
+    StoreError.InvalidInput { field: "out", reason: "destination contains a store, choose a new backup directory" }
+}
+
+priv fn check_no_backup_data(dir: str) needs { std.sys.Fs } fails { StoreError } {
+    for path in ["norma.log", "norma.snap", "norma.blobs"] {
+        if try { std.sys.Fs.exists(std.path.join(dir, path))? } catch { e => fail io_err(e, "backup-target") } {
+            fail backup_target_occupied()
+        }
+    }
+}
+
 pub fn Store.export_backup(s: Store, out_dir: str) -> ExportReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let _ = std.time.wall_ns()
     let clean_out = reject_export_target_inside_store(s.data_dir, out_dir, "out")?
@@ -149,11 +161,21 @@ pub fn Store.export_backup(s: Store, out_dir: str) -> ExportReport needs { std.s
     if torn { fail StoreError.RebuildRequired { reason: "torn blob tail" } }
     let snap = encode_snap_v3(s.head, s.chain_hash, s.claims.view_of())?
     ensure_dir_0700(clean_out)?; check_dir_security(clean_out)?
-    for path in ["norma.log", "norma.snap", "norma.blobs", "norma.lock"] {
-        if try { std.sys.Fs.exists(std.path.join(clean_out, path))? } catch { e => fail io_err(e, "backup-target") } {
-            fail StoreError.InvalidInput { field: "out", reason: "destination contains a store, choose a new backup directory" }
-        }
+    // Leave old, lockless backups untouched. Exclusive creation selects a
+    // single exporter even if multiple processes observed an empty directory.
+    check_no_backup_data(clean_out)?
+    let path = std.path.OsPath.from_str(std.path.join(clean_out, "norma.lock"))
+    let fd = try { std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 0o600u32)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail backup_target_occupied()
+        e => fail io_err(e, "backup-reserve")
     }
+    defer release_file_lock(.Some(move fd))
+    // A normal store opener can race between creating the lock and flock.
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail backup_target_occupied()
+        e => fail io_err(e, "backup-lock")
+    }
+    check_no_backup_data(clean_out)?
     // Publish the snapshot only after its attachments are durable.
     if !braw.is_empty() { write_atomic_durable(std.path.join(clean_out, "norma.blobs"), braw.view_of(), 0o600u32, .Stable)? }
     write_atomic_durable(std.path.join(clean_out, "norma.snap"), snap.view_of(), 0o600u32, .Stable)?
@@ -356,7 +378,7 @@ pub fn Store.sync_from_dir(mut s: Store, remote_dir: str, space: Option<str>) ->
         check_dir_security(remote_dir)?
         let mode = if s.lock_fd.is_some() { std.os.FlockMode.SharedNonBlocking } else { std.os.FlockMode.Shared }
         let lock = acquire_read_lock(remote_dir, mode)?
-        defer release_read_lock(move lock)
+        defer release_file_lock(move lock)
         let cr = read_store_files(remote_dir)?
         let rclaims = move cr.snap.claims
         for c in move cr.rep.claims { rclaims.push(move c) }

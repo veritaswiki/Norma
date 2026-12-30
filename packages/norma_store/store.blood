@@ -128,8 +128,8 @@ priv fn acquire_read_lock(data_dir: str, mode: std.os.FlockMode) -> Option<std.o
     .Some(move fd)
 }
 
-priv fn release_read_lock(move shared_fd: Option<std.os.Fd>) needs { std.sys.Fs } {
-    if move shared_fd is .Some(fd) {
+priv fn release_file_lock(move file_fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move file_fd is .Some(fd) {
         let _u = match try std.sys.Fs.lock(fd, .Unlock) { .Ok(_) => true, .Err(_) => false }
         std.sys.Fs.close_quiet(move fd)
     }
@@ -137,7 +137,7 @@ priv fn release_read_lock(move shared_fd: Option<std.os.Fd>) needs { std.sys.Fs 
 
 priv fn open_ro_consistent(data_dir: str) -> ConsistentRead needs { std.sys.Fs } fails { StoreError } {
     let shared_fd = acquire_read_lock(data_dir, .Shared)?
-    defer release_read_lock(move shared_fd)
+    defer release_file_lock(move shared_fd)
     read_store_files(data_dir)?
 }
 

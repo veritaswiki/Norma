@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import tempfile
+from threading import Barrier
 import unittest
 
 from scripts.memory_eval.eval_mcp_tool_calling import McpStdioClient, sanitized_env
@@ -612,15 +614,55 @@ class ClientConsistency(unittest.TestCase):
         self.assertTrue(self.cli("inspect", "--doctor", store=out)["healthy"])
         self.assertEqual(self.cli("deref", ref, store=out)["blobs"][0]["text_utf8"], "first payload")
 
+    def test_only_one_exporter_can_publish_a_backup_at_a_given_destination(self):
+        # Separate source stores make a snapshot and blob file from different
+        # exporters easy to detect even when both files are valid individually.
+        sources = []
+        for i in range(4):
+            store = self.store.parent / f"source-{i}"
+            fixture = self.store.parent / f"fixture-{i}"
+            fixture.write_bytes(random.Random(i).randbytes(256 * 1024))
+            claim = self.cli("claim", "--kind", "blob", "--slot", SLOT, "--hint", "fixture",
+                             "--blob-file", fixture, store=store)["claim"]
+            sources.append((store, claim["blobs"][0]))
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            for i in range(4):
+                out = self.store.parent / f"backup-{i}"
+                if i % 2:
+                    out.mkdir(mode=0o700)
+                start = Barrier(len(sources), timeout=10)
+
+                def export(source):
+                    start.wait()
+                    return subprocess.run(
+                        [BIN, "--data-dir", source[0], "admin", "export", "--format", "backup", "--out", out, "--json"],
+                        env=self.env, input="", capture_output=True, text=True, timeout=10,
+                    )
+
+                results = list(pool.map(export, sources))
+                winners = [idx for idx, result in enumerate(results) if result.returncode == 0]
+                self.assertEqual(len(winners), 1)
+                for result in results:
+                    if result.returncode:
+                        self.assertIn("contains a store", result.stderr)
+                self.assertTrue(self.cli("inspect", "--doctor", store=out)["healthy"])
+                ref = sources[winners[0]][1]
+                self.assertEqual(len(self.cli("deref", ref, store=out)["blobs"]), 1)
+
     def test_invalid_transfer_or_backup_preserves_existing_data(self):
         self.cli("claim", "--kind", "blob", "--slot", "demo.log", "--hint", "demo", "--blob-data", "sample")
         exported = self.store.parent / "good.jsonl"
         self.cli("admin", "export", "--out", exported)
         backup = self.store.parent / "backup"
         self.cli("admin", "export", "--format", "backup", "--out", backup)
-        before = fingerprint(backup)
-        self.cli("admin", "export", "--format", "backup", "--out", backup, error="contains a store")
-        self.assertEqual(fingerprint(backup), before)
+        lock = backup / "norma.lock"
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+        for lockless in (False, True):
+            if lockless:
+                lock.unlink()  # A backup produced before destination reservation.
+            before = fingerprint(backup)
+            self.cli("admin", "export", "--format", "backup", "--out", backup, error="contains a store")
+            self.assertEqual(fingerprint(backup), before)
         self.assertEqual(self.cli("inspect", store=backup)["total_blobs"], 1)
         new_path = self.store.parent / "subset"
         self.cli("admin", "export", "--format", "backup", "--space", "default", "--out", new_path,
