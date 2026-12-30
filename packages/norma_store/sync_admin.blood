@@ -260,7 +260,7 @@ priv fn parse_jsonl_bundle(in_path: str, space: Option<str>) -> TransferBundle n
     TransferBundle { claims: move claims, blobs: move blobs }
 }
 
-priv fn verify_blobs_strict(s: Store, bundle: TransferBundle) needs { std.sys.Fs } fails { StoreError } {
+priv fn verify_transfer_blobs(s: Store, bundle: TransferBundle) needs { std.sys.Fs } fails { StoreError } {
     let by_id: Map<str, u64> = Map.new()
     for i in 0u64..bundle.blobs.len() {
         let pair = bundle.blobs[i]
@@ -293,8 +293,10 @@ priv fn check_transfer(s: Store, bundle: TransferBundle) needs { std.sys.Fs } fa
             fail StoreError.InvalidInput { field: "sync", reason: "missing referenced blob" }
         }
     }
+    // A content-addressed attachment cannot be redacted in place. Apply the
+    // same field checks as a direct reference in either redaction mode.
+    verify_transfer_blobs(s, bundle)?
     if s.cfg.redact_mode == .StrictReject {
-        verify_blobs_strict(s, bundle)?
         for c in bundle.claims { verify_claim_strict_cached(s.cache, c)? }
     }
 }
@@ -336,8 +338,7 @@ pub fn Store.merge_claims(mut s: Store, remote_claims: Vec<norma_core.Claim>) ->
             if claim_idx_of(s, rc.id) is .Some(_) { continue }
             if strict { verify_claim_strict_cached(s.cache, rc)? }
             for bid in claim_blob_ids(rc.payload, rc.blobs.view_of()) {
-                if !s.blobs.metas.contains_str(bid) { fail StoreError.NotFound { kind: "blob", id: bid.clone() } }
-                if strict { verify_stored_blob_field(s, rc.slot, bid)? }
+                verify_stored_blob_field(s, rc.slot, bid)?
             }
         }
         let appended: Result<u64, StoreError> = try {

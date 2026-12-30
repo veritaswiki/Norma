@@ -1519,6 +1519,45 @@ test "a missing secondary attachment cannot enter through a direct claim or merg
     }
 }
 
+test "attachment reuse validates the metadata that deduplication will retain" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let data = b"ordinary body".to_vec()
+        let bid = norma_core.compute_blob_id(data.view_of())
+        let hint = "Ab12Cd34"; hint.push("Ef56Gh78")
+        let meta = norma_core.BlobMeta {
+            blob_id: bid.clone(), kind: .Text, byte_len: data.len(), est_tokens: 3u32, hint: hint.clone(), created_ms: 1_000i64,
+        }
+        let first = JsonlBlobRecord { _norma_blob: true, meta: meta, data_b64: std.enc.base64_str(data.view_of(), .Standard) }
+        let second = first.clone()
+        second.meta.hint = "build"
+        let clean = {
+            let peer = Store.open("/clean", StoreConfig {})?
+            defer Store.close(move peer)
+            peer.claim(ClaimRequest { slot: "api_key", payload: .Blob { blob_id: "", hint: "build" }, inline_blob: .Some((.Text, data.clone())) })?.claim
+        }
+        let line = std.json.encode(clean)
+        std.sys.Fs.write("/dups.jsonl", std.bytes.of_str("$line\n${std.json.encode(first)}\n${std.json.encode(second)}\n"))?
+        std.sys.Fs.write("/safe.jsonl", std.bytes.of_str("$line\n${std.json.encode(second)}\n"))?
+        for strict in [false, true] {
+            let dir = "/reuse-$strict"
+            let mode: norma_core.RedactMode = if strict { .StrictReject } else { .Redact }
+            let s = Store.open(dir, StoreConfig { redact_mode: mode })?
+            defer Store.close(move s)
+            for how in [ImportMode.VerifyOnly, ImportMode.DryRun, ImportMode.Apply] {
+                assert (try s.import_jsonl("/dups.jsonl", how)) is .Err(StoreError.SecretRejected { .. })
+            }
+            assert !(std.sys.Fs.exists("$dir/norma.blobs")?)
+            let _ = s.put_blob(PutBlobRequest { hint: hint.clone(), data: data.clone() })?
+            let req = ClaimRequest { slot: "api_key", payload: .Blob { blob_id: "", hint: "build" }, inline_blob: .Some((.Text, data.clone())) }
+            assert (try s.claim(req)) is .Err(StoreError.SecretRejected { .. })
+            assert (try s.merge_claims([clean.clone()])) is .Err(StoreError.SecretRejected { .. })
+            assert (try s.import_jsonl("/safe.jsonl", .VerifyOnly)) is .Err(StoreError.SecretRejected { .. })
+            assert (try s.sync_from_jsonl("/safe.jsonl")) is .Err(StoreError.SecretRejected { .. })
+            assert s.head_seq() == 0u64
+        }
+    }
+}
+
 test "slot checks cover inline blobs, stored references and strict transfer before append" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let prefix = "Ab12Cd34"; let value = "${prefix}Ef56Gh78"
