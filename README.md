@@ -58,7 +58,7 @@ Norma v2 is implemented in **Blood 0.0.26**, organized into **5 packages** with 
 - The index supports incremental updates and historical replay. Readers can share a private store with a writer. Offline sync checks referenced blobs before appending.
 - Four local MCP tools write, project, dereference and inspect claims. Inline blobs pass through redaction before the store generates previews.
 
-Earlier main CI runs ([52690429267](https://github.com/veritaswiki/Norma/actions/runs/52690429267) and [52696822752](https://github.com/veritaswiki/Norma/actions/runs/52696822752)) stopped at a missing `bitmap` dependency receipt. The build now verifies the compiler and fetches locked dependencies before frozen checks. The current candidate incorporates `main` (`a0d02d4`) and post-review fixes and is pending a fresh independent review; native macOS builds are still unverified. The results below are local synthetic tests. Historical Rust scores are listed separately.
+Earlier main CI runs ([52690429267](https://github.com/veritaswiki/Norma/actions/runs/52690429267) and [52696822752](https://github.com/veritaswiki/Norma/actions/runs/52696822752)) stopped at a missing `bitmap` dependency receipt. The build now verifies the compiler and fetches locked dependencies before frozen checks. On December 30, 2026, candidate commit `bc47bda` (incorporating `main` `a0d02d4` and post-review fixes) passed local Linux L3 verification (`31/31`, with perf and offline-sync) and hosted macOS `26.6.2` (`Darwin arm64`) dual native build, packaging, Codex 4-tool, and client-suite checks; a fresh independent review, human approval, GitHub Actions CI, a second Linux release host rebuild, Developer ID signing and Apple notarization, merge, and release are still pending. The results below use synthetic data on `bc47bda` unless marked historical. Historical Rust scores are listed separately.
 
 **Choose the matching client.** The download below is the published 0.4.4 preview with seven tools and NMG1 storage. The CLI, four-tool MCP and evaluation examples use the 2.0.0 source tree. Start with a new directory and follow the [compatibility notes](docs/source-preview.md#compatibility-limits) for an existing store.
 
@@ -80,18 +80,19 @@ blood build --frozen --release norma_eval.main -o target/release/norma-eval
 ./target/release/norma-eval --crash-sweep --json
 ```
 
-These local checks use a Linux release build with Blood `0.0.26` and synthetic data. See the [verification record](docs/development-plan.zh-CN.md) for conditions and outstanding work.
+The Linux `l0`–`l3` checks below were run on `bc47bda` (2026-12-30) with Blood `0.0.26` and synthetic data (`31/31` with `--include-perf --include-offline-sync`); hosted macOS verification covered native builds and client/preview flows rather than full L3. See the [verification record](docs/development-plan.zh-CN.md) for scope differences, conditions and outstanding work.
 
 | Check | Result |
 | --- | --- |
 | CLI and stdio MCP processes | 39 tests covering concurrent updates, compaction-safe reads, logical-history idempotency vs store replacement, structured MCP bounds, anchor/lease deltas, arbitration, read-only access, restarts, legacy rejection, paged reads and offline sync |
-| Client protocol | 17 AMB adapter tests passed (incl. full Fact/Blob hydration and fast-fail errors). Live Codex 4-tool check with restart was recorded on the earlier combined candidate |
+| Client protocol | 17 AMB adapter tests passed (incl. full Fact/Blob hydration and fast-fail errors). On `bc47bda`, isolated Codex 4-tool preview checks (registration, all 4 tools, restart readback, rollback and uninstall) passed on Linux and hosted macOS |
 | Memory value | 12/12 each for exact, anchor, paraphrase and translated queries. 6/6 hard checks |
 | [Domain retrieval](docs/domain-recall.md) | 48/48 first and visible. 0/16 false matches on negative queries. Fixed 256-token budget |
 | [State replay](docs/domain-recall.md) | 360/360 decisions in both projection modes. No ranking or context changes after restart. Separate phrasing controls scored 38/40 first and 40/40 in the top five |
 | Truth-Decay and CRDT | Zero stale hits after 500 updates. All 20 forks and merges passed |
 | G01–G25 and simulated power loss | 25/25 gates passed. 21 I/O edges, 688 recovery checks, and expanded same-handle `FaultFs` matrix |
-| [Local Linux candidate](docs/source-preview.md#test-a-local-linux-candidate) | Clean rebuilds on the same toolchain. Binary and dependency inventory checked across `.pyz` and `.mcpb` |
+| [Local Linux candidate](docs/source-preview.md#test-a-local-linux-candidate) | On `bc47bda` (same Linux host), fresh-compiler/cache clean rebuilds produced 5 byte-identical files (binary, `.pyz`, `.mcpb` and checksums; second release host pending). Restart probe (`50` stores, `8,750` response pairs, `0` diffs) and 4-client load (`45` cases, `45,000` requests, `0` timeouts/drops) passed |
+| Hosted macOS Apple Silicon | On `bc47bda` (2026-12-30, macOS `26.6.2` `Darwin arm64`, Blood `0.0.26`): two clean native builds produced byte-identical preview archives; checksum, `codesign --verify --strict` and arm64 UUID passed; `41` client+UUID and `17` AMB tests passed (`0` skipped, exit `0`); isolated Codex CLI `0.180.0` install, duplicate-registration guard, 4 tools, restart readback, rollback, unregister and data-preserving uninstall passed. Full macOS L3 and Apple notarization not run |
 
 ### Historical v0.4.3 Strict Fair Benchmarks (Rust baseline vs BM25)
 
