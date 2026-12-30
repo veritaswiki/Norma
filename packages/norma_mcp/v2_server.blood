@@ -12,6 +12,14 @@ priv const MAX_IDEMP_CACHE_ENTRIES: u64 = 4_096u64
 priv const MAX_WIRE_CACHE_ENTRIES: u64 = 256u64
 priv const WIRE_CACHE_TTL_MS: i64 = 500i64
 priv const MAX_LEASE_SECONDS: u64 = 31_536_000_000u64
+priv const I64_MIN_VAL: i64 = -9_223_372_036_854_775_807i64 - 1i64
+priv const I64_MAX_VAL: i64 = 9_223_372_036_854_775_807i64
+
+priv fn add_sat_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > I64_MAX_VAL - b { I64_MAX_VAL }
+    else if b < 0i64 && a < I64_MIN_VAL - b { I64_MIN_VAL }
+    else { a + b }
+}
 
 @derive(Eq, Show)
 pub struct McpConfig {
@@ -205,7 +213,11 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     let trust = match args.trust { .Some(raw) => core_ok(move (try norma_core.parse_trust(raw)))?, .None => norma_core.Trust.Verified }
     let blobs: Vec<str> = []
     let inline_blob: Option<(norma_core.BlobKind, Vec<u8>)> = .None
-    let payload: norma_core.Payload = match std.text.ascii_lower_str(std.text.trim(args.kind)) {
+    let kind_l = std.text.ascii_lower_str(std.text.trim(args.kind))
+    if (kind_l == "fact" || kind_l == "rule" || kind_l == "procedure" || kind_l == "retract") && args.blob_data.is_some() {
+        fail ToolFail.Tool { msg: "invalid blob_data: requires kind=\"blob\"" }
+    }
+    let payload: norma_core.Payload = match kind_l {
         "fact" => {
             let (val_str, inferred_vt) = match args.value {
                 .Some(.Str { value }) => (value.clone(), norma_core.ValueType.Text)
@@ -257,6 +269,9 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     }
 
     let anchors: Vec<norma_core.Anchor> = []
+    if args.region_start is .Some(rs) && std.text.trim_view(rs).is_empty() {
+        fail ToolFail.Tool { msg: "invalid region_start: must not be empty" }
+    }
     let rs_opt = opt_str_or(args.region_start)
     if args.region_end.is_some() && rs_opt.is_empty() { fail ToolFail.Tool { msg: "invalid region_end: requires region_start" } }
     if args.anchor_digest.is_some() && opt_str_or(args.anchor_file).is_empty() { fail ToolFail.Tool { msg: "invalid anchor_digest: requires anchor_file" } }
@@ -290,7 +305,7 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     }
     if args.lease_seconds is .Some(secs) {
         if secs > MAX_LEASE_SECONDS { fail ToolFail.Tool { msg: "invalid lease_seconds: exceeds maximum" } }
-        anchors.push(.LeaseUntilMs { unix_ms: (std.time.wall_ns() / 1_000_000i64) + (secs * 1000u64).to_i64() })
+        anchors.push(.LeaseUntilMs { unix_ms: add_sat_i64(std.time.wall_ns() / 1_000_000i64, (secs * 1000u64).to_i64()) })
     }
 
     let resp = s.store.claim(norma_store.ClaimRequest {
@@ -356,7 +371,7 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
         let raw = tool_result_raw(json_text, false)
         if can_cache && !wkey.is_empty() {
             if s.wire_cache.len() >= MAX_WIRE_CACHE_ENTRIES { s.wire_cache = Map.new() }
-            let ttl_expiry = now_ms + WIRE_CACHE_TTL_MS
+            let ttl_expiry = add_sat_i64(now_ms, WIRE_CACHE_TTL_MS)
             let expires = if lease_expiry < ttl_expiry { lease_expiry } else { ttl_expiry }
             s.wire_cache.insert(wkey, WireCacheEntry { head_seq: cur_head, created_ms: now_ms, expires_ms: expires, outcome_raw: raw.clone() })
         }

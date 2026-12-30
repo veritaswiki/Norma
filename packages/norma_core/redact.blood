@@ -15,6 +15,39 @@ priv fn eq_ci(bs: [u8], lo: u64, hi: u64, pat: [u8]) -> bool {
     true
 }
 priv fn starts_ci(bs: [u8], at: u64, pat: [u8]) -> bool { at + pat.len() <= bs.len() && eq_ci(bs, at, at + pat.len(), pat) }
+priv fn is_redacted_tag_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '+' || b == '-' }
+priv fn is_redacted_tag_at(bs: [u8], pos: u64) -> Option<u64> {
+    if !starts_ci(bs, pos, b"[redacted:") { return .None }
+    let p = pos + 10u64
+    let tag_start = p
+    while p < bs.len() && is_redacted_tag_char(bs[p]) { p += 1u64 }
+    if p == tag_start || p >= bs.len() || bs[p] != ']' { return .None }
+    .Some(p + 1u64)
+}
+priv fn is_full_redacted_placeholder(bs: [u8], lo: u64, hi: u64) -> bool {
+    is_redacted_tag_at(bs, lo) == .Some(hi)
+}
+priv fn is_redacted_tag_seq(bs: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    let p = lo
+    while p < hi {
+        let .Some(next_p) = is_redacted_tag_at(bs, p) else { return false }
+        if next_p > hi { return false }
+        p = next_p
+        if p < hi && bs[p] == ':' {
+            p += 1u64
+            if p >= hi { return false }
+        }
+    }
+    true
+}
+priv fn is_kv_val_stop(b: u8) -> bool {
+    b == '"' || b == '\'' || b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        || b == ',' || b == ';' || b == ')' || b == ']' || b == '}'
+}
+priv fn is_slot_lead_delim(b: u8) -> bool {
+    b == '=' || b == ':' || b == ',' || b == ';' || b == ')' || b == ']' || b == '}'
+}
 priv fn is_hex(bs: [u8], lo: u64, hi: u64) -> bool {
     if hi <= lo { return false }
     for i in lo..hi { if !std.text.is_ascii_hexdigit(bs[i]) { return false } }
@@ -66,7 +99,7 @@ priv fn is_semver(bs: [u8], lo: u64, hi: u64) -> bool {
 
 priv fn is_benign_tech(bs: [u8], lo: u64, hi: u64) -> bool {
     let len = hi - lo
-    if len == 0u64 || starts_ci(bs, lo, b"[redacted:") || is_uuid(bs, lo, hi) || is_semver(bs, lo, hi) { return true }
+    if len == 0u64 || is_full_redacted_placeholder(bs, lo, hi) || is_uuid(bs, lo, hi) || is_semver(bs, lo, hi) { return true }
     if len >= 16u64 && is_hex(bs, lo, hi) { return true }
     if (starts_ci(bs, lo, b"b3:") || starts_ci(bs, lo, b"c3:")) && lo + 3u64 < hi && is_hex(bs, lo + 3u64, hi) { return true }
     if starts_ci(bs, lo, b"0x") && lo + 2u64 < hi && is_hex(bs, lo + 2u64, hi) { return true }
@@ -169,7 +202,7 @@ priv fn is_redactable_email_bytes(bs: [u8], lo: u64, hi: u64) -> bool {
 }
 
 priv fn prefilter_bytes(bs: [u8]) -> bool {
-    if bs.len() < 7u64 { return false }
+    if bs.len() < 5u64 { return false }
     let tok_run: u64 = 0u64; let dig_run: u64 = 0u64
     for i in 0u64..bs.len() {
         let b = bs[i]
@@ -317,7 +350,7 @@ priv fn is_placeholder_word(bs: [u8], lo: u64, hi: u64) -> bool {
 }
 
 priv fn is_placeholder(bs: [u8], lo: u64, hi: u64) -> bool {
-    starts_ci(bs, lo, b"[redacted:") || is_benign_tech(bs, lo, hi) || is_placeholder_word(bs, lo, hi)
+    is_full_redacted_placeholder(bs, lo, hi) || is_benign_tech(bs, lo, hi) || is_placeholder_word(bs, lo, hi)
 }
 
 priv fn is_digits(bs: [u8], lo: u64, hi: u64) -> bool {
@@ -423,8 +456,8 @@ priv fn is_plain_http_url(bs: [u8], lo: u64, hi: u64) -> bool {
 
 priv fn is_secret_kv_placeholder(bs: [u8], lo: u64, hi: u64) -> bool {
     let len = hi - lo
-    if len == 0u64 || starts_ci(bs, lo, b"[redacted:") || is_placeholder_word(bs, lo, hi)
-        || is_uuid(bs, lo, hi) || is_semver(bs, lo, hi) { return true }
+    if len == 0u64 || is_full_redacted_placeholder(bs, lo, hi) || is_redacted_tag_seq(bs, lo, hi)
+        || is_placeholder_word(bs, lo, hi) || is_uuid(bs, lo, hi) || is_semver(bs, lo, hi) { return true }
     if bs[lo] == '$' || (bs[lo] == '<' && bs[hi - 1u64] == '>') || starts_ci(bs, lo, b"{{") { return true }
     if (starts_ci(bs, lo, b"b3:") || starts_ci(bs, lo, b"c3:")) && lo + 3u64 < hi && is_hex(bs, lo + 3u64, hi) { return true }
     if starts_ci(bs, lo, b"0x") && lo + 2u64 < hi && is_hex(bs, lo + 2u64, hi) { return true }
@@ -475,6 +508,7 @@ priv fn collect_spans(mut r: Redactor, text: str) -> Vec<SpanMatch> {
             if r.rules[idx].matcher is .Some(m) {
                 let kind = r.rules[idx].kind
                 let prio = r.rules[idx].priority
+                let uni = r.rules[idx].unicode
                 let rid = r.rules[idx].rule_id.clone()
                 let pos: u64 = 0u64
                 while pos < bs.len() {
@@ -482,19 +516,37 @@ priv fn collect_spans(mut r: Redactor, text: str) -> Vec<SpanMatch> {
                     let .Some(whole) = caps.get(0u64) else { break }
                     let next_pos = if whole.hi > pos { whole.hi } else { pos + 1u64 }
                     let target = match kind { .Capture1 | .StandaloneAuth | .SecretKv => match caps.get(1u64) { .Some(g) => g, .None => whole }, _ => whole }
+                    let target_lo = target.lo
+                    let target_hi = target.hi
+                    if kind == .SecretKv && !uni && target_hi < bs.len() && bs[target_hi] == ']' {
+                        let p = target_lo
+                        while p < bs.len() {
+                            if is_redacted_tag_at(bs, p) is .Some(next_p) {
+                                p = next_p
+                            } else if is_kv_val_stop(bs[p]) {
+                                break
+                            } else {
+                                p += 1u64
+                            }
+                        }
+                        if p > target_hi {
+                            target_hi = p
+                            if p > next_pos { next_pos = p }
+                        }
+                    }
                     let ok = match kind {
                         .Direct => true
-                        .TrailingBoundary => target.hi >= bs.len() || !is_tok_char(bs[target.hi])
-                        .Capture1 => !starts_ci(bs, target.lo, b"[redacted:")
-                        .StandaloneAuth => !is_placeholder(bs, target.lo, target.hi) && (has_secret_mix(bs, target.lo, target.hi) || shannon_entropy_bytes(bs, target.lo, target.hi) >= 3.5f64)
-                        .SecretKv => !is_secret_kv_placeholder(bs, target.lo, target.hi)
-                        .CnId => is_valid_cn_id_bytes(bs, target.lo, target.hi)
-                        .PaymentCard => is_valid_luhn_bytes(bs, target.lo, target.hi)
-                        .UsSsn => is_valid_us_ssn_bytes(bs, target.lo, target.hi)
-                        .Email => is_redactable_email_bytes(bs, target.lo, target.hi)
+                        .TrailingBoundary => target_hi >= bs.len() || !is_tok_char(bs[target_hi])
+                        .Capture1 => !is_full_redacted_placeholder(bs, target_lo, target_hi)
+                        .StandaloneAuth => !is_placeholder(bs, target_lo, target_hi) && (has_secret_mix(bs, target_lo, target_hi) || shannon_entropy_bytes(bs, target_lo, target_hi) >= 3.5f64)
+                        .SecretKv => !is_secret_kv_placeholder(bs, target_lo, target_hi)
+                        .CnId => is_valid_cn_id_bytes(bs, target_lo, target_hi)
+                        .PaymentCard => is_valid_luhn_bytes(bs, target_lo, target_hi)
+                        .UsSsn => is_valid_us_ssn_bytes(bs, target_lo, target_hi)
+                        .Email => is_redactable_email_bytes(bs, target_lo, target_hi)
                     }
-                    if ok && target.hi > target.lo {
-                        spans.push(SpanMatch { lo: target.lo, hi: target.hi, priority: prio, rule_id: rid.clone() })
+                    if ok && target_hi > target_lo {
+                        spans.push(SpanMatch { lo: target_lo, hi: target_hi, priority: prio, rule_id: rid.clone() })
                     }
                     pos = next_pos
                 }
@@ -503,6 +555,7 @@ priv fn collect_spans(mut r: Redactor, text: str) -> Vec<SpanMatch> {
     }
     let i: u64 = 0u64
     while i < bs.len() {
+        if is_redacted_tag_at(bs, i) is .Some(tag_end) { i = tag_end; continue }
         if !is_ent_char(bs[i]) { i += 1u64; continue }
         let lo = i
         while i < bs.len() && is_ent_char(bs[i]) { i += 1u64 }
@@ -512,8 +565,7 @@ priv fn collect_spans(mut r: Redactor, text: str) -> Vec<SpanMatch> {
             if eq_end >= bs.len() || !is_ent_char(bs[eq_end]) { i = eq_end }
         }
         let hi = i
-        if hi - lo >= 24u64 && !(lo > 0u64 && bs[lo - 1u64] == '[' && starts_ci(bs, lo, b"redacted:"))
-            && !is_benign_tech(bs, lo, hi) && has_secret_mix(bs, lo, hi) && shannon_entropy_bytes(bs, lo, hi) >= 3.8f64
+        if hi - lo >= 24u64 && !is_benign_tech(bs, lo, hi) && has_secret_mix(bs, lo, hi) && shannon_entropy_bytes(bs, lo, hi) >= 3.8f64
         {
             spans.push(SpanMatch { lo: lo, hi: hi, priority: 40u8, rule_id: "HIGH_ENTROPY" })
         }
@@ -612,8 +664,20 @@ priv fn redact_slot_token(mut r: Redactor, slot: str, text: str, mode: RedactMod
     let tok = strip_slot_quotes(clean)
     if tok.len() < 6u64 { return clean }
     let tok_bs = std.bytes.of_str(tok)
-    if starts_ci(tok_bs, 0u64, b"[redacted:") || has_ascii_ws(tok_bs) { return clean }
-    let (_, kv_hits) = r.redact_text("${slot_tr.to_owned()}=$tok", mode)?
+    if has_ascii_ws(tok_bs) { return clean }
+    let off: u64 = 0u64
+    while off < tok_bs.len() {
+        if is_redacted_tag_at(tok_bs, off) is .Some(next_off) {
+            off = next_off
+        } else if is_slot_lead_delim(tok_bs[off]) {
+            off += 1u64
+        } else {
+            break
+        }
+    }
+    if tok_bs.len() - off < 6u64 { return clean }
+    let rem = if off == 0u64 { tok } else { tok[off..tok.len()].clone() }
+    let (_, kv_hits) = r.redact_text("${slot_tr.to_owned()}=$rem", mode)?
     if kv_hits.is_empty() { return clean }
     for h in kv_hits {
         let prev = match acc.get_view_str(h.rule_id) { .Some(v) => v, .None => 0u64 }

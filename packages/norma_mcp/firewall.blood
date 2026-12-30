@@ -9,7 +9,7 @@ pub const ERR_SECRET_REJECTED: i32 = -32022i32
 priv struct IngressReject { rule_id: str }
 
 priv fn redact_or_mask(mut redactor: norma_core.Redactor, text: str) -> str {
-    if text.len() < 7u64 { return text.clone() }
+    if text.len() < 5u64 { return text.clone() }
     match try redactor.redact_text(text, .Redact) { .Ok((clean, _)) => clean, .Err(_) => "[REDACTED]" }
 }
 
@@ -73,7 +73,7 @@ priv fn check_ingress_value(mut redactor: norma_core.Redactor, val: std.json.Val
 }
 
 priv fn redact_in_place_hit(mut redactor: norma_core.Redactor, mut text: str) -> bool {
-    if text.len() < 7u64 { return false }
+    if text.len() < 5u64 { return false }
     match try redactor.redact_text(text, .Redact) {
         .Ok((clean, hits)) => if !hits.is_empty() { text = clean; true } else { false }
         .Err(_) => { text = "[REDACTED]"; true }
@@ -81,7 +81,7 @@ priv fn redact_in_place_hit(mut redactor: norma_core.Redactor, mut text: str) ->
 }
 
 priv fn scrub_slot_cached(mut r: norma_core.Redactor, mut slot: str, mut clean_slots: Set<str>) -> bool {
-    if slot.len() < 7u64 { return false }
+    if slot.len() < 5u64 { return false }
     if clean_slots.contains_str(slot) { return false }
     let hit = redact_in_place_hit(mut r, mut slot)
     if !hit {
@@ -139,7 +139,7 @@ priv fn scrub_claim_cached(mut r: norma_core.Redactor, mut c: norma_core.Claim, 
     let hm = hs1 || hs2 || hs3 || hs4 || hc || hb
     for i in 0u64..c.anchors.len() { if scrub_anchor_hit(mut r, mut c.anchors[i]) { hm = true } }
     let comb = norma_core.format_claim_line(c)
-    let comb_rule: Option<str> = if comb.len() >= 7u64 {
+    let comb_rule: Option<str> = if comb.len() >= 5u64 {
         match try r.redact_text(comb, .Redact) { .Ok((_, hits)) => if !hits.is_empty() { .Some("[REDACTED:${hits[0].rule_id}]") } else { .None }, .Err(_) => .Some("[REDACTED]") }
     } else { .None }
     if comb_rule is .Some(tag) { c.payload = mask_payload_with_tag(c.payload, tag) }
@@ -576,13 +576,12 @@ priv fn encode_claim_mcp(resp: norma_store.ClaimResponse, max_bytes: u64) -> str
         write_claim_resp_json(c2, resp.status, resp.merged, sup.clone(), resp.conflict_id.clone(), rhits.clone(), true)
     }) is .Some((_, enc)) { return move enc }
     c.evidence = ""
-    let payload_trimmed = false
     if std.json.encode(c.payload).len() > 512u64 {
-        payload_trimmed = true
+        let c_try = c.clone()
         let ctx = ClaimRenderCtx.ClaimResp {
             status: resp.status, merged: resp.merged, sup: sup.clone(), conflict_id: resp.conflict_id.clone(), rhits: rhits.clone(),
         }
-        if fit_claim_payload(mut c, max_bytes, ctx) is .Some(enc) { return move enc }
+        if fit_claim_payload(mut c_try, max_bytes, ctx) is .Some(enc) { return move enc }
     }
     while !c.causes.is_empty() {
         pop_tail(mut c.causes)
@@ -604,14 +603,12 @@ priv fn encode_claim_mcp(resp: norma_store.ClaimResponse, max_bytes: u64) -> str
         let enc = write_claim_resp_json(c, resp.status, resp.merged, sup, resp.conflict_id, rhits, true)
         if enc.len() <= max_bytes { return move enc }
     }
-    if !payload_trimmed {
-        let ctx_empty = ClaimRenderCtx.ClaimResp {
-            status: resp.status, merged: resp.merged, sup: [], conflict_id: resp.conflict_id.clone(), rhits: [],
-        }
-        if fit_claim_payload(mut c, max_bytes, ctx_empty) is .Some(enc) { return move enc }
-        let enc = write_claim_resp_json(c, resp.status, resp.merged, [], resp.conflict_id, [], true)
-        if enc.len() <= max_bytes { return move enc }
+    let ctx_empty = ClaimRenderCtx.ClaimResp {
+        status: resp.status, merged: resp.merged, sup: [], conflict_id: resp.conflict_id.clone(), rhits: [],
     }
+    if fit_claim_payload(mut c, max_bytes, ctx_empty) is .Some(enc) { return move enc }
+    let enc = write_claim_resp_json(c, resp.status, resp.merged, [], resp.conflict_id, [], true)
+    if enc.len() <= max_bytes { return move enc }
     write_minimal_claim_resp_json(resp, max_bytes)
 }
 

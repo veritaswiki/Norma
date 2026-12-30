@@ -1206,3 +1206,210 @@ test "compaction preserves idemp_cache while replacement, rollback, and divergen
         assert mcp_head_seq(mut sess, "rep")? == 5u64
     }
 }
+
+test "NEW-P2-3 & NEW-P3-9: MCP rejects blob_data on non-blob kinds and empty region_start with zero writes, and saturates wire TTL" {
+    assert add_sat_i64(I64_MAX_VAL - 10i64, WIRE_CACHE_TTL_MS) == I64_MAX_VAL
+    assert add_sat_i64(I64_MIN_VAL + 10i64, -500i64) == I64_MIN_VAL
+    assert add_sat_i64(1_000i64, WIRE_CACHE_TTL_MS) == 1_500i64
+
+    let spy = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { std.sys.MemFs, norma_store.MutationCountFs(spy), std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/ws-p23")?
+        std.sys.Fs.write("/ws-p23/cfg.toml", std.bytes.of_str("# hdr\nMAX_CONN = 64\n"))?
+
+        let store = norma_store.Store.open("/mcp-p23", norma_store.StoreConfig { lazy_lock: true })?
+        let sess = McpSession.new(move store, McpConfig { workspace_dir: .Some("/ws-p23") })
+        defer McpSession.close(move sess)
+
+        spy.with_mutex { mut n => n = 0u64 }
+
+        // Non-blob kinds (default, fact, rule, procedure, retract) with blob_data fail with zero writes
+        let bad_cases: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.def\",\"value\":\"v\",\"blob_data\":\"lost\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.fact\",\"kind\":\"fact\",\"value\":\"v\",\"blob_data\":\"lost\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.rule\",\"kind\":\"rule\",\"rule\":\"r\",\"blob_data\":\"lost\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.proc\",\"kind\":\"procedure\",\"triggers\":[\"t\"],\"steps\":[\"s\"],\"expect\":\"e\",\"blob_data\":\"lost\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.ret\",\"kind\":\"retract\",\"reason\":\"done\",\"blob_data\":\"lost\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.pad\",\"kind\":\" FACT \",\"value\":\"v\",\"blob_data\":\"lost\"}}}",
+        ]
+        for req in bad_cases {
+            let .Some(rb) = sess.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
+            let msg = assert_tool_is_error(assert_valid_json(rb)?)
+            assert std.text.contains(msg, "invalid blob_data: requires kind=\"blob\"")
+        }
+
+        // anchor_file + empty / whitespace-only region_start fails without writing
+        let empty_rs = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.rs\",\"value\":\"64\",\"anchor_file\":\"cfg.toml\",\"region_start\":\"\"}}}"
+        let .Some(ers_b) = sess.handle_line_bytes(empty_rs) else { assert false; return }
+        let ers_msg = assert_tool_is_error(assert_valid_json(ers_b)?)
+        assert std.text.contains(ers_msg, "invalid region_start: must not be empty")
+
+        let ws_rs = b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.rs2\",\"value\":\"64\",\"anchor_file\":\"cfg.toml\",\"region_start\":\"   \"}}}"
+        let .Some(wrs_b) = sess.handle_line_bytes(ws_rs) else { assert false; return }
+        let wrs_msg = assert_tool_is_error(assert_valid_json(wrs_b)?)
+        assert std.text.contains(wrs_msg, "invalid region_start: must not be empty")
+
+        // Verify zero writes and head_seq == 0 across all rejected requests
+        assert spy.with_mutex { n => n } == 0u64
+        assert mcp_head_seq(mut sess, "p23")? == 0u64
+
+        // kind="blob" with blob_data succeeds
+        let ok_blob = b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.blob\",\"kind\":\"blob\",\"blob_data\":\"inline payload\"}}}"
+        let .Some(ob_b) = sess.handle_line_bytes(ok_blob) else { assert false; return }
+        let ob_p = assert_tool_ok_payload(assert_valid_json(ob_b)?)?
+        let .Some(ob_c) = ob_p.get_view("claim") else { assert false; return }
+        let .Some(ob_blobs) = ob_c.get_view("blobs") else { assert false; return }
+        assert ob_blobs.len() == 1u64
+
+        // rule and retract value fallbacks still succeed
+        let ok_rule = b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.rfb\",\"kind\":\"rule\",\"value\":\"fallback rule text\"}}}"
+        let .Some(or_b) = sess.handle_line_bytes(ok_rule) else { assert false; return }
+        let or_p = assert_tool_ok_payload(assert_valid_json(or_b)?)?
+        assert std.text.contains(std.json.Value.encode(or_p), "fallback rule text")
+
+        let ok_ret = b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.rfb\",\"kind\":\"retract\",\"value\":\"fallback retract reason\"}}}"
+        let .Some(ort_b) = sess.handle_line_bytes(ok_ret) else { assert false; return }
+        let ort_p = assert_tool_ok_payload(assert_valid_json(ort_b)?)?
+        assert std.text.contains(std.json.Value.encode(ort_p), "fallback retract reason")
+
+        // Omitting region_start still creates FileDigest anchor normally
+        let ok_fd = b"{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.fd\",\"value\":\"64\",\"anchor_file\":\"cfg.toml\"}}}"
+        let .Some(fd_b) = sess.handle_line_bytes(ok_fd) else { assert false; return }
+        let fd_p = assert_tool_ok_payload(assert_valid_json(fd_b)?)?
+        let fd_enc = std.json.Value.encode(fd_p)
+        assert std.text.contains(fd_enc, "file_digest") && !std.text.contains(fd_enc, "region_digest")
+    }
+}
+
+test "NEW-P2-2 & NEW-P3-10: composite/prefix/delimiter redaction, short standalone emails, and encode_claim_mcp payload preservation" {
+    // 1. Standalone 5/6-byte emails redact in firewall egress while benign short tokens stay clean
+    let red = norma_core.Redactor.compiled()
+    assert scrub_egress_text(mut red, "a@b.co", 64u64) == "[REDACTED:EMAIL]"
+    assert scrub_egress_text(mut red, "a@b.c", 64u64) == "[REDACTED:EMAIL]"
+    assert scrub_egress_text(mut red, "8080", 64u64) == "8080"
+    assert scrub_egress_text(mut red, "prod", 64u64) == "prod"
+    assert scrub_egress_text(mut red, "a@example.com", 64u64) == "a@example.com"
+    let clean_slots: Set<str> = Set.new()
+    let short_slot = "a@b.co"
+    assert scrub_slot_cached(mut red, mut short_slot, mut clean_slots)
+    assert short_slot == "[REDACTED:EMAIL]"
+
+    // 2. Synthetic composite/prefix/delimiter secret tokens via MCP Redact and StrictReject
+    let sec_a = "Ab12Cd34"; sec_a.push("Ef56Gh78")
+    let sec_p = "MyP4ss"; sec_p.push("w0rd99")
+    let sec_hi = "Ab12Cd34Ef56"; sec_hi.push("Gh78Ij90Kl12Mn34")
+
+    let tok_pref = "[REDACTED:EMAIL]"; tok_pref.push(sec_a)
+    let tok_eq = "="; tok_eq.push(sec_a)
+    let tok_zero = "[redacted:0]"; tok_zero.push(sec_p)
+    let tok_inv = "reader@example.invalid:"; tok_inv.push(sec_a)
+    let tok_alice = "alice@acme.org:"; tok_alice.push(sec_p)
+    let inline_kv = "api_key=[REDACTED:0]"; inline_kv.push(sec_p)
+    let inline_ck = "Cookie: [REDACTED:0]session_id="; inline_ck.push(sec_p)
+    let inline_hi = "[REDACTED:0]"; inline_hi.push(sec_hi)
+
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // StrictReject session
+        let store_s = norma_store.Store.open("/mcp-p22-strict", norma_store.StoreConfig { redact_mode: .StrictReject })?
+        let sess_s = McpSession.new(move store_s, McpConfig { redact_mode: .StrictReject })
+        defer McpSession.close(move sess_s)
+
+        // Standalone short emails rejected on ingress
+        for short_em in ["a@b.co", "a@b.c"] {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"s\",\"slot\":\"contact.m\",\"value\":\"$short_em\"}}}"
+            let .Some(rb) = sess_s.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
+            assert_rpc_error_code(assert_valid_json(rb)?, -32022i64)
+        }
+        // Benign short tokens and example.com pass StrictReject
+        for benign_pair in [("svc.port", "8080"), ("svc.env", "prod"), ("docs.mail", "a@example.com")] {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"s\",\"slot\":\"${benign_pair.0}\",\"value\":\"${benign_pair.1}\"}}}"
+            let .Some(rb) = sess_s.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
+            let _ = assert_tool_ok_payload(assert_valid_json(rb)?)?
+        }
+        // Composite/prefix/delimiter bypass attempts in secret slots rejected with -32022
+        for bad_tok in [tok_pref.clone(), tok_eq.clone(), tok_zero.clone(), tok_inv.clone(), tok_alice.clone()] {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"s\",\"slot\":\"db_password\",\"value\":\"$bad_tok\"}}}"
+            let .Some(rb) = sess_s.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
+            assert_rpc_error_code(assert_valid_json(rb)?, -32022i64)
+        }
+        // Prefix bypass attempts in non-secret slot (KV, Cookie header, HIGH_ENTROPY) rejected with -32022
+        for bad_inline in [inline_kv.clone(), inline_ck.clone(), inline_hi.clone()] {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"s\",\"slot\":\"notes.log\",\"value\":\"$bad_inline\"}}}"
+            let .Some(rb) = sess_s.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
+            assert_rpc_error_code(assert_valid_json(rb)?, -32022i64)
+        }
+        // Pure redacted placeholders pass StrictReject cleanly (idempotent!)
+        for pure_tag in ["[REDACTED:GENERIC_SECRET_KV]", "[REDACTED:EMAIL]:[REDACTED:GENERIC_SECRET_KV]"] {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"s\",\"slot\":\"db_password\",\"value\":\"$pure_tag\"}}}"
+            let .Some(rb) = sess_s.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
+            let p = assert_tool_ok_payload(assert_valid_json(rb)?)?
+            let enc = std.json.Value.encode(p)
+            assert std.text.contains(enc, pure_tag)
+        }
+
+        // Redact session: redacts cleanly without leaking and remains idempotent
+        let store_r = norma_store.Store.open("/mcp-p22-redact", norma_store.StoreConfig { redact_mode: .Redact })?
+        let sess_r = McpSession.new(move store_r, McpConfig { redact_mode: .Redact })
+        defer McpSession.close(move sess_r)
+
+        let em_req = b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"r\",\"slot\":\"contact.short\",\"value\":\"a@b.co\"}}}"
+        let .Some(em_b) = sess_r.handle_line_bytes(em_req) else { assert false; return }
+        let em_s = std.text.from_utf8_slice(em_b)?
+        assert !std.text.contains(em_s, "a@b.co") && std.text.contains(em_s, "[REDACTED:EMAIL]")
+
+        let idx: u64 = 0u64
+        for bad_tok in [tok_pref, tok_eq, tok_zero, tok_inv, tok_alice] {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"r\",\"slot\":\"db_password\",\"value\":\"$bad_tok\"}}}"
+            let .Some(rb) = sess_r.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
+            let p = assert_tool_ok_payload(assert_valid_json(rb)?)?
+            let ps = std.json.Value.encode(p)
+            assert !std.text.contains(ps, sec_a) && !std.text.contains(ps, sec_p)
+            assert std.text.contains(ps, "[REDACTED:GENERIC_SECRET_KV]")
+            // Second pass on the redacted output yields 0 redact_hits and unchanged value
+            let req2 = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"r\",\"slot\":\"db_password\",\"value\":\"[REDACTED:GENERIC_SECRET_KV]\"}}}"
+            let .Some(rb2) = sess_r.handle_line_bytes(std.bytes.of_str(req2)) else { assert false; return }
+            let p2 = assert_tool_ok_payload(assert_valid_json(rb2)?)?
+            let .Some(rh2) = p2.get_view("redact_hits") else { assert false; return }
+            assert rh2.len() == 0u64
+            idx += 1u64
+        }
+        assert idx == 5u64
+        for bad_inline in [inline_kv, inline_ck, inline_hi] {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"r\",\"slot\":\"notes.log\",\"value\":\"$bad_inline\"}}}"
+            let .Some(rb) = sess_r.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
+            let p = assert_tool_ok_payload(assert_valid_json(rb)?)?
+            let ps = std.json.Value.encode(p)
+            assert !std.text.contains(ps, sec_p) && !std.text.contains(ps, sec_hi)
+        }
+    }
+
+    // 3. encode_claim_mcp with ~600B payload + >16 KiB causes preserves full payload while trimming causes
+    let payload_600 = std.text.repeat("payload600", 60u64)
+    assert payload_600.len() == 600u64
+    let many_causes: Vec<str> = []
+    for i in 0u64..260u64 {
+        many_causes.push("c3:000000000000000000000000000000000000000000000000000000000000$i")
+    }
+    let c_big_causes = norma_core.Claim {
+        id: "c3:11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff", seq: 42u64, space: "cap",
+        scope: norma_core.Scope.global(), slot: "svc.cfg",
+        payload: .Fact { value: payload_600.clone(), value_type: .Text, cardinality: .Single },
+        payload_hash: "b3:00112233445566778899aabbccddeeff", trust: .Verified, session: "s1",
+        evidence: "", causes: move many_causes, anchors: [], blobs: [], created_ms: 100i64,
+    }
+    let cr_big_causes = norma_store.ClaimResponse {
+        claim: move c_big_causes, status: .Active, merged: false, superseded_ids: [],
+        conflict_id: .None, redact_hits: [],
+    }
+    assert std.json.encode(cr_big_causes).len() > MAX_STANDARD_EGRESS_BYTES
+    let enc = encode_claim_mcp(cr_big_causes, MAX_STANDARD_EGRESS_BYTES)
+    assert enc.len() <= MAX_STANDARD_EGRESS_BYTES
+    let v = std.json.Value.parse(enc)?
+    assert v.get_view("truncated") == .Some(.Bool { value: true })
+    let .Some(vc) = v.get_view("claim") else { assert false; return }
+    let .Some(vp) = vc.get_view("payload") else { assert false; return }
+    assert std.text.contains(std.json.Value.encode(vp), payload_600)
+    let .Some(vcauses) = vc.get_view("causes") else { assert false; return }
+    assert vcauses.len() < 260u64 && vcauses.len() > 0u64
+}
