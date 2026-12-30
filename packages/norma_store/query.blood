@@ -486,16 +486,37 @@ priv fn strip_handle(raw: str) -> str {
 
 priv fn find_claim_o1(s: Store, id: str, space: Option<str>) -> Option<u64> {
     if claim_idx_of(s, id) is .Some(iv) { return if space is .Some(sp) && s.claims[iv].space != sp { .None } else { .Some(iv) } }
+    // Short handles are hints. Resolve only a single visible match, regardless
+    // of ingestion order or the order in which peers were merged.
+    let found: Option<u64> = .None
     if claim_id_prefix_u32(id) is .Some(p32) {
-        if s.short_id_first.get_view(p32) is .Some(i0) && std.text.starts_with(s.claims[i0].id, id) && !(space is .Some(sp) && s.claims[i0].space != sp) { return .Some(i0) }
-        if s.short_id_dups.get_view(p32) is .Some(idxs) { for i in idxs { if std.text.starts_with(s.claims[i].id, id) && !(space is .Some(sp) && s.claims[i].space != sp) { return .Some(i) } } }
-    } else if id.len() >= 4u64 { for i in 0u64..s.claims.len() { if std.text.starts_with(s.claims[i].id, id) && !(space is .Some(sp) && s.claims[i].space != sp) { return .Some(i) } } }
-    .None
+        if s.short_id_first.get_view(p32) is .Some(i0) && std.text.starts_with(s.claims[i0].id, id) && !(space is .Some(sp) && s.claims[i0].space != sp) { found = .Some(i0) }
+        if s.short_id_dups.get_view(p32) is .Some(idxs) {
+            for i in idxs {
+                if !std.text.starts_with(s.claims[i].id, id) || (space is .Some(sp) && s.claims[i].space != sp) { continue }
+                if found.is_some() { return .None }
+                found = .Some(i)
+            }
+        }
+    } else if id.len() >= 4u64 {
+        for i in 0u64..s.claims.len() {
+            if !std.text.starts_with(s.claims[i].id, id) || (space is .Some(sp) && s.claims[i].space != sp) { continue }
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
 }
 
 priv fn resolve_blob_id(cat: BlobCatalog, id: str) -> Option<str> {
     if cat.metas.contains_str(id) { return .Some(id.clone()) }; if id.len() < 6u64 { return .None }
-    let found: Option<str> = .None; cat.metas.for_each { k, _v => if found.is_none() && std.text.starts_with(k, id) { found = .Some(k.clone()) } }; found
+    let found: Option<str> = .None; let ambiguous = false
+    cat.metas.for_each { k, _v =>
+        if !ambiguous && std.text.starts_with(k, id) {
+            if found.is_some() { ambiguous = true } else { found = .Some(k.clone()) }
+        }
+    }
+    if ambiguous { .None } else { found }
 }
 
 pub fn Store.deref(s: Store, req: DerefRequest) -> DerefResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {

@@ -159,4 +159,6 @@ The compact `mem_project` JSON payload has a 32 KiB ceiling. If a large ranked l
 
 For an inline blob, pass `kind: "blob"` and `blob_data`. An omitted hint is derived after checking the full body. To reuse a blob, supply the existing `b3:` ID in `value`. The server rejects a reference if the field and content together fail the secret check. Submit only synthetic data in a disposable test store.
 
-For `mem_deref`, request up to 20 IDs and a positive `byte_limit` up to 16384. This limit applies to blob bytes. On `truncated`, continue with fewer IDs or advance a blob's `byte_offset` by its **returned** `byte_len`. A UTF-8 page ends at a complete scalar. If a tiny budget yields zero bytes, retry with at least four bytes available. Binary slices can omit `text_utf8`. For a long chain, request the next parent IDs separately.
+For `mem_deref`, request up to 20 IDs and a positive `byte_limit` up to 16384. Prefer full IDs. A short claim handle must be unique among the claims in the selected space. Blob handles must be unique across the store. An ambiguous handle appears in `not_found`. Retry with a longer prefix or the full ID.
+
+The byte limit applies to blob bytes. On `truncated`, continue with fewer IDs or advance a blob's `byte_offset` by its **returned** `byte_len`. A UTF-8 page ends at a complete scalar. If a tiny budget yields zero bytes, retry with at least four bytes available. Binary slices can omit `text_utf8`. For a long chain, request the next parent IDs separately.

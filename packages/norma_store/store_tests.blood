@@ -40,6 +40,35 @@ test "ReadOnlyFs blocks mutations and opens empty 0700 dir cleanly" {
     }
 }
 
+test "deref only resolves unambiguous short handles in the selected space" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/handles", StoreConfig {})?
+        defer Store.close(move s)
+        // Synthetic labels exercise the lookup tables only. No fake IDs are
+        // persisted, and no particular prefix is assumed for generated IDs.
+        let template = s.claim(fact_req("demo", "item"))?.claim
+        for suffix in ["1", "2", "3"] {
+            let c = template.clone()
+            c.id = "c3:12345678$suffix"
+            c.space = if suffix == "3" { "blue" } else { "red" }
+            ingest_claim_in_mem(mut s, move c)
+        }
+        let r = s.deref(DerefRequest { space: .Some("red"), ids: ["@claim:c3:1234", "c3:12345678", "c3:123456782"] })?
+        assert r.not_found == ["@claim:c3:1234", "c3:12345678"]
+        assert r.claims.len() == 1u64 && r.claims[0].id == "c3:123456782"
+        let b = s.deref(DerefRequest { space: .Some("blue"), ids: ["c3:12345678"] })?
+        assert b.claims.len() == 1u64 && b.claims[0].id == "c3:123456783"
+        for label in ["b3:111aaa", "b3:111bbb"] {
+            s.blobs.metas.insert(label.clone(), norma_core.BlobMeta {
+                blob_id: label.clone(), kind: .Text, byte_len: 0u64, est_tokens: 0u32, hint: "", created_ms: 0i64,
+            })
+        }
+        assert resolve_blob_id(s.blobs, "b3:111").is_none()
+        assert resolve_blob_id(s.blobs, "b3:111b") == .Some("b3:111bbb")
+        assert resolve_blob_id(s.blobs, "b3:111aaa") == .Some("b3:111aaa")
+    }
+}
+
 test "supersession, read_cut_seq, and StaleResurrectionBlocked" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let s = Store.open("/sup-db", StoreConfig {})?
