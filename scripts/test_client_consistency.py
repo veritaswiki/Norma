@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import random
 import subprocess
+import sys
 import tempfile
 from threading import Barrier
 import unittest
@@ -66,6 +67,41 @@ class ClientConsistency(unittest.TestCase):
 
     def project(self, client):
         return self.call(client, "mem_project", query=QUERY, max_tokens=256)
+
+    def test_short_write_then_smaller_retry_on_same_mcp_process_survives_reopen(self):
+        # Constrain only the disposable child. This forces real partial writes
+        # without needing to exhaust free space or change the parent's limits.
+        launcher = self.store.parent / "limited-norma"
+        launcher.write_text(
+            f"#!{sys.executable}\n"
+            "import os, resource, signal, sys\n"
+            "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+            "resource.setrlimit(resource.RLIMIT_FSIZE, (2048, 2048))\n"
+            f"os.execv({BIN!r}, [{BIN!r}, *sys.argv[1:]])\n"
+        )
+        launcher.chmod(0o700)
+        rng = random.Random(0)
+        data = " ".join(f"item {i} group {rng.randrange(1000)}" for i in range(1200))
+        for kind, large, small in (
+            ("log", dict(value="large", evidence="NLOG" * 1000), dict(value="ok")),
+            ("blob", dict(kind="blob", blob_data=data, hint="data"),
+             dict(kind="blob", blob_data="ok", hint="data")),
+        ):
+            with self.subTest(kind=kind):
+                store = self.store.parent / kind
+                self.claim("seed", store=store)
+                self.cli("admin", "compact", store=store)
+                with McpStdioClient(str(launcher), str(store), self.env, 10) as client:
+                    self.call(client, "mem_claim", slot="doc", **large, error="write-at")
+                    saved = self.call(client, "mem_claim", slot="doc", **small)["claim"]
+                    self.assertEqual(saved["seq"], 2)
+                report = self.cli("inspect", "--doctor", store=store)
+                self.assertTrue(report["healthy"])
+                self.assertFalse(report["had_torn_tail"])
+                self.assertEqual(report["head_seq"], 2)
+                self.assertEqual(self.cli("deref", saved["id"], store=store)["claims"][0]["id"], saved["id"])
+                if kind == "blob":
+                    self.assertEqual(self.cli("deref", saved["blobs"][0], store=store)["blobs"][0]["text_utf8"], "ok")
 
     def test_stale_writers_restart_and_arbitration(self):
         first = self.claim("8080")["claim"]

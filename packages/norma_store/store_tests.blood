@@ -340,6 +340,98 @@ test "O(1) provenance deref, bounded blobs, redactor ingress, and compact blob s
     }
 }
 
+test "faulted writes and checkpoints recover before a shorter retry on the same handle" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for lazy in [false, true] {
+            for scenario in ["write", "write-rollback", "sync", "blob-sync", "truncate", "truncate-sync"] {
+                let dir = "/retry-$lazy-$scenario"
+                let cfg = StoreConfig { durability: .Full, lazy_lock: lazy }
+                let saved = {
+                    let s = Store.open(dir, cfg)?
+                    defer Store.close(move s)
+                    let _ = s.claim(fact_req("seed", "one"))?
+                    let large = fact_req("attempt", "large")
+                    large.evidence = std.text.repeat("NLOG", 1000u64)
+                    let failed = if scenario == "write" || scenario == "write-rollback" {
+                        provide { FaultFs(FaultSpec { truncate_write_bytes: .Some(2048u64), fail_truncate: scenario == "write-rollback" }) } {
+                            (try s.claim(large)) is .Err(StoreError.Io { .. })
+                        }
+                    } else if scenario == "sync" || scenario == "blob-sync" {
+                        provide { FaultFs(FaultSpec { fail_sync_after: .Some(0u64) }) } {
+                            if scenario == "sync" { (try s.claim(large)) is .Err(StoreError.Io { .. }) }
+                            else {
+                                (try s.put_blob(PutBlobRequest { data: b"failed".to_vec(), hint: std.text.repeat("info ", 250u64) })) is .Err(StoreError.Io { .. })
+                            }
+                        }
+                    } else {
+                        provide { FaultFs(FaultSpec { fail_truncate: scenario == "truncate", fail_sync_after_truncate: scenario == "truncate-sync" }) } {
+                            (try s.compact(false)) is .Err(StoreError.Io { .. })
+                        }
+                    }
+                    assert failed
+                    if scenario == "blob-sync" { let _ = s.put_blob(PutBlobRequest { data: b"ok".to_vec(), hint: "log" })? }
+                    let r = s.claim(fact_req("retry", "ok"))?
+                    assert r.claim.seq == 2u64
+                    r.claim.id
+                }
+                let ro = Store.open_ro(dir)?
+                defer Store.close(move ro)
+                let d = ro.doctor()
+                assert d.healthy && !d.had_torn_tail && d.head_seq == 2u64
+                assert ro.deref(DerefRequest { ids: [saved] })?.claims.len() == 1u64
+            }
+        }
+    }
+}
+
+test "normal batches sync accepted prefixes and recover failed barriers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for lazy in [false, true] {
+            let dir = "/batch-recovery-$lazy"
+            {
+                let s = Store.open(dir, StoreConfig { durability: .Normal, lazy_lock: lazy })?
+                defer Store.close(move s)
+                let _ = s.claim(fact_req("seed", "one"))?
+                let failed = provide { FaultFs(FaultSpec { fail_sync_after: .Some(0u64) }) } {
+                    (try s.claim_batch([fact_req("accepted", "two"), fact_req("", "invalid")])) is .Err(StoreError.Io { .. })
+                }
+                assert failed
+                let _ = s.claim(fact_req("retry", "three"))?
+                let failed_end = provide { FaultFs(FaultSpec { fail_sync_after: .Some(0u64) }) } {
+                    (try s.claim_batch([fact_req("accepted", "four")])) is .Err(StoreError.Io { .. })
+                }
+                assert failed_end
+                let _ = s.claim(fact_req("retry", "five"))?
+            }
+            let ro = Store.open_ro(dir)?
+            defer Store.close(move ro)
+            assert ro.head_seq() == 5u64 && ro.doctor().healthy
+        }
+    }
+}
+
+test "lazy directory sync copies attachments swept since the last local read" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let local = Store.open("/copy-here", StoreConfig { lazy_lock: true })?
+        defer Store.close(move local)
+        let body = PutBlobRequest { hint: "report", data: b"report content".to_vec() }
+        let meta = local.put_blob(body)?
+        {
+            let peer = Store.open("/copy-from", StoreConfig {})?
+            defer Store.close(move peer)
+            let _ = peer.put_blob(body)?
+            let _ = peer.claim(ClaimRequest { slot: "report", payload: .Blob { blob_id: meta.blob_id.clone(), hint: "report" } })?
+            let compactor = Store.open("/copy-here", StoreConfig {})?
+            defer Store.close(move compactor)
+            assert compactor.compact(false)?.swept_blobs == 1u64
+        }
+        let report = local.sync_from_dir("/copy-from", .None)?
+        assert report.merged_added == 1u64 && report.blobs_synced == 1u64
+        assert local.doctor().healthy
+        assert local.deref(DerefRequest { ids: [meta.blob_id] })?.blobs.len() == 1u64
+    }
+}
+
 test "FaultFs handles partial writes, failed syncs, and failed renames safely" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         {

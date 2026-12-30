@@ -242,7 +242,7 @@ pub fn Store.claim(mut s: Store, req: ClaimRequest) -> ClaimResponse needs { std
     if s.cfg.read_only { fail StoreError.ReadOnlyStore }
     let acq = acquire_tx_if_lazy(mut s)?
     let res: Result<ClaimResponse, StoreError> = try { let r = claim_one(mut s, req, s.cfg.durability != .Bulk)?; checkpoint_if_needed(mut s, false)?; move r }
-    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => move v, .Err(e) => fail e }
+    finish_tx(mut s, acq, move res)?
 }
 
 pub fn Store.claim_batch(mut s: Store, reqs: Vec<ClaimRequest>) -> Vec<ClaimResponse> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
@@ -250,11 +250,16 @@ pub fn Store.claim_batch(mut s: Store, reqs: Vec<ClaimRequest>) -> Vec<ClaimResp
     if reqs.len() > MAX_BATCH_CLAIMS { fail StoreError.InvalidInput { field: "batch", reason: "exceeds max 2048 claims" } }
     let acq = acquire_tx_if_lazy(mut s)?
     let res: Result<Vec<ClaimResponse>, StoreError> = try {
-        let out: Vec<ClaimResponse> = Vec.with_capacity(reqs.len()); for req in reqs { out.push(claim_one(mut s, req, s.cfg.durability == .Full)?) }
-        if s.cfg.durability == .Normal && !out.is_empty() && s.log_fd is .Some(fd) { try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "batch-sync") }; s.disk_sig = current_disk_sig(s.data_dir) }
+        let before = s.head
+        let appended: Result<Vec<ClaimResponse>, StoreError> = try {
+            let items: Vec<ClaimResponse> = Vec.with_capacity(reqs.len())
+            for req in reqs { items.push(claim_one(mut s, req, s.cfg.durability == .Full)?) }
+            move items
+        }
+        let out = finish_batch(mut s, before, "batch-sync", move appended)?
         checkpoint_if_needed(mut s, false)?; move out
     }
-    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => move v, .Err(e) => fail e }
+    finish_tx(mut s, acq, move res)?
 }
 
 pub fn Store.put_blob(mut s: Store, req: PutBlobRequest) -> norma_core.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
@@ -263,5 +268,5 @@ pub fn Store.put_blob(mut s: Store, req: PutBlobRequest) -> norma_core.BlobMeta 
     let blob = prepare_blob(s, "", req.kind, req.hint, req.data.view_of(), now_ms_or(req.now_ms), mut hits)?
     let acq = acquire_tx_if_lazy(mut s)?
     let res = try persist_blob(mut s, blob)
-    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => move v, .Err(e) => fail e }
+    finish_tx(mut s, acq, move res)?
 }

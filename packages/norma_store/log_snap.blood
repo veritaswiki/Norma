@@ -103,6 +103,26 @@ priv fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fa
     }
 }
 
+// A failed write may already have extended the file. Restore the known-good
+// prefix while still holding the exclusive lock. A failed rollback also
+// requires a fresh recovery pass before the next append.
+priv fn append_frame_at(fd: std.os.Fd, off: u64, data: [u8], sync_disk: bool, new_dir: Option<str>, label: str) needs { std.sys.Fs } fails { StoreError } {
+    let result: Result<bool, StoreError> = try {
+        write_all_at(fd, off, data)?
+        if sync_disk {
+            try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, label) }
+            if new_dir is .Some(dir) {
+                try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { e => fail io_err(e, "blobs-sync-dir") }
+            }
+        }
+        true
+    }
+    if move result is .Err(err) {
+        try { std.sys.Fs.truncate(fd, off)?; std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "append-rollback") }
+        fail err
+    }
+}
+
 priv fn write_atomic_durable(path: str, data: [u8], mode: u32, sync_mode: std.os.SyncMode) needs { std.sys.Fs } fails { StoreError } {
     let af = try { std.sys.AtomicFile.create(path, mode)? } catch { e => fail io_err(e, "atomic-create") }
     match try af.write_all(data) {
@@ -337,11 +357,9 @@ priv fn append_blob_frame(data_dir: str, mut cat: BlobCatalog, meta: norma_core.
     let path = std.path.join(data_dir, "norma.blobs"); let existed = try { std.sys.Fs.exists(path)? } catch { e => fail io_err(e, "blobs-exists") }
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600u32)? } catch { e => fail io_err(e, "blobs-open") }
     defer std.sys.Fs.close_quiet(move fd)
-    let off = cat.file_len; write_all_at(fd, off, frame.view_of())?
-    if sync_disk {
-        try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "blobs-sync") }
-        if !existed { try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))? } catch { e => fail io_err(e, "blobs-sync-dir") } }
-    }
+    let off = cat.file_len
+    let new_dir: Option<str> = if existed { .None } else { .Some(data_dir.clone()) }
+    append_frame_at(fd, off, frame.view_of(), sync_disk, new_dir, "blobs-sync")?
     let id = meta.blob_id.clone(); cat.metas.insert(id.clone(), meta.clone())
     cat.locs.insert(move id, BlobLoc { offset: off, meta_len: mbytes.len().to_u32(), zstd_len: zbytes.len().to_u32(), raw_len: raw_data.len().to_u32(), crc32c: crc })
     cat.file_len = off + frame.len()

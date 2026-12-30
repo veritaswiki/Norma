@@ -33,7 +33,7 @@ pub fn Store.compact(mut s: Store, dry_run: bool) -> CompactReport needs { std.s
         let after = file_size_or_zero(std.path.join(s.data_dir, "norma.log")) + file_size_or_zero(std.path.join(s.data_dir, "norma.snap")) + file_size_or_zero(std.path.join(s.data_dir, "norma.blobs"))
         CompactReport { dry_run: false, before_bytes: before, after_bytes: after, swept_blobs: swept, total_claims: s.claims.len() }
     }
-    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => v, .Err(e) => fail e }
+    finish_tx(mut s, acq, move res)?
 }
 
 priv fn same_inode(a: std.sys.Stat, b: std.sys.Stat) -> bool {
@@ -323,14 +323,14 @@ pub fn Store.import_jsonl_in_space(mut s: Store, in_path: str, mode: ImportMode,
         let added = to_add.len(); if mode == .Apply { let _ = restore_missing_blobs(mut s, move bundle.blobs)?; if !to_add.is_empty() { let _ = s.merge_claims(to_add)? } }
         ImportReport { verify_only: verify_only, dry_run: dry_run, claims_imported: added, skipped: skipped, head_seq: s.head }
     }
-    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => v, .Err(e) => fail e }
+    finish_tx(mut s, acq, move res)?
 }
 
 pub fn Store.merge_claims(mut s: Store, remote_claims: Vec<norma_core.Claim>) -> SyncReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     if s.cfg.read_only { fail StoreError.ReadOnlyStore }
     let acq = acquire_tx_if_lazy(mut s)?
     let res: Result<SyncReport, StoreError> = try {
-        let local_before = s.claims.len(); let remote_seen = remote_claims.len(); let added: u64 = 0u64
+        let local_before = s.claims.len(); let remote_seen = remote_claims.len(); let before = s.head
         let strict = s.cfg.redact_mode == .StrictReject
         for rc in remote_claims {
             if claim_idx_of(s, rc.id) is .Some(_) { continue }
@@ -340,17 +340,21 @@ pub fn Store.merge_claims(mut s: Store, remote_claims: Vec<norma_core.Claim>) ->
                 if strict { verify_stored_blob_field(s, rc.slot, bid)? }
             }
         }
-        for c in move norma_core.merge_claim_logs(s.claims.view_of(), remote_claims.view_of()) {
-            if claim_idx_of(s, c.id) is .Some(_) { continue }
-            let assigned = norma_core.Claim { id: c.id, seq: s.head + 1u64, space: c.space, scope: c.scope, slot: c.slot, payload: c.payload, payload_hash: c.payload_hash, trust: c.trust, session: c.session, evidence: c.evidence, causes: c.causes, anchors: c.anchors, blobs: c.blobs, created_ms: c.created_ms }
-            append_claim_to_log(mut s, assigned, .None, s.cfg.durability == .Full)?; added += 1u64
+        let appended: Result<u64, StoreError> = try {
+            let added: u64 = 0u64
+            for c in move norma_core.merge_claim_logs(s.claims.view_of(), remote_claims.view_of()) {
+                if claim_idx_of(s, c.id) is .Some(_) { continue }
+                let assigned = norma_core.Claim { id: c.id, seq: s.head + 1u64, space: c.space, scope: c.scope, slot: c.slot, payload: c.payload, payload_hash: c.payload_hash, trust: c.trust, session: c.session, evidence: c.evidence, causes: c.causes, anchors: c.anchors, blobs: c.blobs, created_ms: c.created_ms }
+                append_claim_to_log(mut s, assigned, .None, s.cfg.durability == .Full)?; added += 1u64
+            }
+            added
         }
-        if added > 0u64 && s.cfg.durability == .Normal && s.log_fd is .Some(fd) { try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "merge-sync") }; s.disk_sig = current_disk_sig(s.data_dir) }
+        let added = finish_batch(mut s, before, "merge-sync", move appended)?
         checkpoint_if_needed(mut s, false)?; let contested_slots: u64 = 0u64; let now_ms = now_ms_or(.None)
         for sp in s.space_counts.keys() { norma_core.fold_space(sp, s.claims.view_of(), norma_core.RealityCheck { now_ms: now_ms }).frontiers.for_each { _k, fr => if fr is .Contested { .. } { contested_slots += 1u64 } } }
         SyncReport { local_before: local_before, remote_seen: remote_seen, merged_added: added, head_seq: s.head, contested_slots: contested_slots, blobs_synced: 0u64 }
     }
-    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => v, .Err(e) => fail e }
+    finish_tx(mut s, acq, move res)?
 }
 
 pub fn Store.sync_from_jsonl(mut s: Store, remote_path: str) -> SyncReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
@@ -371,7 +375,7 @@ priv fn sync_bundle(mut s: Store, move bundle: TransferBundle) -> SyncReport nee
         let rep = s.merge_claims(bundle.claims)?
         SyncReport { local_before: rep.local_before, remote_seen: rep.remote_seen, merged_added: rep.merged_added, head_seq: rep.head_seq, contested_slots: rep.contested_slots, blobs_synced: bsynced }
     }
-    if acq { release_tx_lazy(mut s) }; match move res { .Ok(v) => v, .Err(e) => fail e }
+    finish_tx(mut s, acq, move res)?
 }
 
 pub fn Store.sync_from_dir(mut s: Store, remote_dir: str, space: Option<str>) -> SyncReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
@@ -393,7 +397,9 @@ pub fn Store.sync_from_dir(mut s: Store, remote_dir: str, space: Option<str>) ->
         }
         let bcopy: Vec<(norma_core.BlobMeta, Vec<u8>)> = []
         for bid in collect_referenced_blob_ids(rclaims.view_of()) {
-            if !s.blobs.metas.contains_str(bid) && cr.blobs.metas.contains_str(bid) {
+            // An unlocked local catalog may still contain a blob a peer swept.
+            // Deduplicate only after refreshing under the local write lock.
+            if (s.lock_fd.is_none() || !s.blobs.metas.contains_str(bid)) && cr.blobs.metas.contains_str(bid) {
                 bcopy.push(read_blob_raw_verified(remote_dir, cr.blobs, bid)?)
             }
         }

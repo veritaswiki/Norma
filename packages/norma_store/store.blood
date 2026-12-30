@@ -23,7 +23,7 @@ priv struct StoreCache {
 pub linear struct Store {
     priv data_dir: str, priv cfg: StoreConfig, priv lock_fd: Option<std.os.Fd>, priv log_fd: Option<std.os.Fd>,
     priv log_size: u64, priv snap_size: u64, priv chain_hash: [u8; 32], priv head: u64,
-    priv disk_sig: DiskSig, priv had_torn_tail: bool,
+    priv disk_sig: DiskSig, priv had_torn_tail: bool, priv recovery_required: bool,
     priv claims: Vec<norma_core.Claim>,
     priv claim_id_first: Map<u64, u64>, priv claim_id_dups: Map<u64, Vec<u64>>,
     priv short_id_first: Map<u32, u64>, priv short_id_dups: Map<u32, Vec<u64>>,
@@ -82,7 +82,7 @@ priv fn open_finish(
     let ci = build_claim_indices(claims.view_of())
     Store {
         data_dir: data_dir.clone(), cfg: cfg, lock_fd: move lock_fd, log_fd: move log_fd,
-        log_size: log_size, snap_size: snap_size, chain_hash: chain_hash, head: head, disk_sig: move disk_sig, had_torn_tail: had_torn,
+        log_size: log_size, snap_size: snap_size, chain_hash: chain_hash, head: head, disk_sig: move disk_sig, had_torn_tail: had_torn, recovery_required: false,
         claims: move claims, claim_id_first: move ci.id_f, claim_id_dups: move ci.id_d, short_id_first: move ci.sh_f, short_id_dups: move ci.sh_d,
         slot_hist_first: move ci.hi_f, slot_hist_rest: move ci.hi_r, space_counts: move ci.sp_c, anchored_slot_rep: move ci.anc_rep,
         idempotency_idx: Map.new(), blobs: move blobs,
@@ -224,6 +224,11 @@ pub fn Store.sync_from_disk_if_stale(mut s: Store) needs { std.sys.Fs } fails { 
 }
 
 priv fn refresh_from_disk(mut s: Store, locked: bool) needs { std.sys.Fs } fails { StoreError } {
+    if s.recovery_required {
+        let cr = if locked { read_store_files(s.data_dir)? } else { open_ro_consistent(s.data_dir)? }
+        reload_store_from_consistent(mut s, move cr)
+        return
+    }
     let cur = current_disk_sig(s.data_dir)
     if cur == s.disk_sig { return }
     if cur.snap == s.disk_sig.snap && cur.log.exists && s.disk_sig.log.exists &&
@@ -248,9 +253,41 @@ priv fn refresh_from_disk(mut s: Store, locked: bool) needs { std.sys.Fs } fails
     reload_store_from_consistent(mut s, move cr)
 }
 
+// Recovery runs under the exclusive lock. Read-only refreshes can observe
+// the valid prefix but cannot clear the obligation to repair it durably.
+priv fn repair_tx_files(s: Store, log_fd: std.os.Fd) needs { std.sys.Fs } fails { StoreError } {
+    if s.had_torn_tail || s.recovery_required {
+        try {
+            if s.had_torn_tail { std.sys.Fs.truncate(log_fd, s.log_size)? }
+            std.sys.Fs.sync(log_fd, .Stable)?
+        } catch { e => fail io_err(e, "log-recover") }
+    }
+    if s.blobs.had_torn_tail || (s.recovery_required && s.disk_sig.blobs.exists) {
+        let path = std.path.OsPath.from_str(std.path.join(s.data_dir, "norma.blobs"))
+        let fd = try { std.sys.Fs.open_mode_os(path, .ReadWriteNoFollow, 0o600u32)? } catch { e => fail io_err(e, "blobs-open") }
+        defer std.sys.Fs.close_quiet(move fd)
+        try {
+            if s.blobs.had_torn_tail { std.sys.Fs.truncate(fd, s.blobs.file_len)? }
+            std.sys.Fs.sync(fd, .Stable)?
+        } catch { e => fail io_err(e, "blobs-recover") }
+    }
+    if s.recovery_required {
+        try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(s.data_dir))? } catch { e => fail io_err(e, "recover-dir") }
+    }
+}
+
 priv fn acquire_tx_if_lazy(mut s: Store) -> bool needs { std.sys.Fs } fails { StoreError } {
-    if !s.cfg.lazy_lock || s.lock_fd.is_some() { return false }
     if s.cfg.read_only { fail StoreError.ReadOnlyStore }
+    if !s.cfg.lazy_lock || s.lock_fd.is_some() {
+        if s.recovery_required {
+            refresh_from_disk(mut s, true)?
+            let .Some(fd) = s.log_fd else { fail StoreError.ReadOnlyStore }
+            repair_tx_files(s, fd)?
+            s.had_torn_tail = false; s.blobs.had_torn_tail = false; s.recovery_required = false
+            s.disk_sig = current_disk_sig(s.data_dir)
+        }
+        return false
+    }
     let lfd = acquire_exclusive_lock(s.data_dir)?
     let prep: Result<std.os.Fd, StoreError> = try {
         sweep_orphan_tmps(s.data_dir); refresh_from_disk(mut s, true)?
@@ -258,16 +295,8 @@ priv fn acquire_tx_if_lazy(mut s: Store) -> bool needs { std.sys.Fs } fails { St
         let log_ex = try { std.sys.Fs.exists(log_path)? } catch { e => fail io_err(e, "log-exists") }
         let log_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_path), .ReadWriteCreateNoFollow, 0o600u32)? } catch { e => fail io_err(e, "log-open") }
         if !log_ex { if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(s.data_dir))) is .Err(e) { std.sys.Fs.close_quiet(move log_fd); fail io_err(e, "log-sync-dir") } }
-        if s.had_torn_tail {
-            if (try { std.sys.Fs.truncate(log_fd, s.log_size)?; std.sys.Fs.sync(log_fd, .Stable)? }) is .Err(e) { std.sys.Fs.close_quiet(move log_fd); fail io_err(e, "log-recover") }
-        }
-        if s.blobs.had_torn_tail {
-            let bfd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(s.data_dir, "norma.blobs")), .ReadWriteNoFollow, 0o600u32)? } catch { e => { std.sys.Fs.close_quiet(move log_fd); fail io_err(e, "blobs-open") } }
-            defer std.sys.Fs.close_quiet(move bfd)
-            if (try { std.sys.Fs.truncate(bfd, s.blobs.file_len)?; std.sys.Fs.sync(bfd, .Stable)? }) is .Err(e) { std.sys.Fs.close_quiet(move log_fd); fail io_err(e, "blobs-recover") }
-            s.blobs.had_torn_tail = false
-        }
-        s.had_torn_tail = false
+        if (try repair_tx_files(s, log_fd)) is .Err(e) { std.sys.Fs.close_quiet(move log_fd); fail e }
+        s.had_torn_tail = false; s.blobs.had_torn_tail = false; s.recovery_required = false
         move log_fd
     }
     match move prep {
@@ -276,12 +305,18 @@ priv fn acquire_tx_if_lazy(mut s: Store) -> bool needs { std.sys.Fs } fails { St
             match std.mem.replace(mut s.log_fd, .Some(move log_fd)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => () }
             true
         }
-        .Err(e) => { let _u = match try std.sys.Fs.lock(lfd, .Unlock) { .Ok(_) => true, .Err(_) => false }; std.sys.Fs.close_quiet(move lfd); fail e }
+        .Err(e) => { s.recovery_required = true; release_file_lock(.Some(move lfd)); fail e }
     }
 }
 
+priv fn finish_tx<T>(mut s: Store, acquired: bool, move result: Result<T, StoreError>) -> T needs { std.sys.Fs } fails { StoreError } {
+    if result is .Err(e) && e is .Io { .. } && s.lock_fd.is_some() { s.recovery_required = true }
+    if acquired { release_tx_lazy(mut s) }
+    match move result { .Ok(v) => move v, .Err(e) => fail e }
+}
+
 priv fn release_tx_lazy(mut s: Store) needs { std.sys.Fs } {
-    s.disk_sig = current_disk_sig(s.data_dir)
+    if !s.recovery_required { s.disk_sig = current_disk_sig(s.data_dir) }
     match std.mem.replace(mut s.log_fd, .None) { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
     match std.mem.replace(mut s.lock_fd, .None) { .Some(fd) => { let _u = match try std.sys.Fs.lock(fd, .Unlock) { .Ok(_) => true, .Err(_) => false }; std.sys.Fs.close_quiet(move fd) }, .None => () }
 }
@@ -507,10 +542,19 @@ priv fn append_claim_to_log(mut s: Store, claim: norma_core.Claim, pending: Opti
     // Validate and encode the claim before touching the blob file. A crash
     // between the two appends can leave only a collectible orphan.
     if pending is .Some(blob) { let _ = persist_blob(mut s, blob)? }
-    write_all_at(fd, s.log_size, frame.view_of())?
-    if sync_now { try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "log-sync") } }
+    append_frame_at(fd, s.log_size, frame.view_of(), sync_now, .None, "log-sync")?
     s.log_size += frame.len(); s.chain_hash = new_hash; s.head = claim.seq
     ingest_claim_in_mem(mut s, claim.clone()); s.disk_sig = current_disk_sig(s.data_dir)
+}
+
+// Normal batches have one durability barrier. If a later item is rejected,
+// the already accepted prefix still needs that barrier before releasing the lock.
+priv fn finish_batch<T>(mut s: Store, before: u64, label: str, move result: Result<T, StoreError>) -> T needs { std.sys.Fs } fails { StoreError } {
+    if s.head != before && s.cfg.durability == .Normal && s.log_fd is .Some(fd) {
+        try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, label) }
+        s.disk_sig = current_disk_sig(s.data_dir)
+    }
+    match move result { .Ok(v) => move v, .Err(e) => fail e }
 }
 
 priv fn checkpoint_if_needed(mut s: Store, force: bool) needs { std.sys.Fs } fails { StoreError } {
@@ -518,8 +562,9 @@ priv fn checkpoint_if_needed(mut s: Store, force: bool) needs { std.sys.Fs } fai
     if !force && (s.cfg.durability == .Bulk || s.log_size <= thresh) { return }
     s.snap_size = save_snap(s.data_dir, s.head, s.chain_hash, s.claims.view_of())?
     if s.log_fd is .Some(fd) {
-        try { std.sys.Fs.truncate(fd, 0u64)?; std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "checkpoint-sync") }
+        try { std.sys.Fs.truncate(fd, 0u64)? } catch { e => fail io_err(e, "checkpoint-truncate") }
         s.log_size = 0u64
+        try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_err(e, "checkpoint-sync") }
     }
     s.disk_sig = current_disk_sig(s.data_dir)
 }

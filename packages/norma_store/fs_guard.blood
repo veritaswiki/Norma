@@ -100,12 +100,14 @@ pub layer MutationCountFs(counter: std.sync.Shared<std.sync.Mutex<u64>>): std.sy
 pub struct FaultSpec {
     pub fail_write_after: Option<u64> = .None
     pub truncate_write_bytes: Option<u64> = .None
+    pub fail_truncate: bool = false
+    pub fail_sync_after_truncate: bool = false
     pub fail_sync_after: Option<u64> = .None
     pub fail_rename: bool = false
 }
 
 @derive(Copy, Eq)
-priv struct FaultCounters { writes: u64 = 0u64, syncs: u64 = 0u64 }
+priv struct FaultCounters { writes: u64 = 0u64, syncs: u64 = 0u64, truncated: bool = false }
 
 priv fn fault_eio(tag: str) -> std.sys.IoError { std.sys.IoError { kind: .Other { code: std.os.EIO }, path: tag.clone() } }
 
@@ -121,6 +123,7 @@ priv fn fault_write_action(spec: FaultSpec, c: view std.sync.Shared<std.sync.Mut
 }
 
 priv fn fault_check_sync(spec: FaultSpec, c: view std.sync.Shared<std.sync.Mutex<FaultCounters>>) fails { std.sys.IoError } {
+    if spec.fail_sync_after_truncate && (c.with_mutex { mut s => s.truncated }) { fail fault_eio("injected-post-truncate-sync") }
     let idx = c.with_mutex { mut s => let i = s.syncs; s.syncs += 1u64; i }
     if spec.fail_sync_after is .Some(lim) && idx >= lim { fail fault_eio("injected-sync") }
 }
@@ -129,6 +132,21 @@ pub layer FaultFs(spec: FaultSpec): std.sys.Fs needs { std.sys.Fs } {
     let counters: std.sync.Shared<std.sync.Mutex<FaultCounters>> = std.sync.Shared.new_mutex(FaultCounters {})
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
     fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        let (should_fail, cut) = fault_write_action(spec, counters, bytes.len())
+        if should_fail { if cut > 0u64 { std.sys.Fs.write(path, copy_slice_u8(bytes.view_of()[0..cut]))? }; fail fault_eio("injected-write") }
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        let (should_fail, cut) = fault_write_action(spec, counters, bytes.len())
+        if should_fail { if cut > 0u64 { std.sys.Fs.write_os(path, copy_slice_u8(bytes.view_of()[0..cut]))? }; fail fault_eio("injected-write") }
+        std.sys.Fs.write_os(path, bytes)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if spec.fail_truncate { fail fault_eio("injected-truncate") }
+        std.sys.Fs.truncate(fd, len)?
+        counters.with_mutex { mut s => s.truncated = true }
+    }
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
         let (should_fail, cut) = fault_write_action(spec, counters, bytes.len())
         if should_fail { if cut > 0u64 { std.sys.Fs.write_all(fd, bytes[0..cut])? }; fail fault_eio("injected-write") }
