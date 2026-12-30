@@ -552,6 +552,53 @@
       .bench-cell-label {
         display: none;
       }
+      .membership {
+        border-top: 1px solid var(--line);
+        display: grid;
+        grid-template-columns: minmax(180px, 1fr) 2fr;
+        gap: 28px;
+        padding: 42px 0;
+        align-items: center;
+      }
+      .membership .brand {
+        font-size: 45px;
+        letter-spacing: -2px;
+      }
+      .membership .brand svg {
+        width: 46px;
+        height: 46px;
+        flex-shrink: 0;
+      }
+      .member-mark {
+        display: flex;
+        align-items: center;
+        gap: 20px;
+        flex-wrap: wrap;
+      }
+      .member-mark img {
+        display: block;
+        width: 160px;
+        height: auto;
+        flex-shrink: 0;
+      }
+      .member-mark p {
+        color: var(--muted);
+        font-size: 14px;
+        max-width: 38ch;
+      }
+      .member-legal {
+        grid-column: 1 / -1;
+        color: var(--muted);
+        font-size: 11px;
+        max-width: 100ch;
+      }
+      @media (max-width: 650px) {
+        .membership {
+          grid-template-columns: 1fr;
+          gap: 20px;
+        }
+        .member-mark { gap: 12px; }
+      }
       footer {
         border-top: 1px solid var(--line);
         padding: 32px 0;
@@ -1471,6 +1518,14 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
             open-ended preference synthesis, or production workload performance.
           </p>
         </div>
+      </section>
+      <section class="membership" aria-label="Program membership">
+        <a class="brand" href="/" aria-label="Norma"><svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="4" aria-hidden="true"><path d="M4 32V5L31 31V4M13 32V23M22 13V4" /><circle cx="31" cy="5" r="4" fill="#cc4d22" stroke="none" /></svg>Norma</a>
+        <div class="member-mark">
+          <a href="https://www.nvidia.com/en-us/startups/" aria-label="NVIDIA Inception program"><img src="assets/nvidia-inception-program-badge.png" alt="NVIDIA Inception Program member badge" width="501" height="217" loading="lazy" /></a>
+          <p><span data-zh="Norma 是 NVIDIA 初创加速计划会员。">Norma is a member of the NVIDIA Inception program.</span><br /><span data-zh="会员身份不代表产品认证、背书、赞助或投资。">Membership does not imply product certification, endorsement, sponsorship or investment.</span></p>
+        </div>
+        <p class="member-legal">© 2025 NVIDIA, the NVIDIA logo, and NVIDIA Inception are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries.</p>
       </section>
     </main>
     <footer class="wrap">

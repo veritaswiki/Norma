@@ -8,13 +8,14 @@
 
 | 来源 | 纳入的改动 |
 | --- | --- |
+| [主线 ca83e73](https://github.com/veritaswiki/Norma/commit/ca83e73b769252cfe21cb7cb08fdf346f684dc6e) | 保留 NVIDIA Inception 成员标识、双语说明和第三方声明。安装包包含声明文件，因此需要重新校验候选包字节 |
 | [主线 aa778c7](https://github.com/veritaswiki/Norma/commit/aa778c7f2125ef097f7a7bc3ed3c0c354708043d) | 在网站和中英文指南中区分 v2 源码与已发布的 0.4.4，保留两个版本的安装与恢复说明 |
 | [一致性分支 cb8c213](https://github.com/veritaswiki/Norma/commit/cb8c213586d66d88e99e65ebdd51c5c372961728) | 并发读写、因果更新、检索排序、附件分页与同步校验、重启回放、候选包和依赖锁校验 |
 | [v2.2 分支 0253aad](https://github.com/veritaswiki/Norma/commit/0253aad03eb8d4da2f1b048b7bf42b53d0ac0cf2) | 拆分写入、查询、同步、MCP Schema 和评测模块，扩展脱敏、锚点缓存、拼写修正、AMB 适配与 G22–G25 |
 
 v2.2 是工程里程碑，未改动发布版本号。合并后，附件先检查全文再生成摘要，检索区分已命中的前缀和需要纠错的词。长会话测试分别记录完整上下文可见的来源和增量区块中的来源。G22–G25 分别验证索引更新与重启一致、跨空间重试及严格同步、双语与短词纠错、MCP 脱敏与导出一致。
 
-[主线构建记录](https://github.com/veritaswiki/Norma/actions/runs/52686649304)显示新环境在首次冻结检查前缺少依赖记录。现有流程校验固定编译器，拉取六个锁定依赖，并确认 `package.lock` 保持原样。已在空用户目录中复跑。自动化结果和独立 L3 审阅分别记录。
+[主线构建记录](https://github.com/veritaswiki/Norma/actions/runs/52690429267)显示新环境在首次冻结检查前缺少依赖记录。现有流程校验固定编译器，拉取六个锁定依赖，并确认 `package.lock` 保持原样。已在空用户目录中复跑。自动化结果和独立 L3 审阅分别记录。
 
 ## 联合候选的本地验证
 

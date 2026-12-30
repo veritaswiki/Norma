@@ -21,7 +21,7 @@ Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. W
 - The index supports incremental updates and historical replay. Readers can share a private store with a writer. Offline sync checks referenced blobs before appending.
 - Four local MCP tools write, project, dereference and inspect claims. Inline blobs pass through redaction before the store generates previews.
 
-An [earlier main CI run](https://github.com/veritaswiki/Norma/actions/runs/52686649304) stopped at a missing dependency receipt. The build now verifies the compiler and fetches locked dependencies before frozen checks. The results below are local synthetic tests. Historical Rust scores are listed separately.
+An [earlier main CI run](https://github.com/veritaswiki/Norma/actions/runs/52690429267) stopped at a missing dependency receipt. The build now verifies the compiler and fetches locked dependencies before frozen checks. The results below are local synthetic tests. Historical Rust scores are listed separately.
 
 **Choose the matching client.** The download below is the published 0.4.4 preview with seven tools and NMG1 storage. The CLI, four-tool MCP and evaluation examples use the 2.0.0 source tree. Start with a new directory and follow the [compatibility notes](docs/source-preview.md#compatibility-limits) for an existing store.
 
@@ -141,6 +141,14 @@ Kept intact for historical reference (fixed public datasets, zero LLM / zero emb
 | `LegalBench-RAG` | 776 | `recall@5` | **32.93%** | 17.15% | **+15.78 pp** |
 | `LongMemEval-S` | 500 | Open QA | **72.00%** (360/500) | 59.40% | **+12.60 pp** |
 | `PersonaMem 32k` | 589 | MCQ | **64.86%** (382/589) | 68.93% | **-4.07 pp** |
+
+## Program membership
+
+<a href="https://www.nvidia.com/en-us/startups/"><img src="site/public/assets/nvidia-inception-program-badge.png" alt="NVIDIA Inception Program member badge" width="160" /></a>
+
+Norma is a member of the [NVIDIA Inception program](https://www.nvidia.com/en-us/startups/). Membership does not imply product certification, endorsement, sponsorship, or investment.
+
+<sub>© 2025 NVIDIA, the NVIDIA logo, and NVIDIA Inception are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries. The badge is a third-party brand asset, not covered by Norma’s Apache-2.0 license. See [NVIDIA badge guidelines](https://design.nvidia.com/partners/inception/nvidia-inception-program/member-badge).</sub>
 
 ## Contributing and license
 

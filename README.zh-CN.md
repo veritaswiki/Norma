@@ -21,7 +21,7 @@ API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。
 - 索引支持增量更新和历史回放。只读进程可以与写入进程共享私有库，离线同步会先检查引用的附件。
 - 四个本地 MCP 工具支持写入、投影、溯源和检查。内联附件经脱敏检查后再生成摘要。
 
-[此前的主线 CI](https://github.com/veritaswiki/Norma/actions/runs/52686649304) 在冻结校验时缺少依赖记录。当前构建先校验工具链并获取锁定依赖。下方数字来自本地合成测试，历史 Rust 成绩单独列出。
+[此前的主线 CI](https://github.com/veritaswiki/Norma/actions/runs/52690429267) 在冻结校验时缺少依赖记录。当前构建先校验工具链并获取锁定依赖。下方数字来自本地合成测试，历史 Rust 成绩单独列出。
 
 **版本边界**　下方下载链接指向已发布的 0.4.4，使用七个工具和 NMG1 存储。本文的 CLI、四工具 MCP 和评测对应 2.0.0 源码。请使用新目录，旧库的处理方法见[兼容性说明](docs/source-preview.md#compatibility-limits)。
 
@@ -141,6 +141,14 @@ blood build --frozen --release norma_eval.main -o target/release/norma-eval
 | `LegalBench-RAG` | 776 | `recall@5` | **32.93%** | 17.15% | **+15.78 pp** |
 | `LongMemEval-S` | 500 | 开放问答 | **72.00%**（360/500） | 59.40% | **+12.60 pp** |
 | `PersonaMem 32k` | 589 | 单选题 | **64.86%**（382/589） | 68.93% | **-4.07 pp** |
+
+## 会员身份
+
+<a href="https://www.nvidia.com/en-us/startups/"><img src="site/public/assets/nvidia-inception-program-badge.png" alt="NVIDIA Inception Program member badge" width="160" /></a>
+
+Norma 是 [NVIDIA Inception 初创加速计划](https://www.nvidia.cn/startups/)的会员。会员身份不代表 NVIDIA 对产品的认证、背书、赞助或投资。
+
+<sub>© 2025 NVIDIA, the NVIDIA logo, and NVIDIA Inception are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries. The badge is a third-party brand asset, not covered by Norma’s Apache-2.0 license. See [NVIDIA badge guidelines](https://design.nvidia.com/partners/inception/nvidia-inception-program/member-badge).</sub>
 
 ## 参与贡献与许可
 
