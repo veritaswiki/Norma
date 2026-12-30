@@ -273,6 +273,9 @@ pub fn validate_anchors(anchors: [Anchor]) fails { CoreError } {
             .RegionDigest { path, start_marker, end_marker, blake3_hex } => {
                 validate_anchor_path_and_hex(path, blake3_hex)?
                 require_visible("anchor.start_marker", start_marker)?
+                if start_marker.contains("\x00") || end_marker.contains("\x00") {
+                    fail CoreError.InvalidClaim { field: "anchor.marker", reason: "contains forbidden nul delimiter" }
+                }
                 if compile_marker_re(start_marker).is_none() {
                     fail CoreError.InvalidClaim { field: "anchor.start_marker", reason: "invalid re: regex marker" }
                 }

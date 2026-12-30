@@ -199,6 +199,7 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
         "procedure" => .Procedure { triggers: args.triggers.clone(), steps: args.steps.clone(), expect: opt_str_or(args.expect) }
         "blob" => {
             if args.blob_data is .Some(raw) {
+                if args.value.is_some() { fail ToolFail.Tool { msg: "invalid blob_data: cannot also specify value" } }
                 let bhint = std.text.trim(opt_str_or(args.hint))
                 let bkind = match args.blob_kind { .Some(k) => core_ok(move (try norma_core.parse_blob_kind(k)))?, .None => norma_core.BlobKind.Text }
                 inline_blob = .Some((bkind, std.bytes.of_str(raw)))
@@ -227,17 +228,20 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
 
     let anchors: Vec<norma_core.Anchor> = []
     let rs_opt = opt_str_or(args.region_start)
+    if args.region_end.is_some() && rs_opt.is_empty() { fail ToolFail.Tool { msg: "invalid region_end: requires region_start" } }
+    if args.anchor_digest.is_some() && opt_str_or(args.anchor_file).is_empty() { fail ToolFail.Tool { msg: "invalid anchor_digest: requires anchor_file" } }
     if args.anchor_file is .Some(path) && !path.is_empty() {
+        let eff_ws = norma_store.confine_workspace_dir(s.cfg.workspace_dir, args.workspace_dir, true)?
         let explicit_digest: Option<str> = match args.anchor_digest {
             .Some(d) => if !std.text.trim_view(d).is_empty() { .Some(norma_core.normalize_b3_hex(d)) } else { .None }
             .None => .None
         }
+        if explicit_digest.is_some() { norma_store.check_supplied_anchor_path(path, eff_ws)? }
         if !rs_opt.is_empty() {
             let re_end = opt_str_or(args.region_end)
             let digest = match explicit_digest {
                 .Some(d) => d
                 .None => {
-                    let eff_ws = norma_store.confine_workspace_dir(s.cfg.workspace_dir, args.workspace_dir, true)?
                     norma_store.hash_region_anchor(path, rs_opt, re_end, eff_ws)?
                 }
             }
@@ -246,7 +250,6 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
             let digest = match explicit_digest {
                 .Some(d) => d
                 .None => {
-                    let eff_ws = norma_store.confine_workspace_dir(s.cfg.workspace_dir, args.workspace_dir, true)?
                     norma_store.hash_file_anchor(path, eff_ws)?
                 }
             }

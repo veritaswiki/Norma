@@ -203,6 +203,8 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
     req.trust = map_core(move (try norma_core.parse_trust(trust_raw)))?
     let eff_ws = norma_store.confine_workspace_dir(.None, workspace_dir, false)?
     let rs_str = match region_start { .Some(v) => v, .None => "" }
+    if region_end.is_some() && rs_str.is_empty() { fail CliError.InvalidArgument { msg: "--region-end requires --region-start" } }
+    if anchor_digest.is_some() && anchor_file.is_none() { fail CliError.InvalidArgument { msg: "--anchor-digest requires --anchor-file" } }
     if anchor_file is .Some(path) {
         let explicit_d: Option<str> = match anchor_digest {
             .Some(d) => if !std.text.trim_view(d).is_empty() { .Some(norma_core.normalize_b3_hex(d)) } else { .None }
@@ -225,9 +227,6 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
     }
 
     let redact_mode: norma_core.RedactMode = if strict_secrets { .StrictReject } else { .Redact }
-    let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig { redact_mode: redact_mode })?
-    defer norma_store.Store.close(move store)
-
     req.payload = match std.text.ascii_lower_str(std.text.trim(kind)) {
         "fact" => {
             let .Some(v) = value else { fail CliError.InvalidArgument { msg: "fact claim requires --value" } }
@@ -261,6 +260,11 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
         _ => fail CliError.InvalidArgument { msg: "invalid --kind (expected fact|rule|procedure|blob|retract)" }
     }
 
+    // Parsing a malformed command must not create or recover a store.
+    if req.inline_blob.is_none() { map_core(move (try norma_core.validate_payload(req.slot, req.payload)))? }
+    map_core(move (try norma_core.validate_anchors(req.anchors.view_of())))?
+    let store = norma_store.Store.open(resolve_data_dir(g.data_dir), norma_store.StoreConfig { redact_mode: redact_mode })?
+    defer norma_store.Store.close(move store)
     let resp = store.claim(req)?
     emit_claim_out(g.json, resp)?
 }

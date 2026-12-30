@@ -264,6 +264,18 @@ priv fn resolve_anchor_path(path: str, workspace_dir: Option<str>) -> str needs 
     resolve_inside_workspace(ws_clean, path, "anchor")?
 }
 
+// A caller-supplied digest permits a missing file, but still requires a
+// confined workspace. Validate existing components without reading the file.
+pub fn check_supplied_anchor_path(path: str, workspace_dir: Option<str>) needs { std.sys.Fs } fails { StoreError } {
+    let .Some(ws) = workspace_dir else { fail StoreError.PermissionDenied { reason: "workspace_dir is required for file anchor operations" } }
+    let full = if std.path.is_abs(path) {
+        let prefix = if ws == "/" { "/" } else { "$ws/" }
+        if !std.text.starts_with(path, prefix) { fail StoreError.PermissionDenied { reason: "anchor path escapes workspace" } }
+        path.clone()
+    } else { std.path.join(ws, path) }
+    let _ = walk_no_symlinks(full, "anchor", true)?
+}
+
 priv fn read_regular_file_checked(full: str, max_bytes: u64, label: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
     let lst = try { std.sys.Fs.stat(full)? } catch { e => fail io_err(e, "$label-lstat") }
     if lst.kind == .Symlink { fail StoreError.PermissionDenied { reason: "$label symlink not permitted" } }
@@ -331,7 +343,17 @@ priv fn resolve_parent_cached(ws_clean: Option<str>, path: str, mut verified_dir
     let cparent = match verified_dirs.get_cloned_str(parent) {
         .Some(cp) => cp
         .None => {
-            let cp = match ws_clean { .Some(ws) => resolve_inside_workspace(ws, parent, "anchor")?, .None => walk_no_symlinks(parent, "anchor", false)? }
+            // parent already includes the workspace prefix. Walk only the
+            // original path's relative parent from an explicitly supplied root.
+            let cp = match ws_clean {
+                .Some(ws) => if std.path.is_abs(path) {
+                    resolve_inside_workspace(ws, parent, "anchor")?
+                } else {
+                    let rel = match std.path.parent_view(path) { .Some(p) => p.to_owned(), .None => "" }
+                    walk_checked_rel(ws, rel, "anchor")?
+                }
+                .None => walk_no_symlinks(parent, "anchor", false)?
+            }
             verified_dirs.insert(parent.clone(), cp.clone()); cp
         }
     }

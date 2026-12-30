@@ -41,9 +41,9 @@ class ClientConsistency(unittest.TestCase):
     def mcp(self, *, read_only=False, strict_secrets=False):
         return McpStdioClient(BIN, str(self.store), self.env, 10, read_only=read_only, strict_secrets=strict_secrets)
 
-    def cli(self, *args, store=None, error=None):
+    def cli(self, *args, store=None, error=None, cwd=None):
         proc = subprocess.run(
-            [BIN, "--data-dir", store or self.store, *args, "--json"], env=self.env, input="",
+            [BIN, "--data-dir", store or self.store, *args, "--json"], env=self.env, cwd=cwd, input="",
             capture_output=True, text=True, timeout=10,
         )
         if error is not None:
@@ -102,6 +102,48 @@ class ClientConsistency(unittest.TestCase):
                 self.assertEqual(self.cli("deref", saved["id"], store=store)["claims"][0]["id"], saved["id"])
                 if kind == "blob":
                     self.assertEqual(self.cli("deref", saved["blobs"][0], store=store)["blobs"][0]["text_utf8"], "ok")
+
+    def test_relative_nested_workspace_anchors_track_file_and_region_changes(self):
+        base = self.store.parent
+        ws = base / "ws"
+        nested = ws / "sub" / "config"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("BEGIN\nfirst\nEND\n")
+        for suffix, flags in (("file", ()), ("region", ("--region-start", "BEGIN", "--region-end", "END"))):
+            self.cli("claim", "--slot", f"config.{suffix}", "--value", "ok", "--workspace-dir", "ws",
+                     "--anchor-file", "sub/config", *flags, cwd=base)
+        for content, expected in (("BEGIN\nfirst\nEND\n", 2), ("BEGIN\nfirst\nEND\nextra", 1),
+                                  ("BEGIN\nsecond\nEND\n", 0)):
+            nested.write_text(content)
+            for workspace in ("ws", "./ws", ws):
+                args = ("--workspace-dir", workspace, "--check-anchors")
+                counts = self.cli("inspect", *args, cwd=base)["counts"]
+                self.assertEqual((counts["active"], counts["drifted"]), (expected, 2 - expected))
+                result = self.cli("project", "--query", "config", *args, cwd=base)
+                self.assertEqual(len(result["hits"]), expected)
+
+    def test_invalid_claim_inputs_leave_a_new_store_absent(self):
+        out = self.store.parent / "unused"
+        for flags, reason in ((("--kind", "invalid"), "invalid --kind"),
+                              (("--kind", "fact"), "requires --value"),
+                              (("--value", "v", "--region-end", "END"), "region-start")):
+            self.cli("claim", "--slot", "doc", *flags, store=out, error=reason)
+            self.assertFalse(out.exists())
+        with self.mcp() as client:
+            for args in (dict(anchor_file="config", anchor_digest="a" * 64),
+                         dict(anchor_file="../outside", workspace_dir=str(self.store.parent), anchor_digest="a" * 64),
+                         dict(region_end="END"), dict(anchor_digest="a" * 64),
+                         dict(kind="blob", blob_data="body"),
+                         dict(anchor_file="config", workspace_dir=str(self.store.parent), anchor_digest="a" * 64,
+                              region_start="a\0b", region_end="c"),
+                         dict(anchor_file="config", workspace_dir=str(self.store.parent), anchor_digest="a" * 64,
+                              region_start="a", region_end="b\0c")):
+                ok, _, _ = client.call_tool("mem_claim", dict(slot="doc", value="v", **args))
+                self.assertFalse(ok)
+            self.assertEqual(self.project(client)["head_seq"], 0)
+            accepted = self.call(client, "mem_claim", slot="doc", value="v", workspace_dir=str(self.store.parent),
+                                 anchor_file="absent", anchor_digest="a" * 64)
+            self.assertEqual(accepted["claim"]["seq"], 1)
 
     def test_stale_writers_restart_and_arbitration(self):
         first = self.claim("8080")["claim"]
