@@ -1,19 +1,56 @@
 # Norma
 
-[![CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/veritaswiki/Norma)](LICENSE) · [简体中文](README.zh-CN.md)
+**Causal memory for AI agents.**
 
-**Local memory for AI agents that need to know when a fact has changed.** Norma v2 is a pure **Blood** (`0.0.26`) Causal Merkle-DAG memory engine (`State = fold(Log)`) with **zero `unsafe`**, **zero FFI**, and compiler-enforced capabilities. It turns facts, rules, procedures, and evidence into deterministic, KV-cached `NORM/2` context within a hard token budget — with zero model, embedding service, or API key on the default read path.
+[![CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/veritaswiki/Norma)](LICENSE) · [Website](https://norma.wiki/) · [简体中文](README.zh-CN.md)
 
-Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. Which port should the agent use?
+Norma is an open-source, local-first memory engine for agents that need to know not just what was remembered, but **what is still valid, what has changed, and what evidence supports it**.
 
-- Link `9090` to the claim it replaces (`--causes`). The next projection returns `svc:api.port = "9090"` and excludes `8080`.
-- Write `7070` without naming the state you observed. Norma's DAG fold automatically flags `Contested` (`|F(slot)| > 1`) and emits a value-free `!CONFLICT ... => ARBITRATION_REQUIRED` marker until resolved by a merge claim covering both tips.
+Norma v2 represents memory as immutable claims in a causal Merkle-DAG (`State = fold(Log)`). It compiles scoped facts, rules, procedures and provenance into deterministic, token-budgeted `NORM/2` context. The default read path requires no language model, embedding service or API key.
 
-[Try the CLI](#try-the-cli) · [Connect over MCP](#connect-over-mcp) · [Architecture](#architecture) · [Reproduce the results](#reproduce-the-results) · [Roadmap](ROADMAP.md) · [Offline sync](docs/offline-sync.md)
+<a href="https://norma.wiki/"><img src="site/public/assets/norma-social-v2.png" width="640" alt="Norma — causal memory for AI agents; immutable claims, causal state and deterministic context." /></a>
 
-**[Source preview](docs/source-preview.md).** Use synthetic data in a disposable store on a trusted, single-user machine. Read [Security and privacy](SECURITY.md) before importing anything.
+[Why Norma](#why-norma) · [Architecture](#architecture) · [Use cases](#use-cases) · [Current status](#current-status) · [Evidence](#reproduce-the-results) · [Try the CLI](#try-the-cli) · [MCP](#connect-over-mcp) · [Roadmap](ROADMAP.md) · [Offline sync](docs/offline-sync.md)
 
-## Source preview · December 30, 2026
+## Why Norma
+
+Long-running agents face a problem beyond retrieval: memory can become stale, two sources can disagree, and more context does not necessarily mean better decisions.
+
+| Problem | Norma's approach |
+| --- | --- |
+| **Stale facts** | Explicit causal replacement and retraction make the active state distinct from the historical log. |
+| **Conflicting evidence** | Independent competing claims remain contested; a value-free conflict marker signals the need for arbitration instead of silently choosing a winner. |
+| **Context cost and traceability** | Deterministic scoped projection, cached prefixes, delta reads and bounded on-demand provenance keep context within a hard token ceiling. |
+
+## Architecture
+
+`Immutable claims → causal fold → scoped retrieval and projection → NORM/2 context`
+
+The log preserves claims and their causal relationships. Folding the log derives the active state and its conflicts. Projection selects the relevant state and evidence for the agent. A timestamp lets the agent replay earlier state.
+
+![Norma v2 pure-Blood Causal Merkle-DAG pipeline](docs/architecture.svg)
+
+Norma v2 is implemented in **Blood 0.0.26**, organized into **5 packages** with compiler-enforced capabilities (`0` `unsafe`, `0` FFI):
+
+| Package | `caps` | Role |
+| --- | --- | --- |
+| `packages/norma_core` | `[]` | Pure Causal Merkle-DAG (`fold_space`, `as_of_ms` time travel, `Anc_E0` anti-laundering, unbiased CRDT `merge_claim_logs`), lazy 28-class redactor (`redact_claim_payload` split-secret firewall), 199 EN/ZH concept synsets & SymSpell/trigrams, `RegionDigest` anchors, scope-lattice shadowing, and KV-cached/delta `NORM/2` projector. |
+| `packages/norma_store` | `[.Fs, .Clock]` | Linear `Store`, `ReadOnlyFs` / `FaultFs` / `MutationCountFs`, 3-file persistence (`norma.log`, chunked zstd v3 `norma.snap`, `norma.blobs`), per-transaction writer locks and shared reader locks, incremental index with posting removal and ordered merging, stat-cached active anchors, and BM25F + weighted-graph + fuzzy + concept-aware MMR recall. |
+| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | Bounded 256 KiB NDJSON stdio loop (`SIGPIPE`-safe, 32-item JSON-RPC 2.0 batching), ingress/egress secret firewall, flat Draft 2020-12 schema sanitizer, bounded JSON tool payloads (32 KiB for projection and 16 KiB for other tools), and 4 native MCP tools (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`). |
+| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 orthogonal verbs (`claim`, `project`, `deref`, `inspect`, `admin`) + `mcp`, wrapping all reads (and `mcp --read-only`) in `ReadOnlyFs` with per-subcommand `--help`. |
+| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | Truth-Decay + CRDT benchmark, G01–G25 gates (`gates_core.blood`, `gates_strict.blood`), `std.Tape` property tests, and `SimFs` `sim_fs_cut_sweep()` crash matrix. |
+
+## Use cases
+
+- **Long-running coding agents:** track changed repository facts, decisions and procedures across sessions; inspect the evidence behind a remembered claim.
+- **Local multi-agent workflows:** synchronize independently updated claim logs and blobs, retain unresolved conflicts, and reconcile them explicitly.
+- **Memory evaluation:** reproduce model-independent truth-decay, retrieval, convergence and simulated crash-recovery checks.
+
+**[Source preview](docs/source-preview.md).** Intended for local CLI and stdio MCP on a trusted, single-user machine. Use synthetic data in a disposable store. Remote HTTP/SSE, multi-tenant hosting and application-level disk encryption are out of scope. Read [Security and privacy](SECURITY.md) and the [product contract](docs/PRODUCT.md).
+
+## Current status
+
+### Source preview · December 30, 2026
 
 **The v2.2 engineering milestone still builds workspace version `2.0.0`.** It combines [retrieval and multi-client consistency work](https://github.com/veritaswiki/Norma/commit/cb8c213586d66d88e99e65ebdd51c5c372961728) with [v2.2 storage, MCP and evaluation changes](https://github.com/veritaswiki/Norma/commit/0253aad03eb8d4da2f1b048b7bf42b53d0ac0cf2).
 
@@ -25,19 +62,48 @@ An [earlier main CI run](https://github.com/veritaswiki/Norma/actions/runs/52690
 
 **Choose the matching client.** The download below is the published 0.4.4 preview with seven tools and NMG1 storage. The CLI, four-tool MCP and evaluation examples use the 2.0.0 source tree. Start with a new directory and follow the [compatibility notes](docs/source-preview.md#compatibility-limits) for an existing store.
 
-### Published Binary Preview (v0.4.4)
+## Reproduce the results
 
-**[Linux x86-64 Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)
-
-Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl, and sha256sum to verify and run the published `0.4.4` preview in a temporary directory:
+### Project-reported local Norma v2 verification (`l0`–`l3`)
 
 ```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")
+python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
+python3 -B -m scripts.memory_eval.domain_recall --check
 ```
 
-**[macOS on Apple Silicon](docs/linux-preview.md#macos)** · `norma-0.4.4-darwin-arm64.pyz` SHA-256 `4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d`.
+Or run `norma-eval` directly after building in `--release` mode:
 
-**[Native Linux MCP bundle](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · Choose the `.mcpb` file for clients with native bundle support.
+```bash
+blood build --frozen --release norma_eval.main -o target/release/norma-eval
+./target/release/norma-eval --truth-decay-bench --json
+./target/release/norma-eval --ultra-strict --json
+./target/release/norma-eval --crash-sweep --json
+```
+
+These local checks use a Linux release build with Blood `0.0.26` and synthetic data. See the [verification record](docs/development-plan.zh-CN.md) for conditions and outstanding work.
+
+| Check | Result |
+| --- | --- |
+| CLI and stdio MCP processes | 26 tests covering concurrent updates, arbitration, read-only access, restarts, legacy rejection, paged reads and offline sync |
+| Client protocol | All four v2 tools exercised through Codex with a restart check. 11 AMB adapter tests passed |
+| Memory value | 12/12 each for exact, anchor, paraphrase and translated queries. 6/6 hard checks |
+| [Domain retrieval](docs/domain-recall.md) | 48/48 first and visible. 0/16 false matches on negative queries. Fixed 256-token budget |
+| [State replay](docs/domain-recall.md) | 360/360 decisions in both projection modes. No ranking or context changes after restart. Separate phrasing controls scored 38/40 first and 40/40 in the top five |
+| Truth-Decay and CRDT | Zero stale hits after 500 updates. All 20 forks and merges passed |
+| G01–G25 and simulated power loss | 25/25 gates passed. 22 I/O edges and 720 recovery checks |
+| [Local Linux candidate](docs/source-preview.md#test-a-local-linux-candidate) | Clean rebuilds on the same toolchain. Binary and dependency inventory checked across `.pyz` and `.mcpb` |
+
+### Historical v0.4.3 Strict Fair Benchmarks (Rust baseline vs BM25)
+
+Kept intact for historical reference (fixed public datasets, zero LLM / zero embedding on Phase 1; DeepSeek V4.1 Flash with `<= 4,400` token context on Phase 2):
+
+| Benchmark | Questions | Metric | Norma v0.4.3 | BM25 | Delta |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `PrecisionMemBench` | 77 | Accuracy | **92.21%** | 10.39% | **+81.82 pp** |
+| `recall-eval` (6 slices) | 676 | micro `found@8` | **61.98%** (419/676) | 44.97% | **+17.01 pp** |
+| `LegalBench-RAG` | 776 | `recall@5` | **32.93%** | 17.15% | **+15.78 pp** |
+| `LongMemEval-S` | 500 | Open QA | **72.00%** (360/500) | 59.40% | **+12.60 pp** |
+| `PersonaMem 32k` | 589 | MCQ | **64.86%** (382/589) | 68.93% | **-4.07 pp** |
 
 ## Try the CLI
 
@@ -85,62 +151,19 @@ Other native v2 verbs: `norma deref <id> --provenance --json`, `norma inspect --
 
 Configure any local stdio MCP client to run `target/release/norma` with `["--data-dir", "/abs/path/to/store", "mcp"]` (supports 32-item JSON-RPC 2.0 batching, `lazy_lock` multi-client coexistence, `--read-only` / `chmod 0500` stores, `--durability normal|full|bulk`, and `--workspace-dir` anchor confinement). Norma v2 exposes **4 flat-schema native tools** with property descriptions and enums: `mem_claim`, `mem_project`, `mem_deref`, and `mem_inspect`. See the [runnable Python MCP walkthrough](docs/mcp.md).
 
-## Architecture
+## Published Binary Preview (v0.4.4)
 
-![Norma v2 pure-Blood Causal Merkle-DAG pipeline](docs/architecture.svg)
+**[Linux x86-64 Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)
 
-Norma v2 collapses the engine into **5 Blood packages** with compiler-enforced capabilities (`0` `unsafe`, `0` FFI):
-
-| Package | `caps` | Role |
-| --- | --- | --- |
-| `packages/norma_core` | `[]` | Pure Causal Merkle-DAG (`fold_space`, `as_of_ms` time travel, `Anc_E0` anti-laundering, unbiased CRDT `merge_claim_logs`), lazy 28-class redactor (`redact_claim_payload` split-secret firewall), 199 EN/ZH concept synsets & SymSpell/trigrams, `RegionDigest` anchors, scope-lattice shadowing, and KV-cached/delta `NORM/2` projector. |
-| `packages/norma_store` | `[.Fs, .Clock]` | Linear `Store`, `ReadOnlyFs` / `FaultFs` / `MutationCountFs`, 3-file persistence (`norma.log`, chunked zstd v3 `norma.snap`, `norma.blobs`), per-transaction writer locks and shared reader locks, incremental index with posting removal and ordered merging, stat-cached active anchors, and BM25F + weighted-graph + fuzzy + concept-aware MMR recall. |
-| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | Bounded 256 KiB NDJSON stdio loop (`SIGPIPE`-safe, 32-item JSON-RPC 2.0 batching), ingress/egress secret firewall, flat Draft 2020-12 schema sanitizer, bounded JSON tool payloads (32 KiB for projection and 16 KiB for other tools), and 4 native MCP tools (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`). |
-| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 orthogonal verbs (`claim`, `project`, `deref`, `inspect`, `admin`) + `mcp`, wrapping all reads (and `mcp --read-only`) in `ReadOnlyFs` with per-subcommand `--help`. |
-| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | Truth-Decay + CRDT benchmark, G01–G25 gates (`gates_core.blood`, `gates_strict.blood`), `std.Tape` property tests, and `SimFs` `sim_fs_cut_sweep()` crash matrix. |
-
-## Reproduce the results
-
-### Project-reported local Norma v2 verification (`l0`–`l3`)
+Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl, and sha256sum to verify and run the published `0.4.4` preview in a temporary directory:
 
 ```bash
-python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
-python3 -B -m scripts.memory_eval.domain_recall --check
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")
 ```
 
-Or run `norma-eval` directly after building in `--release` mode:
+**[macOS on Apple Silicon](docs/linux-preview.md#macos)** · `norma-0.4.4-darwin-arm64.pyz` SHA-256 `4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d`.
 
-```bash
-blood build --frozen --release norma_eval.main -o target/release/norma-eval
-./target/release/norma-eval --truth-decay-bench --json
-./target/release/norma-eval --ultra-strict --json
-./target/release/norma-eval --crash-sweep --json
-```
-
-These local checks use a Linux release build with Blood `0.0.26` and synthetic data. See the [verification record](docs/development-plan.zh-CN.md) for conditions and outstanding work.
-
-| Check | Result |
-| --- | --- |
-| CLI and stdio MCP processes | 26 tests covering concurrent updates, arbitration, read-only access, restarts, legacy rejection, paged reads and offline sync |
-| Client protocol | All four v2 tools exercised through Codex with a restart check. 11 AMB adapter tests passed |
-| Memory value | 12/12 each for exact, anchor, paraphrase and translated queries. 6/6 hard checks |
-| [Domain retrieval](docs/domain-recall.md) | 48/48 first and visible. 0/16 false matches on negative queries. Fixed 256-token budget |
-| [State replay](docs/domain-recall.md) | 360/360 decisions in both projection modes. No ranking or context changes after restart. Separate phrasing controls scored 38/40 first and 40/40 in the top five |
-| Truth-Decay and CRDT | Zero stale hits after 500 updates. All 20 forks and merges passed |
-| G01–G25 and simulated power loss | 25/25 gates passed. 22 I/O edges and 720 recovery checks |
-| [Local Linux candidate](docs/source-preview.md#test-a-local-linux-candidate) | Clean rebuilds on the same toolchain. Binary and dependency inventory checked across `.pyz` and `.mcpb` |
-
-### Historical v0.4.3 Strict Fair Benchmarks (Rust baseline vs BM25)
-
-Kept intact for historical reference (fixed public datasets, zero LLM / zero embedding on Phase 1; DeepSeek V4.1 Flash with `<= 4,400` token context on Phase 2):
-
-| Benchmark | Questions | Metric | Norma v0.4.3 | BM25 | Delta |
-| --- | ---: | --- | ---: | ---: | ---: |
-| `PrecisionMemBench` | 77 | Accuracy | **92.21%** | 10.39% | **+81.82 pp** |
-| `recall-eval` (6 slices) | 676 | micro `found@8` | **61.98%** (419/676) | 44.97% | **+17.01 pp** |
-| `LegalBench-RAG` | 776 | `recall@5` | **32.93%** | 17.15% | **+15.78 pp** |
-| `LongMemEval-S` | 500 | Open QA | **72.00%** (360/500) | 59.40% | **+12.60 pp** |
-| `PersonaMem 32k` | 589 | MCQ | **64.86%** (382/589) | 68.93% | **-4.07 pp** |
+**[Native Linux MCP bundle](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · Choose the `.mcpb` file for clients with native bundle support.
 
 ## Program membership
 
@@ -152,4 +175,4 @@ Norma is a member of the [NVIDIA Inception program](https://www.nvidia.com/en-us
 
 ## Contributing and license
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [ROADMAP.md](ROADMAP.md). Licensed under [Apache-2.0](LICENSE); see [THIRD_PARTY.md](THIRD_PARTY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and [ROADMAP.md](ROADMAP.md). Licensed under [Apache-2.0](LICENSE); see [THIRD_PARTY.md](THIRD_PARTY.md).

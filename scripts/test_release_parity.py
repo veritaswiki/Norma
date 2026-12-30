@@ -39,6 +39,7 @@ class ReleaseParityTests(unittest.TestCase):
             "packages/norma_eval/package.blood",
             "README.md",
             "README.zh-CN.md",
+            "SECURITY.md",
             "ROADMAP.md",
             "docs/linux-preview.md",
             "docs/preview-release.md",
@@ -62,6 +63,22 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertIsNotNone(result["version"])
         self.assertIsNotNone(result["sha256"])
         self.assertIsNotNone(result["darwin_sha256"])
+
+    def test_project_overview_precedes_illustrative_example(self) -> None:
+        site = (REPO_ROOT / "site/public/index.html").read_text(encoding="utf-8")
+        hero_start = site.index('<section class="hero project-hero"')
+        hero_end = site.index("</section>", hero_start)
+        hero = site[hero_start:hero_end]
+        self.assertIn("Causal memory", hero)
+        self.assertIn("CAUSAL MERKLE-DAG", hero)
+        self.assertIn("NORM/2", hero)
+        self.assertNotIn("8080", hero)
+        self.assertNotIn("svc:api.port", hero)
+        self.assertLess(site.index('id="why"'), site.index('id="architecture"'))
+        self.assertLess(site.index('id="architecture"'), site.index('id="current"'))
+        self.assertLess(site.index('id="current"'), site.index('id="demo"'))
+        self.assertIn('https://norma.wiki/assets/norma-social-v2.png', site)
+        self.assertTrue((REPO_ROOT / "site/public/assets/norma-social-v2.png").is_file())
 
     def test_workspace_package_version_drift_fails(self) -> None:
         tmp = self._copy_fixture()
