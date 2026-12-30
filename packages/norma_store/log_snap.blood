@@ -394,11 +394,6 @@ priv fn save_snap(data_dir: str, head_seq: u64, root_hash: [u8; 32], claims: [no
     write_atomic_durable(std.path.join(data_dir, "norma.snap"), out.view_of(), 0o600u32, .Stable)?; out.len()
 }
 
-priv fn has_magic_after(raw: [u8], from: u64) -> bool {
-    if from + 4u64 > raw.len() { return false }
-    for i in from..=(raw.len() - 4u64) { if magic_eq4(raw, i, LOG_MAGIC) { return true } }; false
-}
-
 priv fn is_valid_log_frame_at(raw: [u8], off: u64, min_seq: u64) -> bool {
     if raw.len() < LOG_HDR_LEN || off > raw.len() - LOG_HDR_LEN { return false }
     if !magic_eq4(raw, off, LOG_MAGIC) { return false }
@@ -459,6 +454,21 @@ priv fn has_valid_blob_frame_after(s: [u8], from: u64) -> bool {
     false
 }
 
+priv fn is_ooo_blob_sector_tail(s: [u8], pos: u64) -> bool {
+    if pos == 0u64 { return false }
+    let next_sec = ((pos / 512u64) + 1u64) * 512u64
+    if s.len() <= next_sec { return false }
+    if is_all_zero(s[pos..next_sec]) { return !has_valid_blob_frame_after(s, pos + 1u64) }
+    let pref = next_sec - pos
+    if pref < 4u64 && is_all_zero(s[next_sec..s.len()]) {
+        for i in 0u64..pref {
+            if s[pos + i] != BLOB_MAGIC[i] { return false }
+        }
+        return true
+    }
+    false
+}
+
 priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogReplay fails { StoreError } {
     if raw.len() == 0u64 { return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: false, has_unsnappable_claim: false } }
     if raw.len() >= 4u64 && !magic_eq4(raw, 0u64, LOG_MAGIC) && !is_all_zero(raw[0..raw.len()]) { fail StoreError.RebuildRequired { reason: "invalid log magic" } }
@@ -484,6 +494,9 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
                 }
                 p = fend
             }
+            if p < raw.len() && has_valid_log_frame_after(raw, p, base_seq) {
+                fail StoreError.RebuildRequired { reason: "stale log exceeded snapshot" }
+            }
             return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: true, has_unsnappable_claim: false }
         }
     }
@@ -493,14 +506,15 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
         // SimDisk/SimFs, e.g., frame 2 appended at pos=482..960 where sector 1 at
         // offset 512 lands on disk while sector 0's tail 482..512 remains zeroed),
         // a pos > 0 tail can lack LOG_MAGIC and still hold non-zero trailing bytes.
-        // Failing closed on tail-only bytes without a later LOG_MAGIC would turn a
-        // recoverable crash tail into unrecoverable corruption. pos == 0, mid-log
-        // magic/CRC corruption, chain mismatch, and corrupt JSON remain fail-closed;
-        // doctor() flags had_torn_tail and export_backup() rejects "torn store tail".
+        // Failing closed on tail-only bytes without a later valid NLOG2 frame would
+        // turn a recoverable crash tail into unrecoverable corruption. pos == 0,
+        // mid-log magic/CRC corruption, chain mismatch, and corrupt JSON remain
+        // fail-closed; doctor() flags had_torn_tail and export_backup() rejects
+        // "torn store tail".
         if raw.len() - pos < LOG_HDR_LEN { torn = true; break }
         if !magic_eq4(raw, pos, LOG_MAGIC) {
             if is_all_zero(raw[pos..raw.len()]) { torn = true; break }
-            if pos == 0u64 || has_magic_after(raw, pos + 1u64) { fail StoreError.RebuildRequired { reason: "corrupt log magic" } }
+            if pos == 0u64 || has_valid_log_frame_after(raw, pos + 1u64, cur_seq) { fail StoreError.RebuildRequired { reason: "corrupt log magic" } }
             torn = true; break
         }
         if std.bytes.load_u32_le(raw, pos + 4u64) != STORE_FORMAT_VER { fail StoreError.RebuildRequired { reason: "unsupported log version" } }
@@ -540,12 +554,15 @@ priv fn parse_blobs_catalog(s: [u8], verify_data: bool) -> BlobCatalog fails { S
     while pos < s.len() {
         let rem = s.len() - pos
         if rem < BLOB_HDR_LEN {
-            if rem >= 4u64 && !magic_eq4(s, pos, BLOB_MAGIC) && !is_all_zero(s[pos..s.len()]) {
+            if rem >= 4u64 && !magic_eq4(s, pos, BLOB_MAGIC) && !is_all_zero(s[pos..s.len()]) && !is_ooo_blob_sector_tail(s, pos) {
                 fail StoreError.RebuildRequired { reason: "corrupt blobs frame magic" }
             }
             torn = true; break
         }
-        if !magic_eq4(s, pos, BLOB_MAGIC) { if is_all_zero(s[pos..s.len()]) { torn = true; break }; fail StoreError.RebuildRequired { reason: "corrupt blobs frame magic" } }
+        if !magic_eq4(s, pos, BLOB_MAGIC) {
+            if is_all_zero(s[pos..s.len()]) || is_ooo_blob_sector_tail(s, pos) { torn = true; break }
+            fail StoreError.RebuildRequired { reason: "corrupt blobs frame magic" }
+        }
         let mlen = std.bytes.load_u32_le(s, pos + 4u64); let zlen = std.bytes.load_u32_le(s, pos + 8u64); let rlen = std.bytes.load_u32_le(s, pos + 12u64); let crc = std.bytes.load_u32_le(s, pos + 16u64)
         let blen = mlen.to_u64() + zlen.to_u64()
         if blen > MAX_LOG_FRAME_BYTES { fail StoreError.RebuildRequired { reason: "oversized blob frame" } }

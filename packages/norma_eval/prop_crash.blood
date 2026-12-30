@@ -22,7 +22,24 @@ priv fn store_err_to_io(err: norma_store.StoreError) -> std.sys.IoError {
     }
 }
 
-priv const SIMFS_KEPT_BLOB_BODY: str = "simfs-kept-blob-body"
+@overflow(wrap)
+priv fn simfs_lcg_blob(seed: u64, n: u64) -> str {
+    let alpha = b"abcdefghijklmnopqrstuvwxyz"
+    let out = std.bytes.Bytes.with_capacity(n)
+    let st = seed
+    for i in 0u64..n {
+        if i > 0u64 && i % 6u64 == 0u64 {
+            out.push_byte(' ')
+        } else {
+            st = st * 6364136223846793005u64 + 1442695040888963407u64
+            out.push_byte(alpha[(st >> 32u64) % 26u64])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn simfs_kept_blob_body() -> str { simfs_lcg_blob(0x51A7_0001u64, 240u64) }
+priv fn simfs_run_blob_body() -> str { simfs_lcg_blob(0x51A7_0002u64, 420u64) }
 priv const FAULT_KEPT_BLOB_BODY: str = "fault-kept-blob-body"
 
 priv fn blob_id_for_text(body: str) -> str {
@@ -70,7 +87,7 @@ priv layer NormaCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Cl
                 space: "default", slot: "svc:blob.keep",
                 payload: norma_core.Payload.Blob { blob_id: "", hint: "kept" },
                 trust: .Verified, session: "s1", evidence: "ev:blob",
-                inline_blob: .Some((norma_core.BlobKind.Text, std.bytes.of_str(SIMFS_KEPT_BLOB_BODY))),
+                inline_blob: .Some((norma_core.BlobKind.Text, std.bytes.of_str(simfs_kept_blob_body()))),
                 now_ms: .Some(FIXED_BASE_MS + 3i64),
             })?
         } catch { e => fail store_err_to_io(e) }
@@ -87,7 +104,7 @@ priv layer NormaCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Cl
             let causes: Vec<str> = if old_port.is_empty() { [] } else { [old_port] }
             let _ = store.claim(fact_req("default", "svc:api.port", "9090", .Verified, "s2", "ev:upd", causes, FIXED_BASE_MS + 10i64))?
             let _ = store.put_blob(norma_store.PutBlobRequest {
-                kind: .Text, hint: "crash-blob", data: std.bytes.of_str("simfs-durable-blob-payload"), now_ms: .Some(FIXED_BASE_MS + 11i64),
+                kind: .Text, hint: "crash-blob", data: std.bytes.of_str(simfs_run_blob_body()), now_ms: .Some(FIXED_BASE_MS + 11i64),
             })?
             let _ = store.claim(fact_req("default", "svc:cache.ttl", "30s", .Verified, "s2", "ev:c1", [], FIXED_BASE_MS + 12i64))?
             let _ = store.compact(false)?
@@ -95,14 +112,15 @@ priv layer NormaCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Cl
     }
 
     fn verify() -> bool fails { std.sys.IoError } {
-        let kept_id = blob_id_for_text(SIMFS_KEPT_BLOB_BODY)
-        if !ro_pre_check_step("/sim-norma", kept_id, SIMFS_KEPT_BLOB_BODY) { return false }
+        let kept_body = simfs_kept_blob_body()
+        let kept_id = blob_id_for_text(kept_body)
+        if !ro_pre_check_step("/sim-norma", kept_id, kept_body) { return false }
         let res: Result<bool, norma_store.StoreError> = try {
             let store = norma_store.Store.open("/sim-norma", norma_store.StoreConfig { durability: .Full })?
             defer norma_store.Store.close(move store)
             let doc = store.doctor()
             if !doc.healthy || !doc.log_chain_ok { return false }
-            if !deref_blob_matches(store, kept_id, SIMFS_KEPT_BLOB_BODY) { return false }
+            if !deref_blob_matches(store, kept_id, kept_body) { return false }
             let proj = store.project(norma_store.ProjectRequest {
                 space: "default", query: "svc:api port svc:db host", max_tokens: 512u32, now_ms: .Some(FIXED_BASE_MS + 50i64),
             })?
