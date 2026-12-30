@@ -76,6 +76,8 @@ jobs:
         target_name: ${{ fromJSON(needs.verify-registry-manifest.outputs.targets) }}
     env:
       BLOOD_VERSION: ${{ inputs.toolchain || 'v0.0.26' }}
+      BLOOD_LINUX_X64_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+      BLOOD_LINUX_X64_BIN_SHA256: "f6f1c44da629d35f7fc79dfb3fe16bbc4ed8aaeaba0877659229b579e2413f40"
       PACKAGE_SCRIPT: ${{ matrix.target_name == 'linux-x86_64' && 'scripts/package-linux.sh' || 'scripts/package-macos.sh' }}
     steps:
       - name: Checkout
@@ -83,13 +85,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+      - name: Install and verify Blood toolchain (${{ env.BLOOD_VERSION }})
         shell: bash
         run: |
           set -euo pipefail
+          BLOOD_VERSION="v${BLOOD_VERSION#v}"
           curl --proto '=https' --proto-redir '=https' -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="$BLOOD_VERSION" sh
+          if [[ "${{ matrix.target_name }}" == "linux-x86_64" && "$BLOOD_VERSION" == "v0.0.26" ]]; then
+            test "$(tr -d '[:space:]' < "$HOME/.blood/toolchains/$BLOOD_VERSION/.archive-sha256")" = "$BLOOD_LINUX_X64_SHA256"
+            echo "$BLOOD_LINUX_X64_BIN_SHA256  $HOME/.blood/toolchains/$BLOOD_VERSION/blood" | sha256sum -c -
+          fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
+          "$HOME/.blood/bin/blood" pkg fetch
 
       - name: Build preview zipapp and SHA-256
         shell: bash

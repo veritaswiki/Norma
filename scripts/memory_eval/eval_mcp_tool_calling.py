@@ -219,15 +219,22 @@ class McpStdioClient:
         return True, payload, text
 
     def abort(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
-            try:
-                self.proc.kill()
-            except OSError:
-                pass
-            try:
-                self.proc.wait(timeout=5)
-            except Exception:
-                pass
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+                try:
+                    self.proc.wait(timeout=5)
+                except Exception:
+                    pass
+            for stream in (self.proc.stdin, self.proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     def close(self) -> None:
         if self.proc is None:
@@ -242,6 +249,11 @@ class McpStdioClient:
         except subprocess.TimeoutExpired as exc:
             self.abort()
             raise EvalError("mcp_close_timeout") from exc
+        if self.proc.stdout is not None:
+            try:
+                self.proc.stdout.close()
+            except OSError:
+                pass
         if rc != 0:
             raise EvalError("mcp_exit_nonzero")
 

@@ -2,7 +2,7 @@
 
 [Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4) · [Installation and recovery](linux-preview.md) · [Native MCP bundle](../packaging/mcp-registry/README.md)
 
-1. Confirm the public source revision and version. Rebuild in two clean directories, compare digests and inspect notices. Check the executable's glibc symbols, architecture and dynamic dependencies. Run the preview tests with Codex in PATH. Test offline as a non-root user without Cargo or a C compiler and with `/proc` mounted. Confirm a broken upgrade preserves the old executable and uninstall preserves real test data.
+1. Confirm the public source revision and version (`workspace.blood`, `packages/*/package.blood`, `package.lock`). Rebuild in two clean directories with pinned Blood `0.0.26`, compare digests and inspect notices. Check the executable's `libc` symbols, architecture and dynamic dependencies. Run the preview tests with Codex in PATH. Test offline as a non-root user without Blood or Clang installed and with `/proc` mounted. Confirm a broken upgrade preserves the old executable and uninstall preserves real test data.
 2. With separate approval, attach the exact `.pyz`, its `.sha256` and the recording to the fixed GitHub Release. Publish the digest separately. Verify anonymously from a fresh machine **before** offering this command to users. If any bytes change, regenerate the digest and repeat verification. Never reuse a released tag for changed bytes.
 
 ```bash
@@ -36,11 +36,12 @@ change the bytes. Record which image produced the selected archive and put
 its digest in both READMEs and the site. If neither image is available, leave
 that platform pending and preserve prior assets.
 
-Native builds use Rust's bundled Mach-O linker. The packager derives a UUID
-from the stripped executable with the UUID field zeroed, then ad hoc signs
-and verifies the staged copy with `codesign`. The packager leaves prebuilt
-inputs supplied via `--binary` alone. Test the final signed archive on the
-selected runner. A valid ad hoc signature provides no publisher identity.
+Native builds compile with pinned Blood `0.0.26` and Clang on Apple Silicon. The
+packager derives a deterministic `LC_UUID` from the stripped executable with the
+UUID field zeroed, then ad hoc signs and verifies the staged copy with
+`codesign`. The packager leaves prebuilt inputs supplied via `--binary` alone.
+Test the final signed archive on the selected runner. A valid ad hoc signature
+provides no publisher identity.
 
 macOS 包须由原生构建任务完成自测。默认使用 macOS 26，资源不足时可选 macOS 15。
 在同一系统镜像和工具链上对比两次构建，核验后按最终文件同步双语说明和网站。

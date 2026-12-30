@@ -14,29 +14,29 @@ Never post a real store, personal data, private prompts, credentials, or raw log
 2. Keep each pull request focused. For a bug, add a regression test that fails before the fix and passes afterwards. For documentation, run the examples you touch and keep [README.md](README.md) and [README.zh-CN.md](README.zh-CN.md) in sync.
 3. Run the relevant checks below and report exact exit codes and any skipped checks.
 
-Keep pure Causal Merkle-DAG, redaction, concept/trigram, and `NORM/2` projection in `packages/norma_core` (`caps: []`); local 3-file persistence, `ReadOnlyFs`/`FaultFs`, and hybrid recall in `packages/norma_store` (`[.Fs, .Clock]`); 4-tool stdio MCP in `packages/norma_mcp` (`[.Fs, .Clock, .Stdio]`); 5-verb CLI in `packages/norma_cli` (`[.Fs, .Clock, .Env, .Stdio]`, independent of `norma_eval`); and benchmarks/gates in `packages/norma_eval`.
+Keep pure Causal Merkle-DAG, redaction, concept/trigram, and `NORM/2` projection in `packages/norma_core` (`caps: []`); local 3-file persistence, `ReadOnlyFs`/`FaultFs`/`MutationCountFs`, and hybrid recall in `packages/norma_store` (`[.Fs, .Clock]`); 4-tool stdio MCP in `packages/norma_mcp` (`[.Fs, .Clock, .Stdio]`); 5-verb CLI in `packages/norma_cli` (`[.Fs, .Clock, .Env, .Stdio]`, independent of `norma_eval`); and benchmarks/gates (`G01`–`G25`) in `packages/norma_eval`.
 
 ## Run the checks
 
-From the repository root, install Blood `0.0.26` (`blood --version`), Clang 16+, Python 3.11+ (with SQLite FTS5 for `verify-memory-value.py`), `jq`, and Bash.
+From the repository root, install Blood `0.0.26` (`blood --version`, or run `bash .agents/setup`), Clang 16+, Python 3.11+ (with SQLite FTS5 for `verify-memory-value.py`), `jq`, and Bash.
 
 Use `scripts/verify-norma.py` as the single deterministic verification entrypoint and choose the highest applicable tier:
 
 ```bash
-# l0: arch-check, blood check --frozen, blood lint (0 findings), release/MCP parity, MCP docs
+# l0: arch-check, blood check --frozen, blood lint (0 findings), Python hygiene, release/MCP parity, MCP docs/codex subset
 python3 -B scripts/verify-norma.py --tier l0 --json
 
 # l1: l0 + production package tests + seeded std.Tape property tests (0:8)
 python3 -B scripts/verify-norma.py --tier l1 --json
 
-# l2: l1 + release builds (norma, norma-eval), Truth-Decay, G01-G10, memory-value & MCP tool-calling tests
+# l2: l1 + release builds (norma, norma-eval), Truth-Decay, G01-G10, memory-value, MCP tool-calling, AMB & memory_eval tests
 python3 -B scripts/verify-norma.py --tier l2 --json
 
-# l3: l2 + release property tests (--seeds 0:32), G11-G17, and SimFs sim_fs_cut_sweep() crash proof
+# l3: l2 + release property tests (--seeds 0:32), G11-G25, and SimFs sim_fs_cut_sweep() crash proof
 python3 -B scripts/verify-norma.py --tier l3 --json
 ```
 
-Pass `--include-perf` with `--tier l3` on an idle host to also run the combined `--ultra-strict` (`G01`–`G17`) gate pass:
+Pass `--include-perf` with `--tier l3` on an idle host to also run the combined `--ultra-strict` (`G01`–`G25`) gate pass:
 
 ```bash
 python3 -B scripts/verify-norma.py --tier l3 --include-perf --json

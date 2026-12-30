@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone fair AMB (Agent Memory Benchmark) adapter for Norma.
+"""Standalone fair AMB (Agent Memory Benchmark) adapter for Norma v2.
 
 Fairness & reliability invariants:
 - Strict default NORMA_AMB_RETURN_RAW=0: SearchResult.raw_response is always None
@@ -57,11 +57,28 @@ except ImportError:
     )
 
 DEFAULT_MAX_TOKENS = 4400
-MAX_ALLOWED_TOKENS = 8192
+MAX_ALLOWED_TOKENS = 16384
 
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{2})[-/](\d{2})(?!\d)")
 _LEADING_BRACKET_DATE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})(?:\s*\||\])")
-_FRAME_TAG_LINE_RE = re.compile(r"^\[/?[A-Z][A-Z0-9_]*\]$")
+_FRAME_TAG_LINE_RE = re.compile(
+    r"^\[(?:/?[A-Z][A-Z0-9_]*(?:\s+[a-z0-9_]+=\S+)*|!INCOMPLETE)\]$"
+)
+_NORM2_FACT_LINE_RE = re.compile(
+    r"^\[([cb]3:[0-9a-f]+)\s+E[0-3]\]\s+(\S+)\s+=\s+\"(.*)\"$"
+)
+_DOC_SLOT_RE = re.compile(r"^session:([^:]+):([^.]+)\.doc_(.+)$")
+
+
+def _normalize_durability(raw: str) -> str:
+    val = raw.strip().lower()
+    if val == "bulk-ingest":
+        return "bulk"
+    if val in ("normal", "full", "bulk"):
+        return val
+    raise ValueError(
+        f"durability must be normal|full|bulk, got {raw!r}"
+    )
 
 
 def _parse_bool_env(name: str, default: bool = False) -> bool:
@@ -165,26 +182,19 @@ class NormaProviderConfig:
     data_dir: Path | None = None
     space_id: str = "amb"
     max_tokens: int = DEFAULT_MAX_TOKENS
-    prefix_ratio: float = 0.0
     return_raw: bool = False
     timeout_s: float = 30.0
-    harness: str = "amb-adapter"
-    agent: str = "norma-amb"
     session: str = "default"
-    max_compile_rounds: int = 1
-    auto_deref_blobs: bool = False
+    durability: str = "normal"
 
     def __post_init__(self) -> None:
         if self.max_tokens < 64 or self.max_tokens > MAX_ALLOWED_TOKENS:
             raise ValueError(
                 f"max_tokens must be in 64..={MAX_ALLOWED_TOKENS}, got {self.max_tokens}"
             )
-        if not (0.0 <= self.prefix_ratio <= 0.8):
-            raise ValueError(
-                f"prefix_ratio must be in 0.0..=0.8, got {self.prefix_ratio}"
-            )
         if self.timeout_s <= 0:
             raise ValueError(f"timeout_s must be > 0, got {self.timeout_s}")
+        object.__setattr__(self, "durability", _normalize_durability(self.durability))
 
     @classmethod
     def from_env(
@@ -195,6 +205,7 @@ class NormaProviderConfig:
         space_id: str | None = None,
         max_tokens: int | None = None,
         return_raw: bool | None = None,
+        durability: str | None = None,
     ) -> NormaProviderConfig:
         env_return_raw = (
             return_raw
@@ -206,12 +217,18 @@ class NormaProviderConfig:
             if max_tokens is not None
             else int(os.environ.get("NORMA_AMB_MAX_TOKENS", str(DEFAULT_MAX_TOKENS)))
         )
+        env_durability = (
+            durability
+            if durability is not None
+            else os.environ.get("NORMA_AMB_DURABILITY", "normal")
+        )
         return cls(
             norma_bin=norma_bin or os.environ.get("NORMA_BIN", "norma"),
             data_dir=data_dir,
             space_id=space_id or os.environ.get("NORMA_AMB_SPACE", "amb"),
             max_tokens=env_max_tokens,
             return_raw=env_return_raw,
+            durability=env_durability,
         )
 
 
@@ -254,39 +271,109 @@ def pack_documents_to_budget(
     return packed, used
 
 
-def _extract_documents_from_compile_payload(payload: dict[str, Any]) -> list[Document]:
-    """Parse structured documents from a Norma mem_compile payload."""
+def _extract_item_content_and_meta(
+    item: dict[str, Any], idx: int
+) -> tuple[str, str, str | None, str | None, str | None, float, dict[str, Any]]:
+    claim = item.get("claim") if isinstance(item.get("claim"), dict) else None
+    content = str(
+        item.get("content") or item.get("text") or item.get("value") or ""
+    ).strip()
+    slot = str(item.get("slot") or (claim.get("slot") if claim else "") or "")
+    if not content and claim is not None:
+        payload = claim.get("payload")
+        if isinstance(payload, dict) and isinstance(payload.get("fact"), dict):
+            content = str(payload["fact"].get("value") or "").strip()
+    doc_id = str(
+        item.get("doc_id")
+        or item.get("atom_id")
+        or (claim.get("id") if claim else "")
+        or item.get("id")
+        or f"doc-{idx}"
+    )
+    session_id = item.get("session_id")
+    role = item.get("role")
+    m_slot = _DOC_SLOT_RE.match(slot)
+    if m_slot:
+        session_id = session_id or m_slot.group(1)
+        role = role or m_slot.group(2)
+        if not item.get("doc_id"):
+            doc_id = m_slot.group(3)
+    ts = item.get("timestamp") or item.get("date") or item.get("event_date")
+    iso = extract_iso_date(ts)
+    if iso is None and content:
+        m_lead = _LEADING_BRACKET_DATE_RE.match(content)
+        if m_lead:
+            iso = m_lead.group(1)
+    if "score" in item:
+        raw_score = item["score"]
+        scale = 1.0
+    elif "score_milli" in item:
+        raw_score = item["score_milli"]
+        scale = 0.001
+    else:
+        raw_score = 0.0
+        scale = 1.0
+    try:
+        score = float(raw_score) * scale
+    except (TypeError, ValueError):
+        score = 0.0
+    meta = {
+        k: v
+        for k, v in item.items()
+        if k
+        not in (
+            "doc_id",
+            "content",
+            "text",
+            "value",
+            "timestamp",
+            "score",
+            "claim",
+        )
+    }
+    return doc_id, content, iso, session_id, role, score, meta
+
+
+def _extract_documents_from_project_payload(payload: dict[str, Any]) -> list[Document]:
+    """Parse structured documents from a Norma v2 mem_project payload."""
     docs: list[Document] = []
 
-    raw_items = payload.get("documents") or payload.get("items") or payload.get("hits")
+    raw_items = (
+        payload.get("documents") or payload.get("items") or payload.get("hits")
+    )
+    hit_scores_by_slot: dict[str, float] = {}
     if isinstance(raw_items, list):
         for idx, item in enumerate(raw_items):
             if not isinstance(item, dict):
                 continue
-            content = str(item.get("content") or item.get("text") or item.get("value") or "").strip()
+            slot = str(
+                item.get("slot")
+                or (
+                    item["claim"].get("slot")
+                    if isinstance(item.get("claim"), dict)
+                    else ""
+                )
+                or ""
+            )
+            if slot and "score_milli" in item:
+                try:
+                    hit_scores_by_slot[slot] = float(item["score_milli"]) / 1000.0
+                except (TypeError, ValueError):
+                    pass
+            doc_id, content, iso, session_id, role, score, meta = (
+                _extract_item_content_and_meta(item, idx)
+            )
             if not content:
                 continue
-            doc_id = str(item.get("doc_id") or item.get("atom_id") or f"doc-{idx}")
-            ts = item.get("timestamp") or item.get("date") or item.get("event_date")
-            iso = extract_iso_date(ts)
-            score_val = item.get("score", item.get("score_milli", 0.0))
-            try:
-                score = float(score_val)
-            except (TypeError, ValueError):
-                score = 0.0
             docs.append(
                 Document(
                     doc_id=doc_id,
                     content=content,
                     timestamp=iso,
-                    session_id=item.get("session_id"),
-                    role=item.get("role"),
+                    session_id=session_id,
+                    role=role,
                     score=score,
-                    metadata={
-                        k: v
-                        for k, v in item.items()
-                        if k not in ("doc_id", "content", "text", "value", "timestamp", "score")
-                    },
+                    metadata=meta,
                 )
             )
         if docs:
@@ -296,6 +383,8 @@ def _extract_documents_from_compile_payload(payload: dict[str, Any]) -> list[Doc
     if not full_text:
         return docs
 
+    norm2_by_slot: dict[str, Document] = {}
+    ordered_lines: list[Document] = []
     for idx, line in enumerate(full_text.splitlines()):
         stripped = line.strip()
         if (
@@ -305,18 +394,55 @@ def _extract_documents_from_compile_payload(payload: dict[str, Any]) -> list[Doc
             or _FRAME_TAG_LINE_RE.match(stripped)
         ):
             continue
-        docs.append(
-            Document(
-                doc_id=f"line-{idx}",
-                content=stripped,
-                timestamp=None,
+        m_fact = _NORM2_FACT_LINE_RE.match(stripped)
+        if m_fact:
+            short_id, slot, val = m_fact.group(1), m_fact.group(2), m_fact.group(3)
+            m_slot = _DOC_SLOT_RE.match(slot)
+            doc_id = m_slot.group(3) if m_slot else short_id
+            session_id = m_slot.group(1) if m_slot else None
+            role = m_slot.group(2) if m_slot else None
+            m_lead = _LEADING_BRACKET_DATE_RE.match(val)
+            iso = m_lead.group(1) if m_lead else None
+            doc = Document(
+                doc_id=doc_id,
+                content=val,
+                timestamp=iso,
+                session_id=session_id,
+                role=role,
+                score=hit_scores_by_slot.get(slot, 0.0),
+                metadata={"slot": slot, "claim_short_id": short_id},
             )
-        )
-    return docs
+            norm2_by_slot[slot] = doc
+            ordered_lines.append(doc)
+        else:
+            ordered_lines.append(
+                Document(
+                    doc_id=f"line-{idx}",
+                    content=stripped,
+                    timestamp=None,
+                )
+            )
+
+    if hit_scores_by_slot and norm2_by_slot:
+        ranked: list[Document] = []
+        seen_slots: set[str] = set()
+        for item in raw_items if isinstance(raw_items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            slot = str(item.get("slot") or "")
+            if slot in norm2_by_slot and slot not in seen_slots:
+                seen_slots.add(slot)
+                ranked.append(norm2_by_slot[slot])
+        if ranked:
+            return ranked
+    return ordered_lines
+
+
+_extract_documents_from_compile_payload = _extract_documents_from_project_payload
 
 
 class NormaMemoryProvider:
-    """Fair AMB MemoryProvider backed by Norma MCP over stdio."""
+    """Fair AMB MemoryProvider backed by Norma v2 MCP over stdio."""
 
     def __init__(
         self,
@@ -332,7 +458,11 @@ class NormaMemoryProvider:
             if self.config.data_dir is None
             else Path(self.config.data_dir)
         )
-        self._data_dir.mkdir(parents=True, exist_ok=True)
+        self._data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            self._data_dir.chmod(0o700)
+        except OSError:
+            pass
         self._command = (
             list(command_override)
             if command_override is not None
@@ -341,12 +471,10 @@ class NormaMemoryProvider:
                 "--data-dir",
                 str(self._data_dir),
                 "mcp",
-                "--harness",
-                self.config.harness,
-                "--agent",
-                self.config.agent,
                 "--session",
                 self.config.session,
+                "--durability",
+                self.config.durability,
             ]
         )
         self._process_factory = process_factory
@@ -367,7 +495,12 @@ class NormaMemoryProvider:
                 )
             self._proc.start()
         if not self._initialized:
-            self._proc.initialize()
+            try:
+                self._proc.initialize()
+            except Exception:
+                self._proc.close()
+                self._proc = None
+                raise
             self._initialized = True
         return self._proc
 
@@ -377,24 +510,33 @@ class NormaMemoryProvider:
         *,
         space_id: str | None = None,
     ) -> int:
+        if not documents:
+            return 0
         proc = self._ensure_started()
         target_space = space_id or self.config.space_id
-        inserted = 0
+        calls: list[tuple[str, dict[str, Any]]] = []
         for idx, doc in enumerate(documents):
             formatted = format_document_content(doc.content, doc.timestamp)
-            subject = f"session:{doc.session_id or 'default'}:{doc.role or 'user'}"
-            args: dict[str, Any] = {
-                "space_id": target_space,
-                "kind": "state",
-                "subject": subject,
-                "slot": f"doc_{doc.doc_id or idx}",
-                "value": formatted,
-                "witness_kind": "tool_receipt",
-                "evidence_ref": f"amb:{doc.doc_id or idx}",
-            }
-            proc.call_tool("mem_assert", args)
-            inserted += 1
-        return inserted
+            doc_tag = doc.doc_id or str(idx)
+            slot = (
+                f"session:{doc.session_id or 'default'}:"
+                f"{doc.role or 'user'}.doc_{doc_tag}"
+            )
+            calls.append(
+                (
+                    "mem_claim",
+                    {
+                        "space": target_space,
+                        "slot": slot,
+                        "kind": "fact",
+                        "value": formatted,
+                        "trust": "verified",
+                        "evidence": f"amb:{doc_tag}",
+                    },
+                )
+            )
+        proc.call_tools_batch(calls)
+        return len(calls)
 
     def search(
         self,
@@ -411,24 +553,19 @@ class NormaMemoryProvider:
             max_tokens if max_tokens is not None else self.config.max_tokens,
             MAX_ALLOWED_TOKENS,
         )
+        target_space = space_id or self.config.space_id
         args: dict[str, Any] = {
-            "space_id": space_id or self.config.space_id,
+            "space": target_space,
             "query": query,
             "max_tokens": effective_budget,
-            "prefix_ratio": self.config.prefix_ratio,
-            "max_compile_rounds": self.config.max_compile_rounds,
-            "auto_deref_blobs": self.config.auto_deref_blobs,
         }
-        if question_date is not None and question_date.strip():
-            iso = extract_iso_date(question_date)
-            args["question_date"] = iso or question_date.strip()
         if reference_timestamp_ms is not None:
-            args["reference_timestamp_ms"] = int(reference_timestamp_ms)
+            args["as_of_ms"] = int(reference_timestamp_ms)
 
-        payload = proc.call_tool("mem_compile", args)
+        payload = proc.call_tool("mem_project", args)
         latency_ms = (time.monotonic() - t0) * 1000.0
 
-        parsed_docs = _extract_documents_from_compile_payload(payload)
+        parsed_docs = _extract_documents_from_project_payload(payload)
         packed_docs, retrieval_tokens = pack_documents_to_budget(
             parsed_docs, max_tokens=effective_budget
         )
@@ -442,16 +579,20 @@ class NormaMemoryProvider:
             else:
                 raw_response = json.dumps(payload, ensure_ascii=False)
 
+        meta: dict[str, Any] = {
+            "space_id": target_space,
+            "budget_tokens": effective_budget,
+            "return_raw": self.config.return_raw,
+        }
+        if question_date is not None and question_date.strip():
+            meta["question_date"] = extract_iso_date(question_date) or question_date.strip()
+
         return SearchResult(
             documents=packed_docs,
             raw_response=raw_response,
             retrieval_tokens=retrieval_tokens,
             latency_ms=latency_ms,
-            metadata={
-                "space_id": args["space_id"],
-                "budget_tokens": effective_budget,
-                "return_raw": self.config.return_raw,
-            },
+            metadata=meta,
         )
 
     def close(self) -> None:
@@ -476,6 +617,7 @@ try:
         DEFAULT_MAX_SHARDS,
         DEFAULT_UDS_BATCH_MAX_BYTES,
         DEFAULT_UDS_BATCH_MAX_ITEMS,
+        NormaBatchAmbProvider,
         NormaUdsAmbProvider,
         slice_document_exact,
     )
@@ -485,6 +627,7 @@ except ImportError:
         DEFAULT_MAX_SHARDS,
         DEFAULT_UDS_BATCH_MAX_BYTES,
         DEFAULT_UDS_BATCH_MAX_ITEMS,
+        NormaBatchAmbProvider,
         NormaUdsAmbProvider,
         slice_document_exact,
     )

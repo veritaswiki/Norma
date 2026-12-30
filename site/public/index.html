@@ -742,26 +742,28 @@
     </style>
   </head>
   <body>
-    <main class="wrap">
-      <header>
-        <a class="brand" href="/" aria-label="Norma"
-          ><svg
-            viewBox="0 0 36 36"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="4"
-          >
-            <path d="M4 32V5L31 31V4M13 32V23M22 13V4" />
-            <circle cx="31" cy="5" r="4" fill="#cc4d22" stroke="none" /></svg
-          >Norma</a
+    <header class="wrap">
+      <a class="brand" href="/" aria-label="Norma"
+        ><svg
+          viewBox="0 0 36 36"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="4"
         >
-        <nav>
-          <a class="hide-sm" href="#install" data-zh="安装">Install</a
-          ><a href="#evidence" data-zh="评测">Benchmarks</a
-          ><a class="hide-sm" href="#codex">Codex MCP</a><button id="lang">中文</button
-          ><a href="https://github.com/veritaswiki/Norma">GitHub ↗</a>
-        </nav>
-      </header>
+          <path d="M4 32V5L31 31V4M13 32V23M22 13V4" />
+          <circle cx="31" cy="5" r="4" fill="#cc4d22" stroke="none" /></svg
+        >Norma</a
+      >
+      <nav>
+        <a class="hide-sm" href="#install" data-zh="安装">Install</a
+        ><a href="#v2" data-zh="v2 内核">v2 Engine</a
+        ><a href="#evidence" data-zh="评测">Benchmarks</a
+        ><a class="hide-sm" href="#codex">Codex MCP</a
+        ><button type="button" id="lang">中文</button
+        ><a href="https://github.com/veritaswiki/Norma">GitHub ↗</a>
+      </nav>
+    </header>
+    <main class="wrap">
       <section class="hero">
         <div class="intro">
           <a
@@ -800,7 +802,7 @@
           <div class="row">
             <span class="label" data-zh="交互模拟 · API 端口"
               >Simulation / API port</span
-            ><button class="reset" id="reset">
+            ><button type="button" class="reset" id="reset">
               ↺ <span data-zh="重置">Reset</span>
             </button>
           </div>
@@ -861,15 +863,15 @@
             </svg>
           </div>
           <div class="steps">
-            <button data-zh="01 写入">01 Record</button
-            ><button data-zh="02 替换">02 Replace</button
-            ><button data-zh="03 冲突">03 Conflict</button>
+            <button type="button" data-zh="01 写入">01 Record</button
+            ><button type="button" data-zh="02 替换">02 Replace</button
+            ><button type="button" data-zh="03 冲突">03 Conflict</button>
           </div>
           <div aria-live="polite">
             <div class="result"></div>
             <div class="bottom">
               <p id="explain"></p>
-              <button class="advance"></button>
+              <button type="button" class="advance"></button>
             </div>
           </div>
         </div>
@@ -890,7 +892,7 @@
           <article>
             <div class="row">
               <small>Linux x86-64 · Bash · v0.4.4</small
-              ><button class="copy" data-zh="复制命令">Copy command</button>
+              ><button type="button" class="copy" data-zh="复制命令">Copy command</button>
             </div>
             <pre>
 (set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")</pre>
@@ -986,7 +988,7 @@
             <article>
               <div class="row">
                 <small>Bash</small
-                ><button class="copy" data-zh="复制">Copy</button>
+                ><button type="button" class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
 sha256sum -c norma-0.4.4-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.4-linux-x86_64.pyz --install</pre>
@@ -1006,7 +1008,7 @@ sha256sum -c norma-0.4.4-linux-x86_64.pyz.sha256 &amp;&amp; python3 norma-0.4.4-
             <article>
               <div class="row">
                 <small>Codex CLI</small
-                ><button class="copy" data-zh="复制">Copy</button>
+                ><button type="button" class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
 python3 norma-0.4.4-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-preview</pre>
@@ -1025,7 +1027,7 @@ python3 norma-0.4.4-linux-x86_64.pyz --codex-add &amp;&amp; codex mcp get norma-
             <article>
               <div class="row">
                 <small>Bash</small
-                ><button class="copy" data-zh="复制">Copy</button>
+                ><button type="button" class="copy" data-zh="复制">Copy</button>
               </div>
               <pre>
 codex mcp remove norma-preview
@@ -1084,10 +1086,103 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
           </dd>
         </dl>
       </section>
+      <section class="band" id="v2">
+        <div>
+          <small data-zh="05 / Norma v2.0 · 纯 Blood 内核"
+            >05 / Norma v2.0 · Pure Blood</small
+          >
+          <h2 data-zh="因果 DAG 记忆内核">Causal DAG core.</h2>
+          <p
+            data-zh="源码分支已升级至纯 Blood（0.0.26）实现的 5 包因果 Merkle-DAG（State = fold(Log)）：零 unsafe、零 FFI，编译器强制包级能力边界，收敛为 4 个扁平 Schema MCP 工具与 25 项确定性门禁。"
+          >
+            On main, Norma v2 collapses the engine into a 5-package pure-Blood
+            (0.0.26) Causal Merkle-DAG (State = fold(Log)): zero unsafe, zero
+            FFI, compiler-enforced capabilities, 4 flat-schema MCP tools, and 25
+            deterministic verification gates.
+          </p>
+          <p>
+            <a
+              href="https://github.com/veritaswiki/Norma/blob/main/docs/source-preview.md"
+              data-zh="源码预览与构建说明 ↗"
+              >Source preview &amp; build guide ↗</a
+            >
+          </p>
+        </div>
+        <div class="stats">
+          <div class="stat-card">
+            <small data-zh="对抗与效能门禁 · G01–G25"
+              >Deterministic gates · G01–G25</small
+            >
+            <b>25/25</b>
+            <span
+              class="stat-meta"
+              data-zh="0 unsafe · 0 FFI · 0 lint 告警"
+              >0 unsafe · 0 FFI · 0 lint findings</span
+            >
+            <span
+              class="stat-desc"
+              data-zh="覆盖 Anc_E0 反洗白、跨字段分裂密钥防火墙（redact_claim_payload）、作用域格遮蔽、CRDT 收敛与 16K MCP JSON 边界。"
+              >Covers Anc_E0 anti-laundering, cross-field split-secret firewall,
+              scope-lattice shadowing, CRDT convergence, and 16K MCP JSON.</span
+            >
+          </div>
+          <div class="stat-card">
+            <small data-zh="10,050 条记忆投影延迟 · G08"
+              >10,050-claim projection · G08</small
+            >
+            <b>196 µs</b>
+            <span
+              class="stat-meta"
+              data-zh="p99 投影 · 写入 p99 77 µs · 23 MiB RSS"
+              >p99 project · claim p99 77 µs · 23 MiB RSS</span
+            >
+            <span
+              class="stat-desc"
+              data-zh="O(1) 增量索引与有序真值归并、KV 缓存 NORM/2 前缀复用、since_seq 因果增量投影与 stat 缓存区间锚点。"
+              >O(1) incremental index &amp; sorted truth merge, KV-cached NORM/2
+              prefix reuse, since_seq causal deltas, and stat-cached anchors.</span
+            >
+          </div>
+          <div class="stat-card">
+            <small data-zh="断电崩溃恢复矩阵 · SimFs"
+              >Power-loss crash proof · SimFs</small
+            >
+            <b>720/720</b>
+            <span
+              class="stat-meta"
+              data-zh="22 条 I/O 切断边界 · 0 数据损坏"
+              >22 I/O cut edges · 0 corruptions</span
+            >
+            <span
+              class="stat-desc"
+              data-zh="3 文件本地持久化（norma.log、分块 zstd v3 norma.snap、norma.blobs），配合 ReadOnlyFs 零写盘保证。"
+              >3-file local persistence (norma.log, chunked zstd v3 norma.snap,
+              norma.blobs) with compile-time ReadOnlyFs enforcement.</span
+            >
+          </div>
+          <div class="stat-card">
+            <small data-zh="双语与同义状态评测 · 1,800 组"
+              >Bilingual &amp; state eval · 1,800</small
+            >
+            <b>100%</b>
+            <span
+              class="stat-meta"
+              data-zh="精确 120/120 · 中文 120/120 · 改写 115/120"
+              >Exact 120/120 · ZH 120/120 · Paraphrase 115/120</span
+            >
+            <span
+              class="stat-desc"
+              data-zh="零外部模型与零向量依赖，内置 184 组中英概念同义集、双词短语与 SymSpell 纠错，冷重启 0 翻转。"
+              >Zero LLM or embedding dependency; 184 built-in EN/ZH concept
+              synsets, bigrams, and SymSpell edit-1 with 0 cold-reopen flips.</span
+            >
+          </div>
+        </div>
+      </section>
       <section class="band" id="evidence">
         <div>
-          <small data-zh="05 / 严公平评测 · v0.4.3"
-            >05 / Strict fair benchmarks · v0.4.3</small
+          <small data-zh="06 / 严公平公开基准 · v0.4.3"
+            >06 / Strict fair benchmarks · v0.4.3</small
           >
           <h2 data-zh="看原始证据">Check the data.</h2>
           <p
@@ -1222,10 +1317,12 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
                     <span class="bench-cell-label" data-zh="差值">Delta</span
                     >+17.01 pp
                   </td>
-                  <td>
-                    sharegpt-en 100.0%, sharegpt-zh 98.0%, swe-chat-pt 72.22%,
-                    pi-sessions 47.00% (p50 248ms), funes-memory 46.67% (p50
-                    52.6ms)
+                  <td
+                    data-zh="聚合 6 分片（676 题）：含 sharegpt-en 100.0%、sharegpt-zh 98.0%、swe-chat-pt 72.22%、pi-sessions 47.00%（p50 248ms）、funes-memory 46.67%（p50 52.6ms）"
+                  >
+                    6 slices aggregated (676 Qs), incl. sharegpt-en 100.0%,
+                    sharegpt-zh 98.0%, swe-chat-pt 72.22%, pi-sessions 47.00%
+                    (p50 248ms), funes-memory 46.67% (p50 52.6ms)
                   </td>
                 </tr>
                 <tr>
@@ -1336,35 +1433,39 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
           </p>
         </div>
       </section>
-      <footer>
-        <span>Norma · Apache-2.0</span
-        ><a
-          href="https://github.com/veritaswiki/Norma/issues"
-          data-zh="反馈问题 ↗"
-          >Report an issue ↗</a
-        >
-      </footer>
     </main>
+    <footer class="wrap">
+      <span>Norma · Apache-2.0</span
+      ><a
+        href="https://github.com/veritaswiki/Norma/issues"
+        data-zh="反馈问题 ↗"
+        >Report an issue ↗</a
+      >
+    </footer>
     <script>
       const $ = (s) => document.querySelector(s),
         all = (s) => document.querySelectorAll(s);
-      let zh = location.search === "?lang=zh",
+      let zh = new URLSearchParams(location.search).get("lang") === "zh",
         step = 0;
+      const titles = [
+        "Norma — Local memory for AI agents",
+        "Norma — 智能体本地因果记忆引擎",
+      ];
       const lines = [
         'svc:api.port = "8080"',
         'svc:api.port = "9090"',
-        "!CONFLICT → PROBE_REQUIRED",
+        "[!CONFLICT slot=svc:api.port => ARBITRATION_REQUIRED]",
       ];
       const notes = [
         [
-          "First observation saved. Keep its record ID.",
-          "9090 replaces the original ID. 8080 leaves context.",
-          "7070 has no replacement ID. Verify before connecting.",
+          "First observation saved. Keep its claim ID.",
+          "9090 supersedes the original ID (--causes). 8080 leaves context.",
+          "7070 has no causal parent. Value-free conflict requires arbitration.",
         ],
         [
-          "记录 8080，保留这条记录的 ID。",
-          "9090 明确替换旧记录，上下文不再包含 8080。",
-          "7070 未指定替换对象。请先核实服务。",
+          "记录 8080，保留这条声明的 ID。",
+          "9090 通过 --causes 替换旧记录，上下文不再包含 8080。",
+          "7070 未声明因果前驱，输出无值冲突标记并等待仲裁。",
         ],
       ];
       const buttons = [
@@ -1387,6 +1488,7 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
       }
       function language() {
         document.documentElement.lang = zh ? "zh-CN" : "en";
+        document.title = titles[+zh];
         $("#lang").textContent = zh ? "EN" : "中文";
         all("[data-zh]").forEach((el) => {
           el.dataset.en ??= el.textContent;
@@ -1396,10 +1498,14 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
       }
       $("#lang").onclick = () => {
         zh = !zh;
+        const params = new URLSearchParams(location.search);
+        if (zh) params.set("lang", "zh");
+        else params.delete("lang");
+        const qs = params.toString();
         history.replaceState(
           null,
           "",
-          (zh ? "/?lang=zh" : "/") + location.hash,
+          location.pathname + (qs ? "?" + qs : "") + location.hash,
         );
         language();
       };
@@ -1423,7 +1529,7 @@ python3 norma-0.4.4-linux-x86_64.pyz --uninstall</pre>
           (b.onclick = async () => {
             let pre = b.closest("article").querySelector("pre");
             try {
-              await navigator.clipboard.writeText(pre.textContent);
+              await navigator.clipboard.writeText(pre.textContent.trim());
               b.textContent = zh ? "已复制" : "Copied!";
             } catch {
               let r = document.createRange();

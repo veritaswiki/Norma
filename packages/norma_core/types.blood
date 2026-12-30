@@ -14,12 +14,9 @@ pub const MAX_PROCEDURE_STEPS: u64 = 4u64
 pub enum CoreError {
     InvalidClaim { field: str, reason: str }
     PinkElephantGuard { slot: str }
-    ClaimTooLarge { tokens: u32, max_tokens: u32 }
     BudgetOutOfRange { tokens: u32 }
-    BudgetTooSmall { min_needed: u32, budget: u32 }
     SecretRejected { rule_id: str }
     StaleResurrectionBlocked { slot: str }
-    SelfPromotionBlocked { reason: str }
     InvalidDate { reason: str }
 }
 
@@ -27,13 +24,10 @@ impl std.Show for CoreError {
     fn show(x: CoreError, mut s: str) {
         match x {
             .InvalidClaim { field, reason } => s.push("invalid $field: $reason")
-            .PinkElephantGuard { slot } => s.push("forbid rule on '$slot' requires a non-empty redirect")
-            .ClaimTooLarge { tokens, max_tokens } => s.push("claim tokens $tokens exceeds max $max_tokens")
+            .PinkElephantGuard { slot } => s.push("forbid rule on '$slot' requires a non-empty redirect (pass --redirect <alternative>)")
             .BudgetOutOfRange { tokens } => s.push("budget $tokens out of range ($MIN_BUDGET_TOKENS..=$MAX_BUDGET_TOKENS)")
-            .BudgetTooSmall { min_needed, budget } => s.push("budget $budget too small (need $min_needed)")
             .SecretRejected { rule_id } => s.push("secret rejected by rule $rule_id")
-            .StaleResurrectionBlocked { slot } => s.push("stale resurrection blocked for slot $slot")
-            .SelfPromotionBlocked { reason } => s.push("self-promotion blocked: $reason")
+            .StaleResurrectionBlocked { slot } => s.push("stale resurrection blocked for slot $slot (pass --causes <tip_id>, --read-cut-seq <seq>, or --override-stale)")
             .InvalidDate { reason } => s.push("invalid date: $reason")
         }
     }
@@ -138,6 +132,25 @@ pub fn Scope.canonical_str(s: Scope) -> str {
 }
 pub fn Claim.short_id(c: Claim) -> str { if c.id.len() >= 11u64 { c.id[0..11].clone() } else { c.id.clone() } }
 
+pub fn normalize_b3_hex(hex: str) -> str {
+    let l = std.text.ascii_lower_str(std.text.trim(hex))
+    try { std.text.strip_prefix(l, "b3:")? } catch { std.NotFound { .. } => l }
+}
+
+pub fn validate_blake3_hex_64(raw: str) -> str fails { CoreError } {
+    let h = normalize_b3_hex(raw)
+    let bs = std.bytes.of_str(h)
+    if bs.len() != 64u64 {
+        fail CoreError.InvalidClaim { field: "anchor_digest", reason: "expected 64 hexadecimal BLAKE3 digits" }
+    }
+    for b in bs {
+        if !std.text.is_ascii_hexdigit(b) {
+            fail CoreError.InvalidClaim { field: "anchor_digest", reason: "contains non-hexadecimal character" }
+        }
+    }
+    h
+}
+
 pub fn anchor_check_key(a: Anchor) -> Option<str> {
     match a {
         .FileDigest { path, blake3_hex } => .Some("$path\x00$blake3_hex")
@@ -216,6 +229,44 @@ priv fn has_visible_text(s: str) -> bool {
 }
 priv fn require_visible(field: str, val: str) fails { CoreError } {
     if !has_visible_text(val) { fail CoreError.InvalidClaim { field: field.clone(), reason: "must contain visible text" } }
+}
+
+priv fn validate_anchor_path_and_hex(path: str, blake3_hex: str) fails { CoreError } {
+    require_visible("anchor.path", path)?
+    for b in std.bytes.of_str(path) {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail CoreError.InvalidClaim { field: "anchor.path", reason: "contains forbidden control character" }
+        }
+    }
+    let h = normalize_b3_hex(blake3_hex)
+    let hbs = std.bytes.of_str(h)
+    if hbs.is_empty() || hbs.len() > 64u64 {
+        fail CoreError.InvalidClaim { field: "anchor.blake3_hex", reason: "expected 1..=64 hex digits" }
+    }
+    for b in hbs {
+        if !std.text.is_ascii_hexdigit(b) {
+            fail CoreError.InvalidClaim { field: "anchor.blake3_hex", reason: "contains non-hexadecimal character" }
+        }
+    }
+}
+
+pub fn validate_anchors(anchors: [Anchor]) fails { CoreError } {
+    for a in anchors {
+        match a {
+            .FileDigest { path, blake3_hex } => validate_anchor_path_and_hex(path, blake3_hex)?
+            .RegionDigest { path, start_marker, end_marker, blake3_hex } => {
+                validate_anchor_path_and_hex(path, blake3_hex)?
+                require_visible("anchor.start_marker", start_marker)?
+                if compile_marker_re(start_marker).is_none() {
+                    fail CoreError.InvalidClaim { field: "anchor.start_marker", reason: "invalid re: regex marker" }
+                }
+                if !end_marker.is_empty() && compile_marker_re(end_marker).is_none() {
+                    fail CoreError.InvalidClaim { field: "anchor.end_marker", reason: "invalid re: regex marker" }
+                }
+            }
+            .LeaseUntilMs { .. } => {}
+        }
+    }
 }
 
 pub fn validate_payload(slot: str, payload: Payload) fails { CoreError } {

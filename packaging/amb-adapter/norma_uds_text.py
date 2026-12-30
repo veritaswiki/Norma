@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Text slicing, tagging, compact indexing, and NRM2 UDS transport helpers for Norma AMB."""
+"""Text slicing, tagging, compact indexing, and Norma v2 binary helpers for AMB."""
 
 from __future__ import annotations
 
@@ -13,8 +13,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import socket
-import struct
 from typing import Any
 
 try:
@@ -80,20 +78,11 @@ except Exception:
     _TIKTOKEN_ENC = None
 
 
-NRM2_MAGIC = b"NRM2"
-NRM2_VERSION = 1
-NRM2_HEADER_STRUCT = struct.Struct("<4sHHHHIQ")
-UDS_OPCODE_PING = 1
-UDS_OPCODE_RECALL = 6
-UDS_OPCODE_ASSERT_BATCH = 8
-UDS_OPCODE_SHUTDOWN = 11
-
-DEFAULT_DURABILITY = "bulk-ingest"
+DEFAULT_DURABILITY = "bulk"
 DEFAULT_MAX_ATOM_TOKENS = 195
-DEFAULT_UDS_BATCH_MAX_ITEMS = 8192
-DEFAULT_UDS_BATCH_MAX_BYTES = 12 * 1024 * 1024
+DEFAULT_UDS_BATCH_MAX_ITEMS = 32
+DEFAULT_UDS_BATCH_MAX_BYTES = 220 * 1024
 DEFAULT_MAX_SHARDS = 1
-DEFAULT_AUTO_CLI_SLICE_LIMIT = 5000
 FUZZY_TRGM_THRESHOLD = 0.45
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
@@ -154,7 +143,7 @@ def _count_context_tokens(text: str) -> int:
 
 
 def _norma_estimate_tokens(text: str) -> int:
-    """Exact mirror of crates/norma-core/src/budget.rs::TokenCounter."""
+    """Exact mirror of packages/norma_core/budget.blood::TokenCounter."""
     if not text:
         return 0
     raw = text.encode("utf-8")
@@ -455,43 +444,8 @@ def _resolve_norma_bin(explicit: str | Path | None = None) -> Path:
     searched = ", ".join(str(c) for c in candidates)
     raise FileNotFoundError(
         f"Norma binary not found (searched: {searched}). "
-        "Build with `cargo build --release --locked -p norma-cli` or set NORMA_BIN."
+        "Build with `blood build --release norma_cli.main -o target/release/norma` or set NORMA_BIN."
     )
-
-
-def _recv_exact(conn: socket.socket, n: int) -> bytes:
-    chunks: list[bytes] = []
-    remaining = n
-    while remaining > 0:
-        part = conn.recv(remaining)
-        if not part:
-            raise RuntimeError("Unexpected EOF reading NRM2 UDS response")
-        chunks.append(part)
-        remaining -= len(part)
-    return b"".join(chunks)
-
-
-def _uds_call(
-    sock_path: Path,
-    opcode: int,
-    payload: dict[str, Any],
-    request_id: int,
-    timeout: float = 180.0,
-) -> tuple[int, dict[str, Any]]:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    header = NRM2_HEADER_STRUCT.pack(
-        NRM2_MAGIC, NRM2_VERSION, 0, opcode, 0, len(body), request_id
-    )
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(timeout)
-        conn.connect(str(sock_path))
-        conn.sendall(header + body)
-        raw_hdr = _recv_exact(conn, NRM2_HEADER_STRUCT.size)
-        magic, _ver, _flags, _op, status, plen, _rid = NRM2_HEADER_STRUCT.unpack(raw_hdr)
-        if magic != NRM2_MAGIC:
-            raise RuntimeError(f"Invalid NRM2 response magic: {magic!r}")
-        raw_body = _recv_exact(conn, plen) if plen else b"{}"
-        return status, json.loads(raw_body.decode("utf-8"))
 
 
 class _CompactSliceIndex:

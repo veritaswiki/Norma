@@ -13,14 +13,6 @@ priv fn redact_or_mask(mut redactor: norma_core.Redactor, text: str) -> str {
     match try redactor.redact_text(text, .Redact) { .Ok((clean, _)) => clean, .Err(_) => "[REDACTED]" }
 }
 
-priv fn redact_in_place(mut redactor: norma_core.Redactor, mut text: str) {
-    if text.len() < 7u64 { return }
-    match try redactor.redact_text(text, .Redact) {
-        .Ok((clean, hits)) => { if !hits.is_empty() { text = clean } }
-        .Err(_) => { text = "[REDACTED]" }
-    }
-}
-
 priv fn truncate_utf8_bytes(text: str, max_bytes: u64) -> str {
     if text.len() <= max_bytes { return text.clone() }
     let suffix = "...[truncated]"
@@ -35,12 +27,29 @@ pub fn scrub_egress_text(mut redactor: norma_core.Redactor, text: str, max_bytes
 }
 
 priv fn bytes_may_have_secret_tag(bs: [u8]) -> bool {
-    for b in bs { if b == '@' || b == '\\' { return true } }
+    if bs.len() < 2u64 { return false }
+    for i in 0u64..(bs.len() - 1u64) {
+        let b = bs[i]; let n = bs[i + 1u64]
+        if (b == '@' && (n == 's' || n == 'S')) || (b == '\\' && (n == 'u' || n == 'U')) { return true }
+    }
+    false
+}
+
+priv fn has_secret_tag_ci(text: str) -> bool {
+    let bs = std.bytes.of_str(text)
+    if bs.len() < 8u64 { return false }
+    let pat = b"@secret:"
+    for i in 0u64..=(bs.len() - 8u64) {
+        if bs[i] == '@' {
+            let ok = for j in 1u64..8u64 { if std.text.ascii_lower(bs[i + j]) != pat[j] { break false } } else { true }
+            if ok { return true }
+        }
+    }
     false
 }
 
 priv fn check_ingress_str(mut redactor: norma_core.Redactor, text: str, mode: norma_core.RedactMode) fails { IngressReject } {
-    if std.text.contains(std.text.ascii_lower_str(text), "@secret:") {
+    if has_secret_tag_ci(text) {
         fail IngressReject { rule_id: "secret_tag" }
     }
     if mode == .StrictReject {
@@ -109,11 +118,21 @@ priv fn scrub_handle_vec(mut r: norma_core.Redactor, mut xs: Vec<str>) -> bool {
     hit
 }
 
+priv fn mask_payload_with_tag(payload: norma_core.Payload, tag: str) -> norma_core.Payload {
+    match payload {
+        .Fact { value_type, cardinality, .. } => .Fact { value: tag.clone(), value_type: value_type, cardinality: cardinality }
+        .Rule { forbid, redirect, pin, .. } => .Rule { forbid: forbid, rule: tag.clone(), redirect: if redirect.is_some() { .Some(tag.clone()) } else { .None }, pin: pin }
+        .Procedure { .. } => .Procedure { triggers: [], steps: [tag.clone()], expect: tag.clone() }
+        .Blob { blob_id, .. } => .Blob { blob_id: blob_id.clone(), hint: tag.clone() }
+        .Retract { .. } => .Retract { reason: tag.clone() }
+    }
+}
+
 priv fn scrub_claim_cached(mut r: norma_core.Redactor, mut c: norma_core.Claim, mut clean_ids: Set<str>) -> bool {
     if !c.id.is_empty() && clean_ids.contains_str(c.id) { return false }
     let h1 = redact_in_place_hit(mut r, mut c.space); let h2 = redact_in_place_hit(mut r, mut c.slot)
     let h3 = redact_in_place_hit(mut r, mut c.session); let h4 = redact_in_place_hit(mut r, mut c.evidence)
-    let h5 = match try r.redact_payload(c.payload, .Redact) { .Ok((p, hits)) => if !hits.is_empty() { c.payload = p; true } else { false }, .Err(_) => true }
+    let h5 = match try r.redact_claim_payload(c.slot, c.payload, .Redact) { .Ok((p, hits)) => if !hits.is_empty() { c.payload = p; true } else { false }, .Err(_) => true }
     let hs1 = scrub_opt_str_hit(mut r, mut c.scope.workspace); let hs2 = scrub_opt_str_hit(mut r, mut c.scope.repo)
     let hs3 = scrub_opt_str_hit(mut r, mut c.scope.task); let hs4 = scrub_opt_str_hit(mut r, mut c.scope.session)
     let hc = scrub_handle_vec(mut r, mut c.causes); let hb = scrub_handle_vec(mut r, mut c.blobs)
@@ -123,7 +142,7 @@ priv fn scrub_claim_cached(mut r: norma_core.Redactor, mut c: norma_core.Claim, 
     let comb_rule: Option<str> = if comb.len() >= 7u64 {
         match try r.redact_text(comb, .Redact) { .Ok((_, hits)) => if !hits.is_empty() { .Some("[REDACTED:${hits[0].rule_id}]") } else { .None }, .Err(_) => .Some("[REDACTED]") }
     } else { .None }
-    if comb_rule is .Some(tag) { if c.payload is .Fact { value_type, cardinality, .. } { c.payload = .Fact { value: tag.clone(), value_type: value_type, cardinality: cardinality } } }
+    if comb_rule is .Some(tag) { c.payload = mask_payload_with_tag(c.payload, tag) }
     let any_hit = h1 || h2 || h3 || h4 || h5 || hm || comb_rule.is_some()
     if !any_hit && !c.id.is_empty() { if clean_ids.len() >= 4_096u64 { clean_ids = Set.new() }; let _ = clean_ids.insert(c.id.clone()) }
     any_hit
@@ -135,57 +154,72 @@ priv fn scrub_project_resp(
     mut clean_ids: Set<str>,
     mut clean_prefixes: Set<str>,
     mut clean_slots: Set<str>,
-    reveal_contested: bool,
+    _reveal_contested: bool,
+    verbose: bool = true,
 ) {
     let _sp_hit = scrub_slot_cached(mut r, mut p.space, mut clean_slots)
-    let all_hits_clean = true
     for i in 0u64..p.hits.len() {
         let was_clean = !p.hits[i].claim.id.is_empty() && clean_ids.contains_str(p.hits[i].claim.id)
         if !was_clean {
+            let old_line = if p.hits[i].line.is_empty() { norma_core.format_claim_line(p.hits[i].claim) } else { p.hits[i].line.clone() }
             let h_hit = scrub_claim_cached(mut r, mut p.hits[i].claim, mut clean_ids)
-            let l_hit = redact_in_place_hit(mut r, mut p.hits[i].line)
-            if h_hit || l_hit { all_hits_clean = false }
+            if h_hit {
+                let new_line = norma_core.format_claim_line(p.hits[i].claim)
+                p.hits[i].line = new_line.clone()
+                if old_line != new_line && !old_line.is_empty() {
+                    if std.text.contains(p.full_text, old_line) { p.full_text = std.text.replace(p.full_text, old_line, new_line) }
+                    if verbose {
+                        if std.text.contains(p.delta_block, old_line) { p.delta_block = std.text.replace(p.delta_block, old_line, new_line) }
+                        if std.text.contains(p.prefix_block, old_line) { p.prefix_block = std.text.replace(p.prefix_block, old_line, new_line) }
+                        if std.text.contains(p.delta_since_block, old_line) { p.delta_since_block = std.text.replace(p.delta_since_block, old_line, new_line) }
+                    }
+                }
+            }
+            if verbose { let _ = redact_in_place_hit(mut r, mut p.hits[i].line) }
         }
-        for j in 0u64..p.hits[i].blobs.len() {
-            if redact_in_place_hit(mut r, mut p.hits[i].blobs[j].hint) { all_hits_clean = false }
+        if verbose {
+            for j in 0u64..p.hits[i].blobs.len() {
+                let _ = redact_in_place_hit(mut r, mut p.hits[i].blobs[j].hint)
+            }
         }
     }
-    let all_conflicts_clean = true
     for i in 0u64..p.conflicts.len() {
-        if scrub_slot_cached(mut r, mut p.conflicts[i].slot, mut clean_slots) { all_conflicts_clean = false }
+        let _ = scrub_slot_cached(mut r, mut p.conflicts[i].slot, mut clean_slots)
     }
-    let pref_hit = if !p.prefix_hash.is_empty() && clean_prefixes.contains_str(p.prefix_hash) {
-        false
-    } else if p.prefix_block.is_empty() {
-        false
-    } else {
-        let hit = redact_in_place_hit(mut r, mut p.prefix_block)
-        if !hit && !p.prefix_hash.is_empty() {
-            if clean_prefixes.len() >= 1_024u64 { clean_prefixes = Set.new() }
-            let _ = clean_prefixes.insert(p.prefix_hash.clone())
+    if !verbose {
+        let prefix_only = p.delta_block.is_empty() && p.handles_block.is_empty() && p.delta_since_block.is_empty()
+        let skip_full = prefix_only && !p.prefix_hash.is_empty() && clean_prefixes.contains_str(p.prefix_hash)
+        if !skip_full && !p.full_text.is_empty() {
+            let ft_hit = redact_in_place_hit(mut r, mut p.full_text)
+            if !ft_hit && prefix_only && !p.prefix_unchanged && !p.prefix_hash.is_empty() {
+                if clean_prefixes.len() >= 1_024u64 { clean_prefixes = Set.new() }
+                let _ = clean_prefixes.insert(p.prefix_hash.clone())
+            }
         }
-        hit
-    }
-    let ds_hit = if p.delta_since_block.is_empty() { false } else { redact_in_place_hit(mut r, mut p.delta_since_block) }
-    let hdl_hit = if p.handles_block.is_empty() { false } else { redact_in_place_hit(mut r, mut p.handles_block) }
-    let del_hit = if !reveal_contested && all_hits_clean && all_conflicts_clean && p.handles_block.is_empty() && p.delta_since_block.is_empty() {
-        false
     } else {
-        redact_in_place_hit(mut r, mut p.delta_block)
+        let pref_hit = if !p.prefix_hash.is_empty() && clean_prefixes.contains_str(p.prefix_hash) {
+            false
+        } else if p.prefix_block.is_empty() {
+            false
+        } else {
+            let hit = redact_in_place_hit(mut r, mut p.prefix_block)
+            if !hit && !p.prefix_hash.is_empty() {
+                if clean_prefixes.len() >= 1_024u64 { clean_prefixes = Set.new() }
+                let _ = clean_prefixes.insert(p.prefix_hash.clone())
+            }
+            hit
+        }
+        let ds_hit = if p.delta_since_block.is_empty() { false } else { redact_in_place_hit(mut r, mut p.delta_since_block) }
+        let hdl_hit = if p.handles_block.is_empty() { false } else { redact_in_place_hit(mut r, mut p.handles_block) }
+        let del_hit = if p.delta_block.is_empty() { false } else { redact_in_place_hit(mut r, mut p.delta_block) }
+        if pref_hit || ds_hit || hdl_hit || del_hit { let _ = redact_in_place_hit(mut r, mut p.full_text) }
     }
-    if pref_hit || ds_hit || hdl_hit || del_hit { redact_in_place(mut r, mut p.full_text) }
-    for i in 0u64..p.emitted_blobs.len() {
-        if !norma_core.is_safe_handle_token(p.emitted_blobs[i]) { redact_in_place(mut r, mut p.emitted_blobs[i]) }
-    }
-    for i in 0u64..p.overflow_handles.len() {
-        if !norma_core.is_safe_handle_token(p.overflow_handles[i]) { redact_in_place(mut r, mut p.overflow_handles[i]) }
-    }
+    let _ = scrub_handle_vec(mut r, mut p.emitted_blobs)
+    let _ = scrub_handle_vec(mut r, mut p.overflow_handles)
     if p.evidence is .Some(ev) {
         let e2 = ev.clone()
-        for i in 0u64..e2.coverage_gaps.len() { redact_in_place(mut r, mut e2.coverage_gaps[i]) }
-        for i in 0u64..e2.unexpanded_blobs.len() {
-            if !norma_core.is_safe_handle_token(e2.unexpanded_blobs[i]) { redact_in_place(mut r, mut e2.unexpanded_blobs[i]) }
-        }
+        for i in 0u64..e2.coverage_gaps.len() { let _ = redact_in_place_hit(mut r, mut e2.coverage_gaps[i]) }
+        let _ = scrub_handle_vec(mut r, mut e2.unexpanded_blobs)
         for i in 0u64..e2.arbitration_slots.len() { let _ = scrub_slot_cached(mut r, mut e2.arbitration_slots[i].slot, mut clean_slots) }
         p.evidence = .Some(e2)
     }
@@ -201,32 +235,26 @@ priv fn scrub_project_resp(
 priv fn scrub_deref_resp(mut r: norma_core.Redactor, mut d: norma_store.DerefResponse, mut clean_ids: Set<str>) {
     for i in 0u64..d.claims.len() { let _ = scrub_claim_cached(mut r, mut d.claims[i], mut clean_ids) }
     for i in 0u64..d.provenance.len() { let _ = scrub_claim_cached(mut r, mut d.provenance[i], mut clean_ids) }
-    for i in 0u64..d.not_found.len() {
-        if !norma_core.is_safe_handle_token(d.not_found[i]) { redact_in_place(mut r, mut d.not_found[i]) }
-    }
+    let _ = scrub_handle_vec(mut r, mut d.not_found)
     for i in 0u64..d.blobs.len() {
-        redact_in_place(mut r, mut d.blobs[i].meta.hint)
-        if d.blobs[i].text_utf8 is .Some(txt) {
-            if txt.len() >= 7u64 {
-                match try r.redact_text(txt, .Redact) {
-                    .Ok((clean, hits)) => { if !hits.is_empty() { d.blobs[i].text_utf8 = .Some(clean) } }
-                    .Err(_) => { d.blobs[i].text_utf8 = .Some("[REDACTED]") }
-                }
-            }
-        }
+        let _ = redact_in_place_hit(mut r, mut d.blobs[i].meta.hint)
+        let _ = scrub_opt_str_hit(mut r, mut d.blobs[i].text_utf8)
     }
 }
 
 priv fn scrub_inspect_resp(mut r: norma_core.Redactor, mut insp: norma_store.InspectResponse, mut clean_ids: Set<str>, mut clean_slots: Set<str>) {
-    if insp.space is .Some(sp) {
-        let s2 = sp.clone()
-        if redact_in_place_hit(mut r, mut s2) { insp.space = .Some(s2) }
-    }
-    for i in 0u64..insp.spaces.len() { redact_in_place(mut r, mut insp.spaces[i]) }
+    let _ = scrub_opt_str_hit(mut r, mut insp.space)
+    for i in 0u64..insp.spaces.len() { let _ = redact_in_place_hit(mut r, mut insp.spaces[i]) }
     for i in 0u64..insp.contested.len() { let _ = scrub_slot_cached(mut r, mut insp.contested[i].slot, mut clean_slots) }
     for i in 0u64..insp.tentative.len() { let _ = scrub_claim_cached(mut r, mut insp.tentative[i], mut clean_ids) }
     for i in 0u64..insp.drifted.len() { let _ = scrub_claim_cached(mut r, mut insp.drifted[i], mut clean_ids) }
     for i in 0u64..insp.history.len() { let _ = scrub_claim_cached(mut r, mut insp.history[i], mut clean_ids) }
+}
+
+priv fn scrub_doctor_report(mut r: norma_core.Redactor, mut doc: norma_store.DoctorReport) {
+    for i in 0u64..doc.checks.len() { let _ = redact_in_place_hit(mut r, mut doc.checks[i]) }
+    for i in 0u64..doc.errors.len() { let _ = redact_in_place_hit(mut r, mut doc.errors[i]) }
+    for i in 0u64..doc.warnings.len() { let _ = redact_in_place_hit(mut r, mut doc.warnings[i]) }
 }
 
 priv fn write_compact_project_json(

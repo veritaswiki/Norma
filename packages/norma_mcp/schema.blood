@@ -1,0 +1,294 @@
+namespace norma_mcp
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MemClaimArgs {
+    pub space: str = "default"
+    pub slot: str
+    pub kind: str = "fact"
+    pub value: Option<std.json.Value> = .None
+    pub value_type: Option<str> = .None
+    pub cardinality: Option<str> = .None
+    pub forbid: bool = false
+    pub rule: Option<str> = .None
+    pub redirect: Option<str> = .None
+    pub pin: bool = false
+    pub triggers: Vec<str> = []
+    pub steps: Vec<str> = []
+    pub expect: Option<str> = .None
+    pub blob_data: Option<str> = .None
+    pub blob_kind: Option<str> = .None
+    pub hint: Option<str> = .None
+    pub reason: Option<str> = .None
+    pub trust: Option<str> = .None
+    pub session: Option<str> = .None
+    pub evidence: str = ""
+    pub causes: Vec<str> = []
+    pub read_cut_seq: Option<u64> = .None
+    pub anchor_file: Option<str> = .None
+    pub anchor_digest: Option<str> = .None
+    pub workspace_dir: Option<str> = .None
+    pub region_start: Option<str> = .None
+    pub region_end: Option<str> = .None
+    pub lease_seconds: Option<u64> = .None
+    pub override_stale: bool = false
+    pub workspace: Option<str> = .None
+    pub repo: Option<str> = .None
+    pub task: Option<str> = .None
+    pub scope_session: Option<str> = .None
+    pub idempotency_key: Option<str> = .None
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MemProjectArgs {
+    pub space: str = "default"
+    pub query: str = ""
+    pub active_entities: Vec<str> = []
+    pub max_tokens: u32 = norma_core.DEFAULT_BUDGET_TOKENS
+    pub limit: u64 = 12u64
+    pub known_prefix_hash: Option<str> = .None
+    pub since_seq: Option<u64> = .None
+    pub as_of_ms: Option<i64> = .None
+    pub verbose: bool = false
+    pub include_tentative: bool = false
+    pub check_anchors: bool = false
+    pub workspace_dir: Option<str> = .None
+    pub reveal_contested: bool = false
+    pub include_evidence: bool = false
+    pub explain: bool = false
+    pub workspace: Option<str> = .None
+    pub repo: Option<str> = .None
+    pub task: Option<str> = .None
+    pub session: Option<str> = .None
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MemDerefArgs {
+    pub space: Option<str> = .None
+    pub ids: Vec<str> = []
+    pub byte_offset: u64 = 0u64
+    pub byte_limit: u64 = norma_core.MAX_DEREF_BYTES
+    pub include_provenance: bool = false
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MemInspectArgs {
+    pub space: Option<str> = .None
+    pub slot: Option<str> = .None
+    pub list_contested: bool = false
+    pub list_tentative: bool = false
+    pub list_drifted: bool = false
+    pub check_anchors: bool = false
+    pub workspace_dir: Option<str> = .None
+    pub include_doctor: bool = false
+    pub limit: u64 = 50u64
+    pub as_of_ms: Option<i64> = .None
+}
+
+priv fn is_forbidden_schema_key(k: str) -> bool {
+    k == "$$ref" || k == "$$defs" || k == "definitions" || k == "oneOf" || k == "anyOf" || k == "allOf"
+}
+
+priv fn is_null_type_schema(v: std.json.Value) -> bool {
+    if v.get_view("type") is .Some(tv) { if tv.as_str_view() is .Some(s) { return s == "null" } }
+    false
+}
+
+priv fn vec_to_json_list(xs: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    for x in xs { std.buf.push(mut out, x.clone()) }
+    .List { items: move out }
+}
+
+priv fn prop_desc(k: str) -> str {
+    match k {
+        "space" => "Memory namespace"
+        "slot" => "Logical claim slot key"
+        "kind" => "Claim kind"
+        "value" => "Fact value or fallback text"
+        "value_type" => "Fact value type"
+        "cardinality" => "Single or set slot mode"
+        "forbid" => "Forbid rule (needs redirect)"
+        "rule" => "Rule constraint text"
+        "redirect" => "Approved alternative for forbid rule"
+        "pin" => "Pin rule in active prefix"
+        "triggers" => "Procedure trigger keywords"
+        "steps" => "Ordered procedure steps (1..4)"
+        "expect" => "Expected procedure outcome"
+        "blob_data" => "Inline UTF-8 blob content"
+        "blob_kind" => "Blob media classification"
+        "hint" => "Short searchable blob hint"
+        "reason" => "Retraction rationale"
+        "trust" => "Epistemic trust tier"
+        "session" => "Caller session ID"
+        "evidence" => "Source citation or proof"
+        "causes" => "Parent claim IDs to supersede/merge"
+        "read_cut_seq" => "Causal read-cut head seq"
+        "anchor_file" => "File path to anchor (needs workspace_dir)"
+        "anchor_digest" => "Explicit BLAKE3 hex digest"
+        "workspace_dir" => "Confined workspace root for anchors"
+        "region_start" => "Region anchor start marker or re:regex"
+        "region_end" => "Optional region end marker or re:regex"
+        "lease_seconds" => "Lease TTL in seconds"
+        "override_stale" => "Allow overriding stale ancestor"
+        "workspace" => "Scope workspace filter"
+        "repo" => "Scope repo filter"
+        "task" => "Scope task filter"
+        "scope_session" => "Scope session filter"
+        "idempotency_key" => "Dedup key for retries"
+        "query" => "Hybrid recall query"
+        "active_entities" => "Boosted entity tokens"
+        "max_tokens" => "Context token budget (64..16384)"
+        "limit" => "Max items to return"
+        "known_prefix_hash" => "Prior prefix_hash for KV cache hit"
+        "since_seq" => "Emit frontier delta since seq"
+        "as_of_ms" => "Point-in-time cutoff (unix ms)"
+        "verbose" => "Include full legacy JSON fields"
+        "include_tentative" => "Include uncorroborated E0 claims"
+        "check_anchors" => "Verify file/region/lease anchors live"
+        "reveal_contested" => "Show contested tip values"
+        "include_evidence" => "Include sufficiency evidence report"
+        "explain" => "Include scoring explanation"
+        "ids" => "Claim or blob IDs/handles"
+        "byte_offset" => "Blob read start offset"
+        "byte_limit" => "Max blob bytes to return"
+        "include_provenance" => "Include causal ancestor chain"
+        "list_contested" => "List contested slots"
+        "list_tentative" => "List tentative E0 claims"
+        "list_drifted" => "List drifted claims"
+        "include_doctor" => "Include store health report"
+        _ => ""
+    }
+}
+
+priv fn prop_enum(k: str) -> Vec<str> {
+    match k {
+        "kind" => ["fact", "rule", "procedure", "blob", "retract"]
+        "trust" => ["hypothesis", "corroborated", "verified", "axiom"]
+        "cardinality" => ["single", "set"]
+        "value_type" => ["text", "int", "bool", "sym", "blob_ref"]
+        "blob_kind" => ["json", "diff", "code", "log", "script", "text"]
+        _ => []
+    }
+}
+
+priv fn enrich_prop_schema(prop_name: str, val: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = val else { return val.clone() }
+    let ks = std.buf.view_of(keys); let vs = std.buf.view_of(values)
+    let ob = std.json.object()
+    let has_desc = false; let has_enum = false
+    for i in 0u64..ks.len {
+        if ks[i] == "description" { has_desc = true }
+        if ks[i] == "enum" { has_enum = true }
+        ob.push(ks[i], vs[i].clone())
+    }
+    if !has_desc {
+        let d = prop_desc(prop_name)
+        if !d.is_empty() { ob.push("description", .Str { value: d }) }
+    }
+    if !has_enum {
+        let evs = prop_enum(prop_name)
+        if !evs.is_empty() {
+            let list: buf<std.json.Value> = std.buf.new()
+            for e in evs { std.buf.push(mut list, .Str { value: e.clone() }) }
+            ob.push("enum", .List { items: move list })
+        }
+    }
+    ob.finish()
+}
+
+priv fn flatten_schema_node(val: std.json.Value) -> std.json.Value {
+    match val {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for item in std.buf.view_of(items) { std.buf.push(mut out, flatten_schema_node(item)) }
+            .List { items: move out }
+        }
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0u64..ks.len {
+                if (ks[i] == "anyOf" || ks[i] == "oneOf") && vs[i] is .List { items } {
+                    for branch in std.buf.view_of(items) { if !is_null_type_schema(branch) { return flatten_schema_node(branch) } }
+                    return std.json.object().finish()
+                }
+            }
+            let ob = std.json.object()
+            for i in 0u64..ks.len {
+                let k = ks[i]
+                if k == "$$schema" || is_forbidden_schema_key(k) { continue }
+                if k == "type" && vs[i] is .List { items } {
+                    let picked = "string"
+                    for item in std.buf.view_of(items) {
+                        if item.as_str_view() is .Some(ts) { if ts != "null" { picked = ts.to_owned(); break } }
+                    }
+                    ob.push("type", .Str { value: picked })
+                    continue
+                }
+                if k == "properties" && vs[i] is .Object { keys: pks, values: pvs } {
+                    let pk_v = std.buf.view_of(pks); let pv_v = std.buf.view_of(pvs)
+                    let pob = std.json.object()
+                    for j in 0u64..pk_v.len {
+                        pob.push(pk_v[j], enrich_prop_schema(pk_v[j], flatten_schema_node(pv_v[j])))
+                    }
+                    ob.push("properties", pob.finish())
+                    continue
+                }
+                ob.push(k, flatten_schema_node(vs[i]))
+            }
+            ob.finish()
+        }
+        other => other.clone()
+    }
+}
+
+priv fn make_tool_def<T: std.JsonSchema>(name: str, desc: str) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("name", .Str { value: name.clone() })
+    ob.push("description", .Str { value: desc.clone() })
+    ob.push("inputSchema", flatten_schema_node(T.json_schema()))
+    ob.finish()
+}
+
+pub fn tool_definitions_json() -> Vec<std.json.Value> {
+    [
+        make_tool_def<MemClaimArgs>(TOOL_MEM_CLAIM, "Assert, supersede, retract, or attach a blob claim in the Causal-DAG store."),
+        make_tool_def<MemProjectArgs>(TOOL_MEM_PROJECT, "Compile KV-cached active truth table, causal delta, and hybrid ranked memory within a token budget."),
+        make_tool_def<MemDerefArgs>(TOOL_MEM_DEREF, "Fetch bounded claim or blob payloads by ID with optional causal provenance chain."),
+        make_tool_def<MemInspectArgs>(TOOL_MEM_INSPECT, "Inspect store frontier counts, contested/tentative/drifted slots, history, or doctor health."),
+    ]
+}
+
+priv fn encode_tools_list_result_raw() -> str {
+    let res = std.json.object()
+    res.push("tools", vec_to_json_list(tool_definitions_json()))
+    std.json.Value.encode(res.finish())
+}
+
+priv fn verify_schema_node(val: std.json.Value) -> bool {
+    match val {
+        .List { items } => { for item in std.buf.view_of(items) { if !verify_schema_node(item) { return false } }; true }
+        .Object { keys, values } => {
+            let ks = std.buf.view_of(keys); let vs = std.buf.view_of(values)
+            for i in 0u64..ks.len {
+                let k = ks[i]
+                if is_forbidden_schema_key(k) || (k == "type" && vs[i].is_array()) { return false }
+                if !verify_schema_node(vs[i]) { return false }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+pub fn verify_flat_schema_hygiene(schema: std.json.Value) -> bool {
+    if !schema.is_object() { return false }
+    let ok_type = if schema.get_view("type") is .Some(tv) {
+        if tv.as_str_view() is .Some(ts) { ts == "object" } else { false }
+    } else { false }
+    let ok_props = if schema.get_view("properties") is .Some(pv) { pv.is_object() } else { false }
+    ok_type && ok_props && verify_schema_node(schema)
+}

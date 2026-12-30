@@ -51,6 +51,51 @@ pub layer ReadOnlyFs: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+priv fn bump_mutation(c: view std.sync.Shared<std.sync.Mutex<u64>>) {
+    c.with_mutex { mut n => n += 1u64 }
+}
+
+// Complete Fs mutation counter covering every mutating verb in ReadOnlyFs for zero-mutation proofs.
+pub layer MutationCountFs(counter: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !is_readonly_open(how) { bump_mutation(counter) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if !is_readonly_open(how) { bump_mutation(counter) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if !is_readonly_flock(how) { bump_mutation(counter) }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn write(p: str, b: Vec<u8>) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.write(p, b)? }
+    fn write_os(p: std.path.OsPath, b: Vec<u8>) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.write_os(p, b)? }
+    fn write_all(f: std.os.Fd, b: [u8]) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.write_all(f, b)? }
+    fn write_at(f: std.os.Fd, a: u64, b: [u8]) -> u64 fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.write_at(f, a, b)? }
+    fn truncate(f: std.os.Fd, l: u64) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.truncate(f, l)? }
+    fn sync(f: std.os.Fd, h: std.os.SyncMode) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.sync(f, h)? }
+    fn sync_dir_os(d: std.path.OsPath) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.sync_dir_os(d)? }
+    fn remove(p: str) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.remove(p)? }
+    fn remove_os(p: std.path.OsPath) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.remove_os(p)? }
+    fn remove_tree(p: str) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.remove_tree(p)? }
+    fn rename(a: str, b: str) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.rename(a, b)? }
+    fn rename_os(a: std.path.OsPath, b: std.path.OsPath) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.rename_os(a, b)? }
+    fn exchange(a: str, b: str) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.exchange(a, b)? }
+    fn link_os(a: std.path.OsPath, b: std.path.OsPath) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.link_os(a, b)? }
+    fn symlink(t: str, l: str) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.symlink(t, l)? }
+    fn create_dir_mode(p: str, m: u32) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.create_dir_mode(p, m)? }
+    fn create_dir_mode_os(p: std.path.OsPath, m: u32) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.create_dir_mode_os(p, m)? }
+    fn make_dir_all(p: str) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.make_dir_all(p)? }
+    fn copy_file_with(a: str, b: str, o: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.copy_file_with(a, b, o)? }
+    fn set_times(p: str, a: std.sys.FileTime, m: std.sys.FileTime) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.set_times(p, a, m)? }
+    fn set_times_nofollow(p: str, a: std.sys.FileTime, m: std.sys.FileTime) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.set_times_nofollow(p, a, m)? }
+    fn set_times_fd(f: std.os.Fd, a: std.sys.FileTime, m: std.sys.FileTime) fails { std.sys.IoError } { bump_mutation(counter); std.sys.Fs.set_times_fd(f, a, m)? }
+    ..
+}
+
 @derive(Copy, Eq, Show)
 pub struct FaultSpec {
     pub fail_write_after: Option<u64> = .None
@@ -233,10 +278,6 @@ pub fn hash_region_anchor(path: str, start_marker: str, end_marker: str, workspa
 priv struct AnchorStatEntry { pub dev: u64, pub inode: u64, pub inode_hi: u64, pub len: u64, pub mtime_ns: i64, pub ctime_ns: i64, pub file_blake3: str, pub region_digests: Map<str, Option<str>> }
 priv struct AnchorBatchResult { pub intact: Map<str, bool>, pub capped: bool, pub skipped: u64 }
 
-priv fn normalize_b3_hex(hex: str) -> str {
-    let l = std.text.ascii_lower_str(hex)
-    try { std.text.strip_prefix(l, "b3:")? } catch { std.NotFound { .. } => l }
-}
 priv fn stat_matches_entry(lst: std.sys.Stat, e: AnchorStatEntry) -> bool {
     (lst.modified.ns != 0i64 || lst.changed.ns != 0i64) && e.dev == lst.dev && e.inode == lst.inode && e.inode_hi == lst.inode_hi && e.len == lst.len && e.mtime_ns == lst.modified.ns && e.ctime_ns == lst.changed.ns
 }
@@ -327,8 +368,8 @@ priv fn verify_anchors_cached(anchors: [norma_core.Anchor], workspace_dir: Optio
             let ok = match entry_opt {
                 .None => false
                 .Some(ev) => match a {
-                    .FileDigest { blake3_hex, .. } => ev.file_blake3 == normalize_b3_hex(blake3_hex)
-                    .RegionDigest { start_marker, end_marker, blake3_hex, .. } => match ev.region_digests.get_cloned_str("$start_marker\x00$end_marker") { .Some(.Some(got)) => got == normalize_b3_hex(blake3_hex), _ => false }
+                    .FileDigest { blake3_hex, .. } => ev.file_blake3 == norma_core.normalize_b3_hex(blake3_hex)
+                    .RegionDigest { start_marker, end_marker, blake3_hex, .. } => match ev.region_digests.get_cloned_str("$start_marker\x00$end_marker") { .Some(.Some(got)) => got == norma_core.normalize_b3_hex(blake3_hex), _ => false }
                     .LeaseUntilMs { .. } => true
                 }
             }

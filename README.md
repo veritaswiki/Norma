@@ -29,7 +29,7 @@ Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl, and sha256sum to veri
 
 ## Try the CLI (Norma v2.0.0 from source)
 
-You need Git, Blood `0.0.26`, Clang 16+, Bash, and `jq`.
+You need Git, Blood `0.0.26` (or run `bash .agents/setup`), Clang 16+, Bash, and `jq`.
 
 ```bash
 git clone https://github.com/veritaswiki/Norma.git
@@ -52,23 +52,25 @@ norma claim --space default --slot svc:api.port --value 7070 --trust verified --
 norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
 ```
 
-Other native v2 verbs: `norma deref <id> --provenance --json`, `norma inspect --doctor --json`, `norma project --since-seq <seq>` (causal delta projection), `norma project --as-of-ms <ms|ISO>` (point-in-time replay), `norma admin sync <other-dir-or.jsonl>` (blob-aware CRDT multi-agent convergence), `norma admin compact`, `norma admin export --format jsonl|backup|markdown --out <path>`, and `./scripts/package-linux.sh` (deterministic Linux `.pyz` + `.mcpb` packaging).
+Other native v2 verbs: `norma deref <id> --provenance --json`, `norma inspect --doctor --json`, `norma project --since-seq <seq>` (causal delta projection), `norma project --as-of-ms <ms|ISO>` (point-in-time replay), `norma admin sync <other-dir-or.jsonl>` (blob-aware CRDT multi-agent convergence), `norma admin compact`, `norma admin export --format jsonl|backup|markdown --out <path|->`, `norma admin bench` (disposable store by default), and `./scripts/package-linux.sh` (deterministic Linux `.pyz` + `.mcpb` packaging).
 
 ## Connect over MCP
 
-Configure any local stdio MCP client to run `target/release/norma` with `["--data-dir", "/abs/path/to/store", "mcp"]` (supports `lazy_lock` multi-client coexistence, `--read-only` / `chmod 0500` stores, and `--workspace-dir` anchor confinement). Norma v2 exposes **4 flat-schema native tools** with property descriptions and enums: `mem_claim`, `mem_project`, `mem_deref`, and `mem_inspect`. See the [runnable Python MCP walkthrough](docs/mcp.md).
+Configure any local stdio MCP client to run `target/release/norma` with `["--data-dir", "/abs/path/to/store", "mcp"]` (supports 32-item JSON-RPC 2.0 batching, `lazy_lock` multi-client coexistence, `--read-only` / `chmod 0500` stores, `--durability normal|full|bulk`, and `--workspace-dir` anchor confinement). Norma v2 exposes **4 flat-schema native tools** with property descriptions and enums: `mem_claim`, `mem_project`, `mem_deref`, and `mem_inspect`. See the [runnable Python MCP walkthrough](docs/mcp.md).
 
 ## Architecture
+
+![Norma v2 pure-Blood Causal Merkle-DAG pipeline](docs/architecture.svg)
 
 Norma v2 collapses the engine into **5 Blood packages** with compiler-enforced capabilities (`0` `unsafe`, `0` FFI):
 
 | Package | `caps` | Role |
 | --- | --- | --- |
-| `packages/norma_core` | `[]` | Pure Causal Merkle-DAG (`fold_space`, `as_of_ms` time travel, `Anc_E0` anti-laundering, CRDT `merge_claim_logs`), lazy table-driven 28-class redactor, EN/ZH concept synsets & SymSpell/trigrams, `RegionDigest` anchors, scope-lattice shadowing, and KV-cached/delta `NORM/2` projector. |
-| `packages/norma_store` | `[.Fs, .Clock]` | Linear `Store`, `ReadOnlyFs` / `FaultFs`, 3-file persistence (`norma.log`, chunked zstd v3 `norma.snap`, `norma.blobs`), `lazy_lock` + seqlock RO concurrency, O(1) incremental index, stat-cached active anchors, and BM25F + weighted-graph + fuzzy + MMR recall. |
-| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | Bounded 256 KiB NDJSON stdio loop (`SIGPIPE`-safe), secret firewall, compact structured wire encoder (valid JSON up to 16K tokens), and 4 flat-schema MCP tools (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`). |
-| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 orthogonal verbs (`claim`, `project`, `deref`, `inspect`, `admin`) + `mcp`, wrapping all reads in `ReadOnlyFs` with per-subcommand `--help`. |
-| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | Truth-Decay + CRDT benchmark, G01–G21 gates, `std.Tape` property tests, and `SimFs` `sim_fs_cut_sweep()` crash matrix. |
+| `packages/norma_core` | `[]` | Pure Causal Merkle-DAG (`fold_space`, `as_of_ms` time travel, `Anc_E0` anti-laundering, unbiased CRDT `merge_claim_logs`), lazy 28-class redactor (`redact_claim_payload` split-secret firewall), 184 EN/ZH concept synsets & SymSpell/trigrams, `RegionDigest` anchors, scope-lattice shadowing, and KV-cached/delta `NORM/2` projector. |
+| `packages/norma_store` | `[.Fs, .Clock]` | Linear `Store`, `ReadOnlyFs` / `FaultFs` / `MutationCountFs`, 3-file persistence (`norma.log`, chunked zstd v3 `norma.snap`, `norma.blobs`), `lazy_lock` + seqlock RO concurrency, O(1) incremental index with posting removal & `O(K log K + N)` sorted truth merge, stat-cached active anchors, and BM25F + weighted-graph + fuzzy + concept-aware MMR recall. |
+| `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | Bounded 256 KiB NDJSON stdio loop (`SIGPIPE`-safe, 32-item JSON-RPC 2.0 batching), ingress/egress secret firewall, flat Draft 2020-12 schema sanitizer, compact structured wire encoder (valid JSON up to 16K tokens), and 4 native MCP tools (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`). |
+| `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 orthogonal verbs (`claim`, `project`, `deref`, `inspect`, `admin`) + `mcp`, wrapping all reads (and `mcp --read-only`) in `ReadOnlyFs` with per-subcommand `--help`. |
+| `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | Truth-Decay + CRDT benchmark, G01–G25 gates (`gates_core.blood`, `gates_strict.blood`), `std.Tape` property tests, and `SimFs` `sim_fs_cut_sweep()` crash matrix. |
 
 ## Reproduce the results
 
@@ -89,13 +91,14 @@ blood build --release norma_eval.main -o target/release/norma-eval
 
 | Norma v2.0.0 (Blood `0.0.26`) verified gate | Measured result (`--release`) |
 | --- | --- |
-| Workspace production SLOC (zero `unsafe`, zero FFI) | **8,214 SLOC** across 5 packages (`6,489` excl. `norma_eval`, `0` lint findings) |
-| Release binary (`norma`, `libc.so.6` only) | **3.23 MiB** (`3,389,856 B`), deterministic `.pyz` & `.mcpb` via `scripts/package-linux.sh` |
+| Workspace production SLOC (zero `unsafe`, zero FFI) | **9,737 SLOC** across 5 packages (`7,756` excl. `norma_eval`, `0` lint findings) |
+| Release binary (`norma`, `libc.so.6` only) | **3.51 MiB** (`3,676,576 B`), deterministic `.pyz` & `.mcpb` via `scripts/package-linux.sh` |
 | `verify-memory-value.py` (`exact` / `anchor` / `paraphrase` / `translated` ZH→EN) | **12/12** · **12/12** · **12/12** · **12/12** (`6/6` hard checks) |
+| `memory_eval/state.py` 6-family epistemic eval (`exact` / `paraphrase` / `zh`, cold reopen) | **120/120** (`100%`) · **115/120** (`95.8%`) · **120/120** (`100%`), `0` reopen flips |
 | Truth-Decay + CRDT benchmark (`500` updates, `20` forks, `25` echo, `10+10` drift) | **PASS** (`0` stale hits, `20/20` forks+merges, `0` drift mutations) |
-| Adversarial, OOD, Perf & Security gates (`G01`–`G21`) | **21/21 PASS** (`G08` 10k `proj p99=345us`, `22 MiB RSS`; `G18` 10k mixed R/W `proj p99=510us`, `inspect p99=4us`, `50` stat-cached anchors `p99=1.42ms`, `RegionDigest` 0% false drift; `G19` OOD/3-hop/`as_of_ms`/scope-lattice/CRDT blobs; `G20` `since_seq` delta + 100% KV prefix + 16K MCP JSON; `G21` chunked v3 snap + fail-closed 0-byte + orphan sweep + `lazy_lock` RO + oracle rejection) |
+| Adversarial, OOD, Perf & Security gates (`G01`–`G25`) | **25/25 PASS** (`G08` 10k `proj p99=196us`, `claim p99=77us`, `23 MiB RSS`; `G18` 10k mixed R/W, `rw_proj p99=342us`, `inspect p99=2us`, `50` stat-cached anchors `p99=404us`, `RegionDigest` 0% false drift; `G19` OOD/3-hop/`as_of_ms`/scope-lattice/CRDT blobs; `G20` `since_seq` delta + 100% KV prefix + 16K MCP JSON; `G21` chunked v3 snap + fail-closed 0-byte + orphan sweep + `lazy_lock` RO + oracle rejection; `G22` 100x slot-churn posting cleanup + `Set` `since_seq` + warm/cold `prefix_hash` parity; `G23` space-scoped idempotency + strict-secrets `import`/`sync`; `G24` 3-char typo + bilingual recall + explicit `as_of_ms`; `G25` 5-payload split-secret MCP firewall + self-clobber guard + stdout blob round-trip) |
 | `SimFs` `sim_fs_cut_sweep()` power-loss crash matrix + `FaultFs` | **PASS** (`22` I/O edges, `720` crash-recovery checks, `0` failures) |
-| MCP native 4-tool eval (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`) | **12/12** replay steps + mock OpenAI live pass, `0` schema union/ref nodes |
+| MCP native 4-tool & AMB adapter eval (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`) | **12/12** replay steps + mock OpenAI live pass + **11/11** AMB live-binary tests, `0` schema union/ref nodes |
 
 ### Historical v0.4.3 Strict Fair Benchmarks (Rust baseline vs BM25)
 

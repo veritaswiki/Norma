@@ -1,5 +1,14 @@
 namespace norma_eval
 
+@derive(Eq, Show, std.Json)
+pub struct CombinedEvalReport {
+    pub ok: bool
+    pub version: str
+    pub truth_decay: Option<TruthDecayReport> = .None
+    pub crash_sweep: Option<CrashSweepReport> = .None
+    pub scorecard: Option<EvalScorecard> = .None
+}
+
 priv fn parse_seed_arg(raw: str) -> Option<u64> {
     if std.text.starts_with(raw, "0x") || std.text.starts_with(raw, "0X") {
         let hex: view str = raw[2..raw.len()]
@@ -28,6 +37,10 @@ priv fn write_stdout_line(text: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
+priv fn write_stderr_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $msg")
+}
+
 priv fn default_norma_bin() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("NORMA_BIN") is .Some(p) {
         return p
@@ -35,15 +48,32 @@ priv fn default_norma_bin() -> str needs { std.sys.Env } {
     "target/release/norma"
 }
 
-priv fn core_gate_ids() -> Vec<str> {
+pub fn core_gate_ids() -> Vec<str> {
     ["G01", "G02", "G03", "G04", "G05", "G06", "G07", "G08", "G09", "G10"]
 }
 
-priv fn all_21_gate_ids() -> Vec<str> {
+pub fn all_gate_ids() -> Vec<str> {
     [
         "G01", "G02", "G03", "G04", "G05", "G06", "G07", "G08", "G09", "G10",
-        "G11", "G12", "G13", "G14", "G15", "G16", "G17", "G18", "G19", "G20", "G21",
+        "G11", "G12", "G13", "G14", "G15", "G16", "G17", "G18", "G19", "G20",
+        "G21", "G22", "G23", "G24", "G25",
     ]
+}
+
+priv fn push_unique_gates(mut dst: Vec<str>, src: [str]) {
+    for g in src {
+        let seen = for ex in dst { if ex == g { break true } } else { false }
+        if !seen { dst.push(g.clone()) }
+    }
+}
+
+priv fn format_scorecard_text(card: EvalScorecard) -> str {
+    let msg = "norma-eval ok=${card.ok} passed=${card.passed_count}/${card.total_count} duration_ms=${card.total_duration_ms}"
+    for g in card.gates {
+        let tag = if g.passed { "PASS" } else { "FAIL" }
+        msg.push("\n  [$tag] ${g.id} ${g.name} (${g.duration_ms}ms): ${g.detail}")
+    }
+    msg
 }
 
 pub fn main() -> u8 {
@@ -51,7 +81,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let run_td = false
         let run_core = false
-        let run_all21 = false
+        let run_all = false
         let run_crash = false
         let json_mode = false
         let seed = FIXED_SEED
@@ -64,85 +94,108 @@ pub fn main() -> u8 {
             if a == "-V" || a == "--version" {
                 return write_stdout_line("norma-eval ${norma_core.NORMA_VERSION}")
             } else if a == "-h" || a == "--help" {
-                return write_stdout_line("usage: norma-eval [--truth-decay-bench] [--all-gates] [--ultra-strict] [--gate G01..G21] [--crash-sweep] [--seed N] [--bin PATH] [--json]")
+                return write_stdout_line("usage: norma-eval [--truth-decay-bench] [--all-gates] [--ultra-strict] [--gate G01..G25] [--crash-sweep] [--seed N] [--bin PATH] [--json]")
             } else if a == "--truth-decay-bench" {
                 run_td = true
             } else if a == "--all-gates" {
                 run_core = true
-            } else if a == "--ultra-strict" || a == "--all-21" || a == "--all-17" {
-                run_all21 = true
+            } else if a == "--ultra-strict" || a == "--all-25" || a == "--all-21" || a == "--all-17" {
+                run_all = true
             } else if a == "--crash-sweep" {
                 run_crash = true
             } else if a == "--json" {
                 json_mode = true
-            } else if a == "--gate" && i + 1u64 < args.len() {
+            } else if a == "--gate" {
+                if i + 1u64 >= args.len() { write_stderr_err("missing value for --gate"); return 2u8 }
                 i += 1u64
-                gates.push(args[i].clone())
-            } else if a == "--seed" && i + 1u64 < args.len() {
+                push_unique_gates(mut gates, [args[i].clone()])
+            } else if a == "--seed" {
+                if i + 1u64 >= args.len() { write_stderr_err("missing value for --seed"); return 2u8 }
                 i += 1u64
                 let .Some(parsed) = parse_seed_arg(args[i]) else {
-                    let _ = write_stdout_line("invalid --seed value")
+                    write_stderr_err("invalid --seed value")
                     return 2u8
                 }
                 seed = parsed
-            } else if a == "--bin" && i + 1u64 < args.len() {
+            } else if a == "--bin" {
+                if i + 1u64 >= args.len() { write_stderr_err("missing value for --bin"); return 2u8 }
                 i += 1u64
                 norma_bin = args[i].clone()
             } else {
-                let _ = write_stdout_line("unknown option: $a")
+                write_stderr_err("unknown option: $a")
                 return 2u8
             }
             i += 1u64
         }
 
-        if run_td {
-            let rep = run_truth_decay_benchmark(seed)
-            let out = if json_mode {
-                std.json.encode(rep)
-            } else {
-                "truth-decay ok=${rep.ok} sup=${rep.supersession_ok} forks=${rep.contested_forks_ok} echo=${rep.anti_laundering_ok} drift=${rep.file_anchor_drift_ok} crdt=${rep.crdt_sync_ok} repro=${rep.deterministic_repro_ok} p50=${rep.latency_p50_us}us p99=${rep.latency_p99_us}us"
-            }
-            let rc = write_stdout_line(out)
-            return if rep.ok && rc == 0u8 { 0u8 } else { 1u8 }
+        let target_gates: Vec<str> = []
+        if run_all { push_unique_gates(mut target_gates, all_gate_ids().view_of()) }
+        if run_core { push_unique_gates(mut target_gates, core_gate_ids().view_of()) }
+        if !gates.is_empty() { push_unique_gates(mut target_gates, gates.view_of()) }
+        if !run_td && !run_crash && target_gates.is_empty() {
+            push_unique_gates(mut target_gates, core_gate_ids().view_of())
         }
+        let run_gate_suite = !target_gates.is_empty()
+        let modes_count: u64 = (if run_td { 1u64 } else { 0u64 })
+            + (if run_crash { 1u64 } else { 0u64 })
+            + (if run_gate_suite { 1u64 } else { 0u64 })
 
-        if run_crash {
-            if json_mode {
+        // Single-mode execution preserves exact backwards-compatible JSON schemas
+        if modes_count == 1u64 {
+            if run_td {
+                let rep = run_truth_decay_benchmark(seed)
+                let out = if json_mode { std.json.encode(rep) } else {
+                    "truth-decay ok=${rep.ok} sup=${rep.supersession_ok} forks=${rep.contested_forks_ok} echo=${rep.anti_laundering_ok} drift=${rep.file_anchor_drift_ok} crdt=${rep.crdt_sync_ok} repro=${rep.deterministic_repro_ok} p50=${rep.latency_p50_us}us p99=${rep.latency_p99_us}us"
+                }
+                let rc = write_stdout_line(out)
+                return if rep.ok && rc == 0u8 { 0u8 } else { 1u8 }
+            }
+            if run_crash {
                 let rep = provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, NormaCutTarget } {
                     run_crash_sweep_report()
                 }
-                let rc = write_stdout_line(std.json.encode(rep))
+                let out = if json_mode { std.json.encode(rep) } else { "crash-sweep ok=${rep.ok} ${rep.detail}" }
+                let rc = write_stdout_line(out)
                 return if rep.ok && rc == 0u8 { 0u8 } else { 1u8 }
             }
-            let ok = provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, NormaCutTarget } {
-                run_crash_sweep_summary()
-            }
-            let rc = write_stdout_line("crash-sweep ok=$ok")
-            return if ok && rc == 0u8 { 0u8 } else { 1u8 }
+            let card = run_gates(target_gates, seed, norma_bin)
+            let out = if json_mode { std.json.encode(card) } else { format_scorecard_text(card) }
+            let rc = write_stdout_line(out)
+            return if card.ok && rc == 0u8 { 0u8 } else { 1u8 }
         }
 
-        let target_gates: Vec<str> = if run_all21 {
-            all_21_gate_ids()
-        } else if run_core {
-            core_gate_ids()
-        } else if gates.len() > 0u64 {
-            move gates
-        } else {
-            core_gate_ids()
-        }
-
-        let card = run_gates(target_gates, seed, norma_bin)
-        let out = if json_mode {
-            std.json.encode(card)
-        } else {
-            let msg = "norma-eval ok=${card.ok} passed=${card.passed_count}/${card.total_count} duration_ms=${card.total_duration_ms}"
-            for g in card.gates {
-                let tag = if g.passed { "PASS" } else { "FAIL" }
-                msg.push("\n  [$tag] ${g.id} ${g.name} (${g.duration_ms}ms): ${g.detail}")
+        // Multi-mode combined execution runs every requested benchmark/sweep/gate suite
+        let all_ok = true
+        let td_opt: Option<TruthDecayReport> = if run_td {
+            let r = run_truth_decay_benchmark(seed)
+            if !r.ok { all_ok = false }
+            .Some(r)
+        } else { .None }
+        let cr_opt: Option<CrashSweepReport> = if run_crash {
+            let r = provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, NormaCutTarget } {
+                run_crash_sweep_report()
             }
-            msg
+            if !r.ok { all_ok = false }
+            .Some(r)
+        } else { .None }
+        let sc_opt: Option<EvalScorecard> = if run_gate_suite {
+            let c = run_gates(target_gates, seed, norma_bin)
+            if !c.ok { all_ok = false }
+            .Some(c)
+        } else { .None }
+
+        if json_mode {
+            let comb = CombinedEvalReport { ok: all_ok, version: norma_core.NORMA_VERSION, truth_decay: td_opt, crash_sweep: cr_opt, scorecard: sc_opt }
+            let rc = write_stdout_line(std.json.encode(comb))
+            return if all_ok && rc == 0u8 { 0u8 } else { 1u8 }
         }
-        let rc = write_stdout_line(out)
-        if card.ok && rc == 0u8 { 0u8 } else { 1u8 }
+        let lines: Vec<str> = []
+        if td_opt is .Some(r) {
+            lines.push("truth-decay ok=${r.ok} sup=${r.supersession_ok} forks=${r.contested_forks_ok} echo=${r.anti_laundering_ok} drift=${r.file_anchor_drift_ok} crdt=${r.crdt_sync_ok} repro=${r.deterministic_repro_ok} p50=${r.latency_p50_us}us p99=${r.latency_p99_us}us")
+        }
+        if cr_opt is .Some(r) { lines.push("crash-sweep ok=${r.ok} ${r.detail}") }
+        if sc_opt is .Some(c) { lines.push(format_scorecard_text(c)) }
+        let rc = write_stdout_line(std.text.join(lines, "\n"))
+        if all_ok && rc == 0u8 { 0u8 } else { 1u8 }
     }
 }

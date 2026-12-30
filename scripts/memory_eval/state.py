@@ -94,36 +94,72 @@ def baseline(arm, db, rules, query):
 
 
 def write_events(api, session, space, stream):
+    del api
     last = {}
     for s, k, v, scope, rel in stream:
-        extra = {'repo': scope} if scope else {}
+        args = {
+            'space': space,
+            'slot': f'{s}.{k}',
+            'kind': 'fact',
+            'value': v,
+            'trust': 'verified',
+            'evidence': 'run:check',
+        }
+        if scope:
+            args['repo'] = scope
         if rel == 'resolve':
-            extra['read_cut_seq'] = session.call('mem_status', space_id=space)['head_seq']
+            args['read_cut_seq'] = session.call('mem_inspect', space=space)['head_seq']
         if rel == 'replace':
-            extra['supersedes_id'] = last[(s, k)]
-        last[(s, k)] = api['mem_assert'](session, space, s, k, v, extra)
+            args['causes'] = [last[(s, k)]]
+        last[(s, k)] = session.call('mem_claim', **args)['claim']['id']
+
+
+def _hit_fact_values(hits):
+    vals = []
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        score = int(hit.get('score_milli', 0))
+        chans = set(hit.get('channels') or [])
+        # Reject weak accidental single-concept/trigram bystander hits when the queried slot is absent.
+        if not ({'exact', 'slot', 'surface', 'fuzzy'} & chans) and score < 5000:
+            continue
+        payload = hit.get('claim', {}).get('payload', {})
+        fact = payload.get('fact') if isinstance(payload, dict) else None
+        if isinstance(fact, dict) and isinstance(fact.get('value'), str):
+            vals.extend(re.findall(r'item[0-9]{8}', fact['value']))
+    return sorted(set(vals))
 
 
 def candidate(session, space, query, report):
-    response = session.call('mem_compile', space_id=space, repo='local', query=query, max_tokens=1200,
-                            include_evidence_report=report)
-    hints = response.get('evidence_report', {})
-    flagged = any(h['kind'] == 'contested_conflict' for h in hints.get('recommended_derefs', []))
+    response = session.call(
+        'mem_project',
+        space=space,
+        repo='local',
+        query=query,
+        limit=1,
+        max_tokens=1200,
+        verbose=True,
+        include_evidence=report,
+    )
+    hints = response.get('evidence') or {}
+    arb_slots = hints.get('arbitration_slots') or []
+    flagged = bool(arb_slots)
     raw = response['full_text']
     lines = raw.splitlines()
-    tagged = any(line.startswith('[!CONFLICT slot=') for line in lines)
+    tagged = any(line.startswith('[!CONFLICT slot=') for line in lines) or bool(response.get('conflicts'))
     incomplete = '[!INCOMPLETE]' in lines
+    hit_values = _hit_fact_values(response.get('hits') or [])
     diagnostic = {
         'tagged': tagged,
-        'contested': hints.get('epistemic_signal', {}).get('contested_count', 0),
-        'sufficient': hints.get('sufficient'),
-        'unmarked': sorted(set(re.findall(r'item[0-9]{8}', '\n'.join(
-            line for line in lines if not line.startswith('[!CONFLICT'))))),
+        'contested': hints.get('contested_count', 0),
+        'sufficient': hints.get('sufficient') if report else None,
+        'unmarked': hit_values,
     }
     if report and (tagged or incomplete):
-        require(hints['sufficient'] is False, 'directive marked sufficient')
+        require(hints.get('sufficient') is False, 'directive marked sufficient')
     if flagged:
-        require(hints['sufficient'] is False, 'inconsistent arbitration')
+        require(hints.get('sufficient') is False, 'inconsistent arbitration')
         require(not re.search(r'item[0-9]{8}', json.dumps(hints)), 'value in arbitration hint')
     if incomplete:
         return 'unknown', [], diagnostic

@@ -8,7 +8,7 @@ priv struct SpanMatch { lo: u64, hi: u64, priority: u8, rule_id: str }
 pub struct Redactor { priv aho: Option<regex.AhoCorasick>, priv rules: Vec<RuleSpec> }
 
 priv fn is_tok_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
-priv fn is_ent_char(b: u8) -> bool { is_tok_char(b) || b == '+' || b == '/' || b == '.' }
+priv fn is_ent_char(b: u8) -> bool { is_tok_char(b) || b == '+' || b == '/' || b == '.' || b == '~' }
 priv fn eq_ci(bs: [u8], lo: u64, hi: u64, pat: [u8]) -> bool {
     if hi < lo || hi - lo != pat.len() { return false }
     for i in 0u64..pat.len() { if std.text.ascii_lower(bs[lo + i]) != std.text.ascii_lower(pat[i]) { return false } }
@@ -70,8 +70,7 @@ priv fn is_benign_tech(bs: [u8], lo: u64, hi: u64) -> bool {
     if len >= 16u64 && is_hex(bs, lo, hi) { return true }
     if (starts_ci(bs, lo, b"b3:") || starts_ci(bs, lo, b"c3:")) && lo + 3u64 < hi && is_hex(bs, lo + 3u64, hi) { return true }
     if starts_ci(bs, lo, b"0x") && lo + 2u64 < hi && is_hex(bs, lo + 2u64, hi) { return true }
-    if starts_ci(bs, lo, b"sha256:") || starts_ci(bs, lo, b"sha1:") || starts_ci(bs, lo, b"blake3:") { return true }
-    if len >= 19u64 && bs[lo + 4u64] == '-' && bs[lo + 7u64] == '-' && (bs[lo + 10u64] == 'T' || bs[lo + 10u64] == 't') { return true }
+    if is_prefixed_digest(bs, lo, hi) || is_iso_timestamp(bs, lo, hi) { return true }
     let slashes: u64 = 0u64; let dots: u64 = 0u64; let digits: u64 = 0u64
     let upper: u64 = 0u64; let lower: u64 = 0u64; let plus_eq: u64 = 0u64; let seps: u64 = 0u64
     for i in lo..hi {
@@ -81,7 +80,7 @@ priv fn is_benign_tech(bs: [u8], lo: u64, hi: u64) -> bool {
         else if std.text.is_ascii_lower(b) { lower += 1u64 } else if b == '+' || b == '=' { plus_eq += 1u64 }
         else if b == '_' || b == '-' { seps += 1u64 }
     }
-    if ((slashes >= 2u64 || bs[lo] == '/') && plus_eq == 0u64) || (dots >= 2u64 && plus_eq == 0u64 && (digits == 0u64 || upper == 0u64)) { return true }
+    if ((slashes >= 2u64 && plus_eq == 0u64) || is_plausible_slash_path(bs, lo, hi)) || (dots >= 2u64 && plus_eq == 0u64 && (digits == 0u64 || upper == 0u64)) { return true }
     if slashes == 1u64 && dots >= 1u64 && plus_eq == 0u64 && upper == 0u64 { return true }
     if seps >= 2u64 && plus_eq == 0u64 && slashes == 0u64 && upper == 0u64 && lower > 0u64 { return true }
     if digits == 0u64 && plus_eq == 0u64 && slashes == 0u64 {
@@ -288,8 +287,8 @@ pub fn Redactor.compiled() -> Redactor {
         RuleSpec { rule_id: "PYPI_TOKEN", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\bpypi-[A-Za-z0-9_-]{20,}", unicode: false, matcher: .None },
         RuleSpec { rule_id: "CLOUDFLARE_TOKEN", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\b(?:cf(?:at|ut)?_[A-Za-z0-9_-]{20,}|v1\.0-[0-9a-fA-F]{16,}-[0-9a-fA-F]{32,})", unicode: false, matcher: .None },
         RuleSpec { rule_id: "JWT", priority: 6u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", unicode: false, matcher: .None },
-        RuleSpec { rule_id: "GENERIC_SECRET_KV", priority: 15u8, kind: .SecretKv, needs_digits: false, pattern: r#"(?i)\b(?:api[_-]?key|apikey|api[_-]?secret|secret[_-]?key|client[_-]?secret|app[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|api[_-]?token|private[_-]?key|signing[_-]?key|master[_-]?key|encryption[_-]?key|password|passwd|pwd|passphrase|secret|token)["']?[ \t]*[:=][ \t]*["']?([^"'\s,;)\]}\r\n]{6,})"#, unicode: false, matcher: .None },
-        RuleSpec { rule_id: "GENERIC_SECRET_KV", priority: 15u8, kind: .SecretKv, needs_digits: false, pattern: r#"(?:密钥|秘钥|密码|口令|令牌|私钥|凭证)[ \t]*(?:[:=：为是][ \t]*)?["']?([A-Za-z0-9_./+~@#$%^&*!?:=-]{6,})"#, unicode: true, matcher: .None },
+        RuleSpec { rule_id: "GENERIC_SECRET_KV", priority: 15u8, kind: .SecretKv, needs_digits: false, pattern: r#"(?i)(?:(?:\b|[A-Za-z0-9]_)(?:api[_-]?key|apikey|api[_-]?secret|secret[_-]?key|secret[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|jwt[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|api[_-]?token|bot[_-]?token|oauth[_-]?token|private[_-]?key|signing[_-]?key|master[_-]?key|encryption[_-]?key|password|passwd|pwd|passphrase|secret)|\btoken)["']?[ \t]*(?::=|:|=)[ \t]*["']?([^"'\s,;)\]}\r\n=:][^"'\s,;)\]}\r\n]{5,})"#, unicode: false, matcher: .None },
+        RuleSpec { rule_id: "GENERIC_SECRET_KV", priority: 15u8, kind: .SecretKv, needs_digits: false, pattern: r#"(?:密钥|秘钥|密码|口令|令牌|私钥|凭证)[ \t]*(?:[:=：为是][ \t]*)*["']?([A-Za-z0-9_./+~@#$%^&*!?-][A-Za-z0-9_./+~@#$%^&*!?:=-]{5,})"#, unicode: true, matcher: .None },
         RuleSpec { rule_id: "CN_ID", priority: 24u8, kind: .CnId, needs_digits: true, pattern: r"\b[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx]\b", unicode: false, matcher: .None },
         RuleSpec { rule_id: "PAYMENT_CARD", priority: 25u8, kind: .PaymentCard, needs_digits: true, pattern: r"\b(?:[0-9][ -]?){12,18}[0-9]\b", unicode: false, matcher: .None },
         RuleSpec { rule_id: "US_SSN", priority: 25u8, kind: .UsSsn, needs_digits: true, pattern: r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b", unicode: false, matcher: .None },
@@ -304,11 +303,134 @@ priv fn compiled_regex_count(r: Redactor) -> u64 {
     n
 }
 
-priv fn is_placeholder(bs: [u8], lo: u64, hi: u64) -> bool {
-    starts_ci(bs, lo, b"[redacted:") || is_benign_tech(bs, lo, hi)
-        || eq_ci(bs, lo, hi, b"example") || eq_ci(bs, lo, hi, b"changeme") || eq_ci(bs, lo, hi, b"placeholder")
+priv fn is_placeholder_word(bs: [u8], lo: u64, hi: u64) -> bool {
+    eq_ci(bs, lo, hi, b"example") || eq_ci(bs, lo, hi, b"changeme") || eq_ci(bs, lo, hi, b"placeholder")
         || eq_ci(bs, lo, hi, b"redacted") || eq_ci(bs, lo, hi, b"localhost") || eq_ci(bs, lo, hi, b"default")
-        || eq_ci(bs, lo, hi, b"enabled") || eq_ci(bs, lo, hi, b"disabled")
+        || eq_ci(bs, lo, hi, b"enabled") || eq_ci(bs, lo, hi, b"disabled") || eq_ci(bs, lo, hi, b"none")
+        || eq_ci(bs, lo, hi, b"null") || eq_ci(bs, lo, hi, b"true") || eq_ci(bs, lo, hi, b"false")
+        || eq_ci(bs, lo, hi, b"unset") || eq_ci(bs, lo, hi, b"empty") || eq_ci(bs, lo, hi, b"omitted")
+        || eq_ci(bs, lo, hi, b"dummy") || eq_ci(bs, lo, hi, b"todo") || eq_ci(bs, lo, hi, b"replace_me")
+        || eq_ci(bs, lo, hi, b"your_api_key") || eq_ci(bs, lo, hi, b"your-api-key")
+        || eq_ci(bs, lo, hi, b"retracted") || eq_ci(bs, lo, hi, b"deprecated") || eq_ci(bs, lo, hi, b"revoked")
+        || eq_ci(bs, lo, hi, b"expired") || eq_ci(bs, lo, hi, b"rotated") || eq_ci(bs, lo, hi, b"superseded")
+        || eq_ci(bs, lo, hi, b"required") || eq_ci(bs, lo, hi, b"optional")
+}
+
+priv fn is_placeholder(bs: [u8], lo: u64, hi: u64) -> bool {
+    starts_ci(bs, lo, b"[redacted:") || is_benign_tech(bs, lo, hi) || is_placeholder_word(bs, lo, hi)
+}
+
+priv fn is_digits(bs: [u8], lo: u64, hi: u64) -> bool {
+    if hi <= lo { return false }
+    for i in lo..hi { if !std.text.is_ascii_digit(bs[i]) { return false } }
+    true
+}
+
+priv fn is_prefixed_digest(bs: [u8], lo: u64, hi: u64) -> bool {
+    if hi <= lo { return false }
+    let len = hi - lo
+    if starts_ci(bs, lo, b"sha256:") { return len >= 39u64 && is_hex(bs, lo + 7u64, hi) }
+    if starts_ci(bs, lo, b"sha1:") { return len >= 37u64 && is_hex(bs, lo + 5u64, hi) }
+    if starts_ci(bs, lo, b"blake3:") { return len >= 39u64 && is_hex(bs, lo + 7u64, hi) }
+    false
+}
+
+priv fn is_iso_timestamp(bs: [u8], lo: u64, hi: u64) -> bool {
+    if hi <= lo || hi - lo < 19u64 { return false }
+    if !is_digits(bs, lo, lo + 4u64) || bs[lo + 4u64] != '-'
+        || !is_digits(bs, lo + 5u64, lo + 7u64) || bs[lo + 7u64] != '-'
+        || !is_digits(bs, lo + 8u64, lo + 10u64)
+        || (bs[lo + 10u64] != 'T' && bs[lo + 10u64] != 't')
+        || !is_digits(bs, lo + 11u64, lo + 13u64) || bs[lo + 13u64] != ':'
+        || !is_digits(bs, lo + 14u64, lo + 16u64) || bs[lo + 16u64] != ':'
+        || !is_digits(bs, lo + 17u64, lo + 19u64)
+    { return false }
+    let mo = dec_u32(bs, lo + 5u64, lo + 7u64)
+    let dy = dec_u32(bs, lo + 8u64, lo + 10u64)
+    let hr = dec_u32(bs, lo + 11u64, lo + 13u64)
+    let mn = dec_u32(bs, lo + 14u64, lo + 16u64)
+    let sc = dec_u32(bs, lo + 17u64, lo + 19u64)
+    if mo < 1u32 || mo > 12u32 || dy < 1u32 || dy > 31u32 || hr > 23u32 || mn > 59u32 || sc > 60u32 { return false }
+    let p = lo + 19u64
+    if p < hi && bs[p] == '.' {
+        p += 1u64
+        let frac_start = p
+        while p < hi && std.text.is_ascii_digit(bs[p]) { p += 1u64 }
+        if p == frac_start || p - frac_start > 9u64 { return false }
+    }
+    if p == hi { return true }
+    if p + 1u64 == hi && (bs[p] == 'Z' || bs[p] == 'z') { return true }
+    if bs[p] == '+' || bs[p] == '-' {
+        if p + 6u64 == hi && is_digits(bs, p + 1u64, p + 3u64) && bs[p + 3u64] == ':' && is_digits(bs, p + 4u64, p + 6u64) {
+            return dec_u32(bs, p + 1u64, p + 3u64) <= 23u32 && dec_u32(bs, p + 4u64, p + 6u64) <= 59u32
+        }
+        if p + 5u64 == hi && is_digits(bs, p + 1u64, p + 5u64) {
+            return dec_u32(bs, p + 1u64, p + 3u64) <= 23u32 && dec_u32(bs, p + 3u64, p + 5u64) <= 59u32
+        }
+    }
+    false
+}
+
+priv fn has_known_file_ext(bs: [u8], dot: u64, hi: u64) -> bool {
+    eq_ci(bs, dot, hi, b".conf") || eq_ci(bs, dot, hi, b".cfg") || eq_ci(bs, dot, hi, b".ini")
+        || eq_ci(bs, dot, hi, b".json") || eq_ci(bs, dot, hi, b".yaml") || eq_ci(bs, dot, hi, b".yml")
+        || eq_ci(bs, dot, hi, b".toml") || eq_ci(bs, dot, hi, b".sock") || eq_ci(bs, dot, hi, b".key")
+        || eq_ci(bs, dot, hi, b".pem") || eq_ci(bs, dot, hi, b".crt") || eq_ci(bs, dot, hi, b".cert")
+        || eq_ci(bs, dot, hi, b".pub") || eq_ci(bs, dot, hi, b".log") || eq_ci(bs, dot, hi, b".txt")
+        || eq_ci(bs, dot, hi, b".env") || eq_ci(bs, dot, hi, b".db") || eq_ci(bs, dot, hi, b".snap")
+        || eq_ci(bs, dot, hi, b".pid") || eq_ci(bs, dot, hi, b".lock") || eq_ci(bs, dot, hi, b".xml")
+        || eq_ci(bs, dot, hi, b".csv") || eq_ci(bs, dot, hi, b".sh") || eq_ci(bs, dot, hi, b".blood")
+}
+
+priv fn has_known_path_root(bs: [u8], lo: u64) -> bool {
+    starts_ci(bs, lo, b"/etc/") || starts_ci(bs, lo, b"/var/") || starts_ci(bs, lo, b"/usr/")
+        || starts_ci(bs, lo, b"/opt/") || starts_ci(bs, lo, b"/home/") || starts_ci(bs, lo, b"/tmp/")
+        || starts_ci(bs, lo, b"/run/") || starts_ci(bs, lo, b"/srv/") || starts_ci(bs, lo, b"/dev/")
+        || starts_ci(bs, lo, b"/api/") || starts_ci(bs, lo, b"/v1/") || starts_ci(bs, lo, b"/v2/")
+        || starts_ci(bs, lo, b"/v3/") || starts_ci(bs, lo, b"/users/")
+}
+
+priv fn is_plausible_slash_path(bs: [u8], lo: u64, hi: u64) -> bool {
+    if hi <= lo + 1u64 || bs[lo] != '/' { return false }
+    let internal_slash = false
+    let last_slash = lo
+    let last_dot = hi
+    for i in (lo + 1u64)..hi {
+        let b = bs[i]
+        if b == '+' || b == '=' || b == '?' || b == '#' || b == '@' { return false }
+        if b == '/' {
+            if i > lo + 1u64 && i + 1u64 < hi { internal_slash = true }
+            last_slash = i
+        } else if b == '.' {
+            last_dot = i
+        }
+    }
+    if has_known_path_root(bs, lo) || internal_slash { return true }
+    last_dot > last_slash + 1u64 && last_dot + 1u64 < hi && has_known_file_ext(bs, last_dot, hi)
+}
+
+priv fn is_plain_http_url(bs: [u8], lo: u64, hi: u64) -> bool {
+    let host_lo = if starts_ci(bs, lo, b"https://") { lo + 8u64 }
+        else if starts_ci(bs, lo, b"http://") { lo + 7u64 }
+        else { return false }
+    if hi <= host_lo { return false }
+    for i in host_lo..hi {
+        let b = bs[i]
+        if b == '@' || b == '?' || b == '#' { return false }
+    }
+    true
+}
+
+priv fn is_secret_kv_placeholder(bs: [u8], lo: u64, hi: u64) -> bool {
+    let len = hi - lo
+    if len == 0u64 || starts_ci(bs, lo, b"[redacted:") || is_placeholder_word(bs, lo, hi)
+        || is_uuid(bs, lo, hi) || is_semver(bs, lo, hi) { return true }
+    if bs[lo] == '$' || (bs[lo] == '<' && bs[hi - 1u64] == '>') || starts_ci(bs, lo, b"{{") { return true }
+    if (starts_ci(bs, lo, b"b3:") || starts_ci(bs, lo, b"c3:")) && lo + 3u64 < hi && is_hex(bs, lo + 3u64, hi) { return true }
+    if starts_ci(bs, lo, b"0x") && lo + 2u64 < hi && is_hex(bs, lo + 2u64, hi) { return true }
+    if is_prefixed_digest(bs, lo, hi) || is_iso_timestamp(bs, lo, hi) { return true }
+    if is_plausible_slash_path(bs, lo, hi) || is_plain_http_url(bs, lo, hi) { return true }
+    false
 }
 
 priv fn has_secret_mix(bs: [u8], lo: u64, hi: u64) -> bool {
@@ -365,7 +487,7 @@ priv fn collect_spans(mut r: Redactor, text: str) -> Vec<SpanMatch> {
                         .TrailingBoundary => target.hi >= bs.len() || !is_tok_char(bs[target.hi])
                         .Capture1 => !starts_ci(bs, target.lo, b"[redacted:")
                         .StandaloneAuth => !is_placeholder(bs, target.lo, target.hi) && (has_secret_mix(bs, target.lo, target.hi) || shannon_entropy_bytes(bs, target.lo, target.hi) >= 3.5f64)
-                        .SecretKv => !is_placeholder(bs, target.lo, target.hi)
+                        .SecretKv => !is_secret_kv_placeholder(bs, target.lo, target.hi)
                         .CnId => is_valid_cn_id_bytes(bs, target.lo, target.hi)
                         .PaymentCard => is_valid_luhn_bytes(bs, target.lo, target.hi)
                         .UsSsn => is_valid_us_ssn_bytes(bs, target.lo, target.hi)
@@ -442,24 +564,73 @@ priv fn redact_accum(mut r: Redactor, text: str, mode: RedactMode, mut acc: Map<
     s
 }
 
+priv fn has_ascii_ws(bs: [u8]) -> bool {
+    for b in bs { if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return true } }
+    false
+}
+
+priv fn strip_slot_quotes(clean: str) -> str {
+    let bs = std.bytes.of_str(clean)
+    let lo: u64 = 0u64
+    let hi: u64 = bs.len()
+    while lo < hi && (bs[lo] == ' ' || bs[lo] == '\t' || bs[lo] == '\n' || bs[lo] == '\r' || bs[lo] == '"' || bs[lo] == '\'') {
+        lo += 1u64
+    }
+    while hi > lo && (bs[hi - 1u64] == ' ' || bs[hi - 1u64] == '\t' || bs[hi - 1u64] == '\n' || bs[hi - 1u64] == '\r' || bs[hi - 1u64] == '"' || bs[hi - 1u64] == '\'') {
+        hi -= 1u64
+    }
+    if lo >= hi { return "" }
+    let out = std.text.Builder.with_capacity(hi - lo)
+    let seg = lo
+    for i in lo..hi {
+        if bs[i] == '"' || bs[i] == '\'' {
+            if i > seg { out.push_str_range(clean, seg, i - seg) }
+            seg = i + 1u64
+        }
+    }
+    if hi > seg { out.push_str_range(clean, seg, hi - seg) }
+    out.finish()
+}
+
+priv fn redact_slot_token(mut r: Redactor, slot: str, text: str, mode: RedactMode, mut acc: Map<str, u64>) -> str fails { CoreError } {
+    let clean = redact_accum(mut r, text, mode, mut acc)?
+    let slot_tr = std.text.trim_view(slot)
+    if slot_tr.len() < 3u64 { return clean }
+    let tok = strip_slot_quotes(clean)
+    if tok.len() < 6u64 { return clean }
+    let tok_bs = std.bytes.of_str(tok)
+    if starts_ci(tok_bs, 0u64, b"[redacted:") || has_ascii_ws(tok_bs) { return clean }
+    let (_, kv_hits) = r.redact_text("${slot_tr.to_owned()}=$tok", mode)?
+    if kv_hits.is_empty() { return clean }
+    for h in kv_hits {
+        let prev = match acc.get_view_str(h.rule_id) { .Some(v) => v, .None => 0u64 }
+        acc.insert(h.rule_id.clone(), prev + h.count)
+    }
+    "[REDACTED:${kv_hits[0].rule_id}]"
+}
+
 pub fn Redactor.redact_payload(mut r: Redactor, payload: Payload, mode: RedactMode) -> (Payload, Vec<RedactHit>) fails { CoreError } {
+    r.redact_claim_payload("", payload, mode)?
+}
+
+pub fn Redactor.redact_claim_payload(mut r: Redactor, slot: str, payload: Payload, mode: RedactMode) -> (Payload, Vec<RedactHit>) fails { CoreError } {
     let acc: Map<str, u64> = Map.new()
     let out = match payload {
-        .Fact { value, value_type, cardinality } => Payload.Fact { value: redact_accum(mut r, value, mode, mut acc)?, value_type: value_type, cardinality: cardinality }
+        .Fact { value, value_type, cardinality } => Payload.Fact { value: redact_slot_token(mut r, slot, value, mode, mut acc)?, value_type: value_type, cardinality: cardinality }
         .Rule { forbid, rule, redirect, pin } => {
-            let rr = redact_accum(mut r, rule, mode, mut acc)?
-            let rd: Option<str> = match redirect { .Some(x) => Option.Some(redact_accum(mut r, x, mode, mut acc)?), .None => Option.None }
+            let rr = redact_slot_token(mut r, slot, rule, mode, mut acc)?
+            let rd: Option<str> = match redirect { .Some(x) => Option.Some(redact_slot_token(mut r, slot, x, mode, mut acc)?), .None => Option.None }
             Payload.Rule { forbid: forbid, rule: move rr, redirect: move rd, pin: pin }
         }
         .Procedure { triggers, steps, expect } => {
             let t2: Vec<str> = Vec.with_capacity(triggers.len())
-            for t in triggers { t2.push(redact_accum(mut r, t, mode, mut acc)?) }
+            for t in triggers { t2.push(redact_slot_token(mut r, slot, t, mode, mut acc)?) }
             let s2: Vec<str> = Vec.with_capacity(steps.len())
-            for st in steps { s2.push(redact_accum(mut r, st, mode, mut acc)?) }
-            Payload.Procedure { triggers: move t2, steps: move s2, expect: redact_accum(mut r, expect, mode, mut acc)? }
+            for st in steps { s2.push(redact_slot_token(mut r, slot, st, mode, mut acc)?) }
+            Payload.Procedure { triggers: move t2, steps: move s2, expect: redact_slot_token(mut r, slot, expect, mode, mut acc)? }
         }
-        .Blob { blob_id, hint } => Payload.Blob { blob_id: blob_id.clone(), hint: redact_accum(mut r, hint, mode, mut acc)? }
-        .Retract { reason } => Payload.Retract { reason: redact_accum(mut r, reason, mode, mut acc)? }
+        .Blob { blob_id, hint } => Payload.Blob { blob_id: blob_id.clone(), hint: redact_slot_token(mut r, slot, hint, mode, mut acc)? }
+        .Retract { reason } => Payload.Retract { reason: redact_slot_token(mut r, slot, reason, mode, mut acc)? }
     }
     (move out, counts_to_hits(acc))
 }
@@ -468,15 +639,19 @@ pub fn Redactor.self_test(mut r: Redactor) -> bool {
     if r.rules.len() < 28u64 { return false }
     let aws = "AKIA"; aws.push("IOSFODNN7EXAMPLE")
     let ph = "@secret"; ph.push(":db_cred")
+    let kv = "db_password="; kv.push("SuperSecret99"); kv.push(" secret_token="); kv.push("TokSecret88")
     let benign = "uuid 550e8400-e29b-41d4-a716-446655440000 b3:0123456789abcdef0123456789abcdef /usr/local/bin/norma v2.0.0-rc.1"
     try {
         let (s1, h1) = r.redact_text(aws, .Redact)?
         let (s2, h2) = r.redact_text(ph, .Redact)?
         let (s3, h3) = r.redact_text(benign, .Redact)?
-        !h1.is_empty() && !s1.contains("IOSFODNN7") && !h2.is_empty() && s2.contains("UNRESOLVED_SECRET_PLACEHOLDER") && h3.is_empty() && s3 == benign
+        let (s4, h4) = r.redact_text(kv, .Redact)?
+        !h1.is_empty() && !s1.contains("IOSFODNN7")
+            && !h2.is_empty() && s2.contains("UNRESOLVED_SECRET_PLACEHOLDER")
+            && h3.is_empty() && s3 == benign
+            && !h4.is_empty() && !s4.contains("SuperSecret99") && !s4.contains("TokSecret88")
     } catch {
         CoreError.SecretRejected { .. } | CoreError.InvalidClaim { .. } | CoreError.PinkElephantGuard { .. }
-        | CoreError.ClaimTooLarge { .. } | CoreError.BudgetOutOfRange { .. } | CoreError.BudgetTooSmall { .. }
-        | CoreError.StaleResurrectionBlocked { .. } | CoreError.SelfPromotionBlocked { .. } | CoreError.InvalidDate { .. } => false
+        | CoreError.BudgetOutOfRange { .. } | CoreError.StaleResurrectionBlocked { .. } | CoreError.InvalidDate { .. } => false
     }
 }

@@ -57,6 +57,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+resolve_abs() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$PWD" "$1" ;;
+  esac
+}
+
+if [[ -n "$BINARY_PATH" ]]; then
+  BINARY_PATH="$(resolve_abs "$BINARY_PATH")"
+fi
+if [[ -n "$OUTPUT_PATH" ]]; then
+  OUTPUT_PATH="$(resolve_abs "$OUTPUT_PATH")"
+fi
+if [[ -n "$DEPS_PATH" ]]; then
+  DEPS_PATH="$(resolve_abs "$DEPS_PATH")"
+fi
+
 cd -P "$REPO_ROOT"
 
 if [[ -n "$BINARY_PATH" ]]; then
@@ -77,7 +94,20 @@ fi
 
 HOST_OS_ARCH="$(uname -sm)"
 BLOOD_BIN="${NORMA_BLOOD_BIN:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
+BLOOD_DB="${NORMA_BLOOD_DB:-/tmp/blood-db-pkg-macos}"
 TARGET_DIR="${NORMA_TARGET_DIR:-$PWD/target}"
+
+META="$(python3 -B - <<'PY'
+import re
+from pathlib import Path
+vm = re.search(r'(?m)^\s*version:\s*"([^"]+)"', Path("packages/norma_cli/package.blood").read_text(encoding="utf-8"))
+tm = re.search(r'(?m)^\s*toolchain:\s*"([^"]+)"', Path("workspace.blood").read_text(encoding="utf-8"))
+if not vm or not tm:
+    raise SystemExit("missing version or toolchain in workspace manifests")
+print(f"{vm.group(1)} v{tm.group(1).lstrip('v')}")
+PY
+)"
+read -r VERSION TOOLCHAIN <<< "$META"
 
 if [[ -z "$BINARY_PATH" && "$DRY_RUN" -eq 0 && "$HOST_OS_ARCH" != "Darwin arm64" ]]; then
   echo "package-macos.sh: building from source requires macOS Apple Silicon (Darwin arm64); current host is '$HOST_OS_ARCH'. Pass --binary <path> to package a prebuilt binary or --dry-run to validate." >&2
@@ -89,7 +119,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   if [[ -n "$BINARY_PATH" ]]; then
     MODE="prebuilt-binary"
   fi
-  echo "mode=$MODE host='$HOST_OS_ARCH' blood_bin='$BLOOD_BIN' binary='${BINARY_PATH:-$TARGET_DIR/release/norma}' output='${OUTPUT_PATH:-auto}'"
+  echo "mode=$MODE version='$VERSION' toolchain='$TOOLCHAIN' host='$HOST_OS_ARCH' blood_bin='$BLOOD_BIN' blood_db='$BLOOD_DB' binary='${BINARY_PATH:-$TARGET_DIR/release/norma}' output='${OUTPUT_PATH:-auto}'"
   exit 0
 fi
 
@@ -101,8 +131,8 @@ PACKAGER_ARGS=(
 
 if [[ -z "$BINARY_PATH" ]]; then
   mkdir -p "$TARGET_DIR/release"
-  "$BLOOD_BIN" check --frozen
-  "$BLOOD_BIN" build --release norma_cli.main -o "$TARGET_DIR/release/norma"
+  "$BLOOD_BIN" --db "$BLOOD_DB" check --frozen
+  "$BLOOD_BIN" --db "$BLOOD_DB" build --release norma_cli.main -o "$TARGET_DIR/release/norma"
   staging=$(mktemp -d)
   trap 'rm -rf -- "$staging"' EXIT
   BINARY_PATH="$staging/norma"
@@ -113,18 +143,20 @@ if [[ -z "$BINARY_PATH" ]]; then
 
   if [[ -z "$DEPS_PATH" ]]; then
     DEPS_PATH="$TARGET_DIR/dependencies-darwin-arm64.txt"
-    python3 -B - <<'PY' > "$DEPS_PATH"
+    python3 -B - "$VERSION" "$TOOLCHAIN" <<'PY' > "$DEPS_PATH"
 import re
+import sys
 from pathlib import Path
+version, toolchain = sys.argv[1], sys.argv[2]
 lock = Path("package.lock").read_text(encoding="utf-8")
 pkgs = sorted(set(re.findall(r'(?m)^\s*name:\s*"([^"]+)"', lock)))
-print("norma_cli 2.0.0 Apache-2.0")
+print(f"norma_cli {version} Apache-2.0")
 for p in pkgs:
-    print(f"{p} blood-v0.0.26")
+    print(f"{p} blood-{toolchain}")
 PY
   fi
 else
-  if ! python3 - "$BINARY_PATH" <<'PY'
+  if ! python3 -B - "$BINARY_PATH" <<'PY'
 import sys
 magic = open(sys.argv[1], 'rb').read(4)
 sys.exit(0 if magic in (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca') else 1)

@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
+# Idempotent environment bootstrap for Norma v2 (pure Blood 0.0.26 workspace).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.blood/bin:$PATH"
 
 apt_pkgs=()
 command -v python3 >/dev/null 2>&1 || apt_pkgs+=(python3)
-command -v cc >/dev/null 2>&1 || apt_pkgs+=(build-essential)
-if ! command -v rustup >/dev/null 2>&1 && ! command -v curl >/dev/null 2>&1; then
+command -v jq >/dev/null 2>&1 || apt_pkgs+=(jq)
+if ! command -v clang >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1; then
+  apt_pkgs+=(clang build-essential)
+fi
+if ! command -v curl >/dev/null 2>&1; then
   apt_pkgs+=(curl ca-certificates)
 fi
 
@@ -24,18 +28,44 @@ if [ "${#apt_pkgs[@]}" -gt 0 ]; then
   fi
 fi
 
-if ! command -v rustup >/dev/null 2>&1; then
-  curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy --no-modify-path
-else
-  rustup toolchain install stable --profile minimal --component rustfmt,clippy
-  rustup default stable
+PINNED_TC="$(python3 -B - "$REPO_ROOT/workspace.blood" <<'PY'
+import re, sys
+from pathlib import Path
+m = re.search(r'(?m)^\s*toolchain:\s*"([^"]+)"', Path(sys.argv[1]).read_text(encoding="utf-8"))
+print(m.group(1) if m else "0.0.26")
+PY
+)"
+BLOOD_VERSION="v${PINNED_TC#v}"
+BLOOD_LINUX_X64_SHA256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+BLOOD_LINUX_X64_BIN_SHA256="f6f1c44da629d35f7fc79dfb3fe16bbc4ed8aaeaba0877659229b579e2413f40"
+
+if [ ! -x "$HOME/.blood/toolchains/$BLOOD_VERSION/blood" ]; then
+  curl --proto '=https' --proto-redir '=https' -fsSL https://blood-lang.org/install.sh \
+    | BLOOD_VERSION="$BLOOD_VERSION" sh
 fi
 
-touch "$HOME/.bash_profile"
-if ! grep -Fq '.cargo/bin' "$HOME/.bash_profile"; then
-  printf '\nexport PATH="$HOME/.cargo/bin:$PATH"\n' >> "$HOME/.bash_profile"
+if [ "$(uname -sm)" = "Linux x86_64" ] && [ "$BLOOD_VERSION" = "v0.0.26" ]; then
+  if [ -f "$HOME/.blood/toolchains/$BLOOD_VERSION/.archive-sha256" ]; then
+    actual_arch_sha="$(tr -d '[:space:]' < "$HOME/.blood/toolchains/$BLOOD_VERSION/.archive-sha256")"
+    if [ "$actual_arch_sha" != "$BLOOD_LINUX_X64_SHA256" ]; then
+      echo "error: Blood archive SHA-256 mismatch: $actual_arch_sha != $BLOOD_LINUX_X64_SHA256" >&2
+      exit 1
+    fi
+  fi
+  echo "$BLOOD_LINUX_X64_BIN_SHA256  $HOME/.blood/toolchains/$BLOOD_VERSION/blood" | sha256sum -c - >/dev/null
 fi
+
+ln -sfn "toolchains/$BLOOD_VERSION" "$HOME/.blood/default"
+mkdir -p "$HOME/.blood/bin"
+ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+
+for rc_file in "$HOME/.bash_profile" "$HOME/.profile"; do
+  touch "$rc_file"
+  if ! grep -Fq '.blood/bin' "$rc_file"; then
+    printf '\nexport PATH="$HOME/.blood/bin:$PATH"\n' >> "$rc_file"
+  fi
+done
 
 cd "$REPO_ROOT"
-cargo fetch --locked
+"$HOME/.blood/bin/blood" pkg fetch
+"$HOME/.blood/bin/blood" --db "${NORMA_BLOOD_DB:-/tmp/blood-db-setup}" check --frozen

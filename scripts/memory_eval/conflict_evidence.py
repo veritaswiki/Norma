@@ -54,12 +54,13 @@ def predict(job):
         for start in range(0, len(records), 512):
             index(binary, home, records[start:start + 512])
         for query in questions:
-            hits = invoke(binary, home, 'recall', '--query', query, '--space', 'bench', '--limit', '10', '--json')['hits']
+            hits = invoke(binary, home, 'project', '--query', query, '--space', 'bench', '--limit', '10', '--json')['hits']
             sources = []
             for hit in hits:
-                subject = hit['atom']['kind'].get('state', {}).get('subject', '').split(':')
-                if len(subject) == 3 and subject[0] == 'session' and subject[1] in ids:
-                    sources.append(ids[subject[1]])
+                slot = hit.get('claim', {}).get('slot', '')
+                head = slot.split('.', 1)[0].split(':')
+                if len(head) == 3 and head[0] == 'session' and head[1] in ids:
+                    sources.append(ids[head[1]])
             rows.append({'candidate': sources, 'fts': bm25(db, query), 'recent': list(range(len(lines)))[-10:][::-1]})
     db.close()
     return n, digest(lines), digest(questions), rows

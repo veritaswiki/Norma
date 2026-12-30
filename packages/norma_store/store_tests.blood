@@ -101,6 +101,20 @@ test "contested forks stay value-free and resolve via merge claim" {
         assert c3.status == .Active && c3.conflict_id.is_none()
         let pr2 = s.project(ProjectRequest { query: "svc:api.port", include_evidence: true, now_ms: .Some(5_000i64) })?
         assert pr2.conflicts.is_empty() && pr2.hits.len() == 1u64 && pr2.hits[0].claim.id == c3.claim.id
+        assert pr2.evidence is .Some(ev2) && ev2.sufficient
+        for k in 0u64..12u64 {
+            let _ = s.claim(ClaimRequest {
+                slot: "svc:overflow.$k",
+                payload: .Fact { value: "overflow_payload_segment_alpha_beta_gamma_delta_$k", value_type: .Text, cardinality: .Single },
+                now_ms: .Some(6_000i64 + k.to_i64()),
+            })?
+        }
+        let pr_q_ovf = s.project(ProjectRequest { query: "svc:api.port", max_tokens: 96u32, include_evidence: true, now_ms: .Some(8_000i64) })?
+        assert !pr_q_ovf.overflow_handles.is_empty() && std.text.contains(pr_q_ovf.full_text, "9443")
+        assert pr_q_ovf.evidence is .Some(ev_q) && ev_q.sufficient && !ev_q.unexpanded_blobs.is_empty()
+        let pr_all_ovf = s.project(ProjectRequest { query: "", max_tokens: 96u32, include_evidence: true, now_ms: .Some(8_000i64) })?
+        assert !pr_all_ovf.overflow_handles.is_empty()
+        assert pr_all_ovf.evidence is .Some(ev_all) && !ev_all.sufficient && !ev_all.unexpanded_blobs.is_empty()
     }
 }
 
@@ -1062,5 +1076,274 @@ test "Audit-P1-2 ingress redacts and rejects secrets in scope, causes, and ancho
     }
 }
 
+test "v2.2 Tombstone cleanup >64 updates, warm-vs-cold prefix_hash parity, Set since_seq, and cross-space idempotency" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/v22-store"
+        let warm_prefix = {
+            let s = Store.open(dir, StoreConfig { durability: .Bulk })?
+            defer Store.close(move s)
 
+            // Cross-space idempotency_key isolation: same key in two spaces must write both
+            let r_alpha = s.claim(ClaimRequest {
+                space: "alpha", slot: "svc.port",
+                payload: .Fact { value: "8081", value_type: .Int, cardinality: .Single },
+                idempotency_key: .Some("shared-ik"), now_ms: .Some(1_000i64),
+            })?
+            let r_beta = s.claim(ClaimRequest {
+                space: "beta", slot: "svc.port",
+                payload: .Fact { value: "9091", value_type: .Int, cardinality: .Single },
+                idempotency_key: .Some("shared-ik"), now_ms: .Some(1_000i64),
+            })?
+            let r_alpha_dup = s.claim(ClaimRequest {
+                space: "alpha", slot: "svc.port",
+                payload: .Fact { value: "9999", value_type: .Int, cardinality: .Single },
+                idempotency_key: .Some("shared-ik"), now_ms: .Some(1_500i64),
+            })?
+            assert !r_alpha.merged && !r_beta.merged && r_alpha_dup.merged
+            assert r_beta.claim.space == "beta" && r_alpha_dup.claim.id == r_alpha.claim.id
+
+            // >80 supersessions on one slot with warm index: slot_trie & BM25F IDF must stay clean
+            let prev_id = ""
+            for i in 1u64..=80u64 {
+                let causes: Vec<str> = if prev_id.is_empty() { [] } else { [prev_id.clone()] }
+                let r = s.claim(ClaimRequest {
+                    slot: "hot.slot.config",
+                    payload: .Fact { value: "rarequarktoken rev_$i", value_type: .Text, cardinality: .Single },
+                    causes: move causes,
+                    now_ms: .Some((2_000u64 + i * 10u64).to_i64()),
+                })?
+                prev_id = r.claim.id.clone()
+                if i == 1u64 || i == 40u64 {
+                    let _ = s.project(ProjectRequest { query: "hot.slot", now_ms: .Some(5_000i64) })?
+                }
+            }
+            let p_pfx = s.project(ProjectRequest { query: "hot.sl", now_ms: .Some(10_000i64) })?
+            assert !p_pfx.hits.is_empty() && p_pfx.hits[0].claim.id == prev_id
+            assert std.text.contains(p_pfx.hits[0].line, "rev_80")
+
+            // Cardinality.Set O(1) append + since_seq per-tip delta + clamped future since_seq
+            let seq_before_set = s.head_seq()
+            for j in 1u64..=5u64 {
+                let _ = s.claim(ClaimRequest {
+                    slot: "team.oncall",
+                    payload: .Fact { value: "eng_$j", value_type: .Text, cardinality: .Set },
+                    session: "s$j",
+                    now_ms: .Some((11_000u64 + j).to_i64()),
+                })?
+            }
+            let p_set_delta = s.project(ProjectRequest { since_seq: .Some(seq_before_set), now_ms: .Some(12_000i64) })?
+            assert std.text.contains(p_set_delta.delta_since_block, "eng_1") && std.text.contains(p_set_delta.delta_since_block, "eng_5")
+            let p_future_seq = s.project(ProjectRequest { since_seq: .Some(s.head_seq() + 999u64), now_ms: .Some(12_000i64) })?
+            assert std.text.contains(p_future_seq.delta_since_block, "unchanged=true")
+
+            // Populate >60 diverse slots/trusts/rules so truth_table exceeds small max_tokens cap
+            for k in 1u64..=65u64 {
+                let tr = if k % 3u64 == 0u64 { norma_core.Trust.Axiom } else { norma_core.Trust.Verified }
+                let _ = s.claim(ClaimRequest {
+                    slot: "truth.item_$k",
+                    payload: .Fact { value: "val_$k", value_type: .Text, cardinality: .Single },
+                    trust: tr,
+                    now_ms: .Some((20_000u64 + k).to_i64()),
+                })?
+            }
+            let _ = s.compact(false)?
+            let pw = s.project(ProjectRequest { max_tokens: 256u32, now_ms: .Some(30_000i64) })?
+            pw.prefix_hash
+        }
+
+        // Cold reopen RO under MutationCountFs: prefix_hash must match warm store byte-for-byte with 0 mutations!
+        let mcnt = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move mcnt)
+        let cold_prefix = provide { MutationCountFs(mcnt) } {
+            let ro = Store.open_ro(dir)?
+            defer Store.close(move ro)
+            let pc = ro.project(ProjectRequest { max_tokens: 256u32, now_ms: .Some(30_000i64) })?
+            let _ = ro.inspect(InspectRequest { list_contested: true, now_ms: .Some(30_000i64) })?
+            let _ = ro.doctor()
+            pc.prefix_hash
+        }
+        let mutations = mcnt.with_mutex { n => n }
+        assert warm_prefix == cold_prefix && mutations == 0u64
+    }
+}
+
+test "v2.2 Explicit as_of_ms postmortem recall, mixed CJK/ASCII, 3-char/multi-word SymSpell, evidence index, and StrictReject sync/export guards" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Store.open("/v22-recall", StoreConfig {})?
+        defer Store.close(move s)
+
+        // Postmortem written AFTER 2024-11-15 must NOT be hidden when query mentions 2024-11-15 without as_of_ms
+        let t_nov16 = norma_core.parse_iso_date_ms("2024-11-16T10:00:00Z")?
+        let t_dec20 = norma_core.parse_iso_date_ms("2026-12-20T00:00:00Z")?
+        let _ = s.claim(ClaimRequest {
+            slot: "incident.2024_11_15",
+            payload: .Fact { value: "2024-11-15 outage root cause was pgbouncer max_client_conn saturation", value_type: .Text, cardinality: .Single },
+            evidence: "INC-4821",
+            now_ms: .Some(t_nov16),
+        })?
+        let p_date = s.project(ProjectRequest { query: "2024-11-15 outage", now_ms: .Some(t_dec20) })?
+        assert !p_date.hits.is_empty() && p_date.hits[0].claim.slot == "incident.2024_11_15"
+
+        // Evidence ticket ID is indexed directly, while shared boilerplate evidence never creates cross-claim graph edges
+        let p_ev = s.project(ProjectRequest { query: "INC-4821", now_ms: .Some(t_dec20) })?
+        assert !p_ev.hits.is_empty() && p_ev.hits[0].claim.slot == "incident.2024_11_15"
+        let _ = s.claim(ClaimRequest {
+            space: "ev_iso", slot: "artifact.retention",
+            payload: .Fact { value: "release105", value_type: .Text, cardinality: .Single },
+            evidence: "run:check", now_ms: .Some(1_000i64),
+        })?
+        let _ = s.claim(ClaimRequest {
+            space: "ev_iso", slot: "session.expiry",
+            payload: .Fact { value: "release215", value_type: .Text, cardinality: .Single },
+            evidence: "run:check", now_ms: .Some(1_000i64),
+        })?
+        let p_iso = s.project(ProjectRequest { space: "ev_iso", query: "artifact retention", limit: 5u64, now_ms: .Some(2_000i64) })?
+        assert p_iso.hits.len() == 1u64 && p_iso.hits[0].claim.slot == "artifact.retention"
+
+        // Mixed CJK + ASCII punctuation exact slot extraction + 3-char & multi-word SymSpell
+        let _ = s.claim(ClaimRequest {
+            slot: "svc:api.port",
+            payload: .Fact { value: "grpc transport on 9443", value_type: .Text, cardinality: .Single },
+            now_ms: .Some(1_000i64),
+        })?
+        for idx in 1u64..=15u64 {
+            let _ = s.claim(ClaimRequest {
+                slot: "noise.gateway_$idx",
+                payload: .Fact { value: "gateway helper $idx", value_type: .Text, cardinality: .Single },
+                now_ms: .Some(1_000i64),
+            })?
+        }
+        let _ = s.claim(ClaimRequest {
+            slot: "db.pg_engine",
+            payload: .Fact { value: "gateway backed by postgres 16", value_type: .Text, cardinality: .Single },
+            now_ms: .Some(1_000i64),
+        })?
+        let p_cjk_ascii = s.project(ProjectRequest { query: "请问svc:api.port是多少？", now_ms: .Some(2_000i64) })?
+        assert !p_cjk_ascii.hits.is_empty() && p_cjk_ascii.hits[0].claim.slot == "svc:api.port"
+        let p_3char = s.project(ProjectRequest { query: "grp", now_ms: .Some(2_000i64) })?
+        assert !p_3char.hits.is_empty() && p_3char.hits[0].claim.slot == "svc:api.port"
+        // Even though "gateway" matches >12 docs, SymSpell still expands "postgrs" -> "postgres"!
+        let p_multi_fuz = s.project(ProjectRequest { query: "gateway postgrs", limit: 5u64, now_ms: .Some(2_000i64) })?
+        assert !p_multi_fuz.hits.is_empty() && p_multi_fuz.hits[0].claim.slot == "db.pg_engine"
+
+        // Self-clobber export into data_dir must fail-closed, while export_jsonl_bytes includes blobs
+        let bm = s.put_blob(PutBlobRequest { hint: "trace", data: b"trace-body-123".to_vec(), now_ms: .Some(2_000i64) })?
+        let _ = s.claim(ClaimRequest { slot: "trace.ref", payload: .Blob { blob_id: bm.blob_id.clone(), hint: "trace" }, now_ms: .Some(2_100i64) })?
+        let clobber_blocked = match try s.export_jsonl("/v22-recall/norma.log", .None) { .Err(StoreError.InvalidInput { .. }) => true, _ => false }
+        assert clobber_blocked
+        let (jbytes, jrep) = s.export_jsonl_bytes(.None)?
+        assert jrep.blobs_exported == 1u64 && std.text.contains(std.text.from_utf8_lossy(jbytes.view_of()), "\"_norma_blob\"")
+
+        // StrictReject blocks secret-tainted claims/blobs during sync_from_dir and import_jsonl
+        let p_aws = "AKIA"; let aws_canary = "${p_aws}IOSFODNN7EXAMPLE"
+        let raw_c = norma_core.Claim {
+            id: "", seq: 1u64, space: "default", scope: norma_core.Scope.global(), slot: "leak.slot",
+            payload: .Fact { value: "clean", value_type: .Text, cardinality: .Single },
+            payload_hash: "", trust: .Verified, session: "s1", evidence: "ev-$aws_canary", created_ms: 1_000i64,
+        }
+        let rph = norma_core.compute_payload_hash(raw_c.payload)
+        let rcid = norma_core.compute_claim_id(raw_c.space, raw_c.scope, raw_c.slot, rph, raw_c.trust, raw_c.session, [], [], raw_c.created_ms)
+        let forged = norma_core.Claim { id: move rcid, payload_hash: move rph, ..raw_c }
+        std.sys.Fs.write("/tainted.jsonl", std.bytes.of_str("${std.json.encode(forged)}\n"))?
+
+        let strict_dst = Store.open("/v22-strict-dst", StoreConfig { redact_mode: .StrictReject })?
+        defer Store.close(move strict_dst)
+        let imp_rej = match try strict_dst.import_jsonl("/tainted.jsonl", .Apply) { .Err(StoreError.SecretRejected { .. }) => true, _ => false }
+        let merge_rej = match try strict_dst.merge_claims([forged]) { .Err(StoreError.SecretRejected { .. }) => true, _ => false }
+        assert imp_rej && merge_rej && strict_dst.head_seq() == 0u64
+    }
+}
+
+test "fast space anchor verification: multi-anchor same file, nested/symlink confinement, and shadowed Single delta with Set cause" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir_mode("/anc-ws", 0o700u32)?
+        std.sys.Fs.create_dir_mode("/anc-ws/sub", 0o700u32)?
+        std.sys.Fs.write("/outside.conf", b"secret\n".to_vec())?
+        std.sys.Fs.write("/anc-ws/shared.conf", b"# BEGIN\nval=1\n# END\nfoot=a\n".to_vec())?
+        std.sys.Fs.write("/anc-ws/sub/nested.conf", b"nested=ok\n".to_vec())?
+        std.sys.Fs.symlink("/anc-ws/sub", "/anc-ws/symdir")?
+
+        let h_file = hash_file_anchor("shared.conf", .Some("/anc-ws"))?
+        let h_reg = hash_region_anchor("shared.conf", "# BEGIN", "# END", .Some("/anc-ws"))?
+        let h_nested = hash_file_anchor("sub/nested.conf", .Some("/anc-ws"))?
+
+        let s = Store.open("/anc-fast-db", StoreConfig {})?
+        defer Store.close(move s)
+
+        // Same file anchored by BOTH FileDigest and RegionDigest, plus nested path, symlinked dir, and escape path
+        let _ = s.claim(ClaimRequest {
+            slot: "svc.shared_full",
+            payload: .Fact { value: "full_ok", value_type: .Text, cardinality: .Single },
+            anchors: [.FileDigest { path: "shared.conf", blake3_hex: h_file }],
+            now_ms: .Some(1_000i64),
+        })?
+        let _ = s.claim(ClaimRequest {
+            slot: "svc.shared_reg",
+            payload: .Fact { value: "reg_ok", value_type: .Text, cardinality: .Single },
+            anchors: [.RegionDigest { path: "shared.conf", start_marker: "# BEGIN", end_marker: "# END", blake3_hex: h_reg }],
+            now_ms: .Some(1_001i64),
+        })?
+        let _ = s.claim(ClaimRequest {
+            slot: "svc.nested",
+            payload: .Fact { value: "nested_ok", value_type: .Text, cardinality: .Single },
+            anchors: [.FileDigest { path: "sub/nested.conf", blake3_hex: h_nested.clone() }],
+            now_ms: .Some(1_002i64),
+        })?
+        let _ = s.claim(ClaimRequest {
+            slot: "svc.sym_bad",
+            payload: .Fact { value: "sym_should_drift", value_type: .Text, cardinality: .Single },
+            anchors: [.FileDigest { path: "symdir/nested.conf", blake3_hex: h_nested }],
+            now_ms: .Some(1_003i64),
+        })?
+        let _ = s.claim(ClaimRequest {
+            slot: "svc.esc_bad",
+            payload: .Fact { value: "esc_should_drift", value_type: .Text, cardinality: .Single },
+            anchors: [.FileDigest { path: "../outside.conf", blake3_hex: std.text.repeat("a", 64u64) }],
+            now_ms: .Some(1_004i64),
+        })?
+
+        let p0 = s.project(ProjectRequest { query: "svc", check_anchors: true, workspace_dir: .Some("/anc-ws"), include_evidence: true, now_ms: .Some(2_000i64) })?
+        assert std.text.contains(p0.full_text, "full_ok") && std.text.contains(p0.full_text, "reg_ok") && std.text.contains(p0.full_text, "nested_ok")
+        assert !std.text.contains(p0.full_text, "sym_should_drift") && !std.text.contains(p0.full_text, "esc_should_drift")
+        let d0 = match p0.evidence { .Some(e) => e.drifted_count, .None => 0u64 }
+        assert d0 == 2u64
+
+        // Edit shared.conf outside region: FileDigest drifts, RegionDigest stays active!
+        std.sys.Fs.write("/anc-ws/shared.conf", b"# BEGIN\nval=1\n# END\nfoot=b\n".to_vec())?
+        let p1 = s.project(ProjectRequest { query: "svc", check_anchors: true, workspace_dir: .Some("/anc-ws"), include_evidence: true, now_ms: .Some(2_001i64) })?
+        assert !std.text.contains(p1.full_text, "full_ok") && std.text.contains(p1.full_text, "reg_ok") && std.text.contains(p1.full_text, "nested_ok")
+        let d1 = match p1.evidence { .Some(e) => e.drifted_count, .None => 0u64 }
+        assert d1 == 3u64
+
+        // Restore shared.conf: FileDigest self-heals!
+        std.sys.Fs.write("/anc-ws/shared.conf", b"# BEGIN\nval=1\n# END\nfoot=a\n".to_vec())?
+        let p2 = s.project(ProjectRequest { query: "svc", check_anchors: true, workspace_dir: .Some("/anc-ws"), now_ms: .Some(2_002i64) })?
+        assert std.text.contains(p2.full_text, "full_ok") && std.text.contains(p2.full_text, "reg_ok")
+
+        // Shadowed Single slot whose causal ancestor is a Set fact in another slot must NOT leak into since_seq deltas!
+        let repo_scope = norma_core.Scope { repo: .Some("r1") }
+        let _ = s.claim(ClaimRequest {
+            scope: repo_scope.clone(), slot: "cfg.mode",
+            payload: .Fact { value: "repo_winner", value_type: .Text, cardinality: .Single },
+            now_ms: .Some(3_000i64),
+        })?
+        let base_seq = s.head_seq()
+        let set_cause = s.claim(ClaimRequest {
+            slot: "cfg.tags",
+            payload: .Fact { value: "tag_a", value_type: .Text, cardinality: .Set },
+            now_ms: .Some(3_001i64),
+        })?
+        let _ = s.claim(ClaimRequest {
+            scope: norma_core.Scope.global(), slot: "cfg.mode",
+            payload: .Fact { value: "global_shadowed", value_type: .Text, cardinality: .Single },
+            causes: [set_cause.claim.id.clone()],
+            now_ms: .Some(3_002i64),
+        })?
+        let pd = s.project(ProjectRequest {
+            target_scope: repo_scope, since_seq: .Some(base_seq), check_anchors: true, workspace_dir: .Some("/anc-ws"), now_ms: .Some(3_010i64),
+        })?
+        assert !std.text.contains(pd.delta_since_block, "global_shadowed")
+        assert std.text.contains(pd.delta_since_block, "tag_a")
+    }
+}
 

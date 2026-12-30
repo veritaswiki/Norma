@@ -51,23 +51,38 @@ def resolve_blood_bin() -> str:
 def check_mcp_docs_subset(repo_root: Path) -> tuple[bool, str]:
     schemas_path = repo_root / "packages" / "norma_mcp" / "v2_server.blood"
     mcp_doc_path = repo_root / "docs" / "mcp.md"
+    codex_tools_path = repo_root / "scripts" / "codex-tools.py"
     if not schemas_path.is_file():
         return False, f"missing schema SSOT: {schemas_path.relative_to(repo_root)}"
     if not mcp_doc_path.is_file():
         return False, f"missing MCP doc: {mcp_doc_path.relative_to(repo_root)}"
+    if not codex_tools_path.is_file():
+        return False, f"missing codex helper: {codex_tools_path.relative_to(repo_root)}"
     exported = set(SCHEMA_TOOL_CONST_RE.findall(schemas_path.read_text(encoding="utf-8")))
     if not exported:
         return False, "no exported TOOL_MEM_* constants found in packages/norma_mcp/v2_server.blood"
     documented = set(DOC_MEM_IDENT_RE.findall(mcp_doc_path.read_text(encoding="utf-8")))
-    unknown = sorted(documented - exported)
-    if unknown:
+    unknown_doc = sorted(documented - exported)
+    if unknown_doc:
         return (
             False,
-            f"unknown MCP tool(s) in docs/mcp.md not exported by v2_server.blood: {', '.join(unknown)}",
+            f"unknown MCP tool(s) in docs/mcp.md not exported by v2_server.blood: {', '.join(unknown_doc)}",
         )
     if not documented:
         return False, "docs/mcp.md documents zero MCP tools"
-    return True, f"ok=True, documented={len(documented)}, exported={len(exported)}"
+    codex_tools = set(DOC_MEM_IDENT_RE.findall(codex_tools_path.read_text(encoding="utf-8")))
+    unknown_codex = sorted(codex_tools - exported)
+    if unknown_codex:
+        return (
+            False,
+            f"unknown MCP tool(s) in scripts/codex-tools.py not exported by v2_server.blood: {', '.join(unknown_codex)}",
+        )
+    if not codex_tools:
+        return False, "scripts/codex-tools.py references zero MCP tools"
+    return (
+        True,
+        f"ok=True, documented={len(documented)}, codex={len(codex_tools)}, exported={len(exported)}",
+    )
 
 
 def build_plan(
@@ -86,6 +101,16 @@ def build_plan(
         CheckSpec("arch-check", "l0", ["bash", "scripts/arch-check.sh"]),
         CheckSpec("blood-check", "l0", [*blood_cmd, "check", "--frozen"]),
         CheckSpec("blood-lint", "l0", [*blood_cmd, "lint"], check_zero_lint=True),
+        CheckSpec(
+            "python-hygiene-self-test",
+            "l0",
+            [sys.executable, "-B", "scripts/check-python-hygiene.py", "--self-test"],
+        ),
+        CheckSpec(
+            "python-hygiene",
+            "l0",
+            [sys.executable, "-B", "scripts/check-python-hygiene.py", "--json"],
+        ),
         CheckSpec(
             "release-parity",
             "l0",
@@ -189,10 +214,31 @@ def build_plan(
                     ],
                     needs_norma_bin=True,
                 ),
+                CheckSpec(
+                    "amb-adapter-unit",
+                    "l2",
+                    [
+                        sys.executable, "-B", "-m", "unittest", "discover",
+                        "-s", "packaging/amb-adapter", "-p", "test_*.py", "-v",
+                    ],
+                    needs_norma_bin=True,
+                ),
+                CheckSpec(
+                    "memory-eval-scripts-unit",
+                    "l2",
+                    [
+                        sys.executable, "-B", "-m", "unittest", "-v",
+                        "scripts/memory_eval/test_v2_eval_scripts.py",
+                    ],
+                    needs_norma_bin=True,
+                ),
             ]
         )
 
     if tier_idx >= 3:
+        g11_g25_flags: list[str] = []
+        for gid in range(11, 26):
+            g11_g25_flags.extend(["--gate", f"G{gid:02d}"])
         plan.extend(
             [
                 CheckSpec(
@@ -202,23 +248,9 @@ def build_plan(
                     needs_norma_bin=True,
                 ),
                 CheckSpec(
-                    "eval-gates-g11-g21",
+                    "eval-gates-g11-g25",
                     "l3",
-                    [
-                        eval_bin,
-                        "--gate", "G11",
-                        "--gate", "G12",
-                        "--gate", "G13",
-                        "--gate", "G14",
-                        "--gate", "G15",
-                        "--gate", "G16",
-                        "--gate", "G17",
-                        "--gate", "G18",
-                        "--gate", "G19",
-                        "--gate", "G20",
-                        "--gate", "G21",
-                        "--json",
-                    ],
+                    [eval_bin, *g11_g25_flags, "--json"],
                     needs_norma_bin=True,
                 ),
                 CheckSpec(
@@ -249,11 +281,23 @@ def summarize_output(stdout: str, stderr: str) -> str:
             parsed = json.loads(stripped)
             if isinstance(parsed, dict):
                 parts: list[str] = []
-                for key in ("ok", "passed", "all_passed", "version", "passed_count", "total_count", "sim_edges", "sim_checks"):
+                for key in (
+                    "ok",
+                    "passed",
+                    "all_passed",
+                    "version",
+                    "passed_count",
+                    "total_count",
+                    "files_scanned",
+                    "sim_edges",
+                    "sim_checks",
+                ):
                     if key in parsed:
                         parts.append(f"{key}={parsed[key]}")
                 if "errors" in parsed and isinstance(parsed["errors"], list):
                     parts.append(f"errors={len(parsed['errors'])}")
+                if "violations" in parsed and isinstance(parsed["violations"], list):
+                    parts.append(f"violations={len(parsed['violations'])}")
                 if parts:
                     return ", ".join(parts)
         except json.JSONDecodeError:
@@ -275,10 +319,10 @@ def main(argv: list[str] | None = None) -> int:
         "--tier",
         choices=TIERS,
         default="l0",
-        help="Verification tier: l0 (static/lint/parity), l1 (+unit/prop tests), l2 (+release/truth-decay/G01-G10/memory-value/MCP), l3 (+release seeds 0:32/G11-G21/SimFs crash-sweep).",
+        help="Verification tier: l0 (static/lint/hygiene/parity), l1 (+unit/prop tests), l2 (+release/truth-decay/G01-G10/memory-value/MCP/AMB), l3 (+release seeds 0:32/G11-G25/SimFs crash-sweep).",
     )
     parser.add_argument("--json", action="store_true", help="Print a single JSON report to stdout.")
-    parser.add_argument("--include-perf", action="store_true", help="In l3, also run full --ultra-strict (G01-G21) pass.")
+    parser.add_argument("--include-perf", action="store_true", help="In l3, also run full --ultra-strict (G01-G25) pass.")
     parser.add_argument("--blood-db", default=os.environ.get("NORMA_BLOOD_DB", "/tmp/blood-db-verify-norma"), help="Blood compiler DB path.")
     parser.add_argument("--keep-going", action="store_true", help="Continue running subsequent checks after a failure.")
     args = parser.parse_args(argv)

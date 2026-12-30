@@ -23,6 +23,25 @@ priv fn posting_add<K: std.Eq + std.Hash>(mut m: Map<K, Posting>, move key: K, d
     })
 }
 
+priv fn posting_remove_inner(move old: Posting, doc_id: u32) -> Option<Posting> {
+    match move old {
+        .One(x) => if x == doc_id { .None } else { .Some(Posting.One(x)) }
+        .Many(r) => {
+            let _ = r.remove(doc_id)
+            let rem = r.len()
+            if rem == 0u64 { .None }
+            else if rem == 1u64 { match r.min() { .Some(only) => .Some(Posting.One(only)), .None => .None } }
+            else { .Some(Posting.Many(move r)) }
+        }
+    }
+}
+
+priv fn posting_remove<K: std.Eq + std.Hash + std.Clone>(mut m: Map<K, Posting>, key: K, doc_id: u32) {
+    if !m.contains(key) { return }
+    let .Some(old) = m.remove(key.clone()) else { return }
+    if posting_remove_inner(move old, doc_id) is .Some(next) { m.insert(key.clone(), move next) }
+}
+
 priv fn trie_posting_add(mut tm: trie.RadixMap<Posting>, key: str, doc_id: u32) {
     if !tm.contains_str(key) { tm.insert_str(key, Posting.One(doc_id)); return }
     let .Some(old) = tm.remove_str(key) else { return }
@@ -32,6 +51,12 @@ priv fn trie_posting_add(mut tm: trie.RadixMap<Posting>, key: str, doc_id: u32) 
         .Many(r) => { let _ = r.insert(doc_id); Posting.Many(move r) }
     }
     tm.insert_str(key, move next)
+}
+
+priv fn trie_posting_remove(mut tm: trie.RadixMap<Posting>, key: str, doc_id: u32) {
+    if !tm.contains_str(key) { return }
+    let .Some(old) = tm.remove_str(key) else { return }
+    if posting_remove_inner(move old, doc_id) is .Some(next) { tm.insert_str(key, move next) }
 }
 
 priv fn sym_vocab_add(mut vm: Map<u64, Vec<str>>, h: u64, term: str) {
@@ -45,6 +70,7 @@ priv fn sym_vocab_add(mut vm: Map<u64, Vec<str>>, h: u64, term: str) {
 @derive(Copy)
 priv struct DocEntry {
     pub doc_id: u32, pub claim_idx: u32, pub term_count: u32, pub concept_count: u32, pub trigram_count: u32,
+    pub top_concepts: [u16; 4], pub top_concepts_len: u8,
     pub eff_trust: norma_core.Trust,
     pub is_tentative: bool, pub is_pinned_rule: bool, pub is_forbid_rule: bool, pub is_rule: bool, pub alive: bool,
 }
@@ -60,17 +86,17 @@ priv struct SpaceIndex {
     pub slot_scopes: Map<str, Vec<(norma_core.Scope, norma_core.ScopeSlotKind)>>,
     pub contested: Vec<ContestedEntry>, pub drifted_indices: Vec<u32>, pub corroborated_ids: Set<str>,
     pub term_postings: Map<str, Posting>, pub concept_postings: Map<u16, Posting>, pub trigram_postings: Map<u32, Posting>,
-    pub entity_postings: Map<str, Posting>, pub anchor_postings: Map<str, Posting>,
+    pub entity_postings: Map<str, Posting>, pub anchor_postings: Map<str, Posting>, pub evidence_postings: Map<str, Posting>,
     pub slot_trie: trie.RadixMap<Posting>, pub sym_vocab: Map<u64, Vec<str>>,
     pub graph_built: bool, pub graph: graph.CsrUnGraph<(), u16>, pub delta_edges: Map<u32, Vec<(u32, u16)>>,
     pub truth_doc_ids: Vec<u32>, pub pending_truth_ids: Vec<u32>, pub tentative_doc_ids: Vec<u32>,
 }
 
 priv fn trust_rank(t: norma_core.Trust) -> u8 { match t { .Axiom => 4u8, .Verified => 3u8, .Corroborated => 2u8, .Hypothesis => 1u8 } }
-priv fn is_claim_pinned_rule(c: norma_core.Claim) -> bool { match c.payload { .Rule { pin, .. } => pin || c.trust == .Axiom, _ => c.trust == .Axiom } }
+priv fn is_claim_pinned_rule(c: norma_core.Claim) -> bool { norma_core.is_pinned_priority(c) }
 priv fn is_claim_forbid_rule(c: norma_core.Claim) -> bool { match c.payload { .Rule { forbid, .. } => forbid, _ => false } }
 priv fn is_claim_rule(c: norma_core.Claim) -> bool { c.payload is .Rule { .. } }
-priv fn is_claim_set_fact(c: norma_core.Claim) -> bool { match c.payload { .Fact { cardinality, .. } => cardinality == .Set, _ => false } }
+priv fn is_claim_set_fact(c: norma_core.Claim) -> bool { norma_core.is_set_claim(c) }
 
 priv fn is_pure_ascii_alpha(s: str) -> bool {
     if s.len() < 4u64 || s.len() > 24u64 { return false }
@@ -121,7 +147,35 @@ priv fn normalize_slot_template(sl: str) -> str {
     normalize_digits_str(sl)
 }
 
-priv fn claim_core_text(c: norma_core.Claim, include_evidence: bool) -> str {
+priv fn extract_evidence_tokens(ev: str) -> Vec<str> {
+    if ev.is_empty() { return [] }
+    let out: Vec<str> = []
+    let el = std.text.ascii_lower_str(ev); let bs = std.bytes.of_str(el); let i: u64 = 0u64
+    let limit = if bs.len() < 256u64 { bs.len() } else { 256u64 }
+    while i < limit && out.len() < 12u64 {
+        let b = bs[i]
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' || b == '.' || b == '/') { i += 1u64; continue }
+        let lo = i; let alphas: u64 = 0u64; let lead_alphas: u64 = 0u64; let in_lead = true; let has_sep = false
+        while i < limit {
+            let c = bs[i]
+            if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == ':' || c == '.' || c == '/' {
+                if std.text.is_ascii_alpha(c) { alphas += 1u64; if in_lead { lead_alphas += 1u64 } }
+                else { in_lead = false; if !std.text.is_ascii_digit(c) { has_sep = true } }
+                i += 1u64
+            } else { break }
+        }
+        let hi = i
+        while hi > lo && (bs[hi - 1u64] == '.' || bs[hi - 1u64] == ':' || bs[hi - 1u64] == '/') { hi -= 1u64 }
+        if hi <= lo + 2u64 { continue }
+        let tok = el[lo..hi].clone()
+        let keep = (!has_sep && alphas == hi - lo && tok.len() >= 4u64 && tok.len() <= 24u64)
+            || (has_sep && lead_alphas >= 3u64 && tok.len() >= 5u64 && tok.len() <= 64u64)
+        if keep { out.push(move tok) }
+    }
+    out
+}
+
+priv fn claim_core_text(c: norma_core.Claim) -> str {
     let out = std.text.Builder.with_capacity(96u64); out.push_str(c.slot); out.push_byte(' ')
     match c.payload {
         .Fact { value, .. } => out.push_str(value)
@@ -132,13 +186,27 @@ priv fn claim_core_text(c: norma_core.Claim, include_evidence: bool) -> str {
         .Blob { hint, .. } => out.push_str(hint)
         .Retract { reason } => out.push_str(reason)
     }
-    if include_evidence && !c.evidence.is_empty() { out.push_byte(' '); out.push_str(c.evidence) }
     for a in c.anchors { if norma_core.anchor_path(a) is .Some(path) { out.push_byte(' '); out.push_str(path) } }
     out.finish()
 }
 
-priv fn term_in_slot_or_triggers(c: norma_core.Claim, slot_lower: str, qt: str) -> bool {
-    if std.text.contains(slot_lower, qt) { return true }
+priv struct LowerSlotParts {
+    slot_lower: str
+    subj_lower: str
+    key_lower: str
+}
+
+priv fn lower_slot_parts(slot: str) -> LowerSlotParts {
+    let sl = std.text.ascii_lower_str(slot)
+    let (subj, key) = split_slot_parts(sl)
+    LowerSlotParts { slot_lower: move sl, subj_lower: move subj, key_lower: move key }
+}
+
+priv fn term_in_slot_or_triggers(c: norma_core.Claim, sp: LowerSlotParts, qt: str) -> bool {
+    if qt.len() < 3u64 {
+        return qt == sp.slot_lower || qt == sp.subj_lower || (!sp.key_lower.is_empty() && qt == sp.key_lower)
+    }
+    if std.text.contains(sp.slot_lower, qt) { return true }
     if c.payload is .Procedure { triggers, .. } {
         for t in triggers { if std.text.contains(std.text.ascii_lower_str(t), qt) { return true } }
     }
@@ -146,14 +214,6 @@ priv fn term_in_slot_or_triggers(c: norma_core.Claim, slot_lower: str, qt: str) 
 }
 
 priv fn cmp_u8_desc(a: u8, b: u8) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
-priv fn cmp_truth_order(a: norma_core.Claim, b: norma_core.Claim) -> Ordering {
-    let o1 = cmp_u8_desc(if is_claim_pinned_rule(a) { 1u8 } else { 0u8 }, if is_claim_pinned_rule(b) { 1u8 } else { 0u8 })
-    if o1 != .Equal { return o1 }
-    let o2 = cmp_u8_desc(a.scope.specificity(), b.scope.specificity()); if o2 != .Equal { return o2 }
-    let o3 = cmp_u8_desc(trust_rank(a.trust), trust_rank(b.trust)); if o3 != .Equal { return o3 }
-    let o4 = std.text.cmp(a.slot, b.slot); if o4 != .Equal { return o4 }
-    std.text.cmp(a.id, b.id)
-}
 priv fn cmp_canonical_tip(a: norma_core.Claim, b: norma_core.Claim) -> Ordering {
     let o1 = cmp_u8_desc(trust_rank(a.trust), trust_rank(b.trust)); if o1 != .Equal { return o1 }
     if a.created_ms != b.created_ms { return if a.created_ms > b.created_ms { .Less } else { .Greater } }
@@ -212,7 +272,7 @@ priv fn index_single_doc(mut idx: SpaceIndex, c: norma_core.Claim, cidx: u32, is
     if !sl.is_empty() { trie_posting_add(mut idx.slot_trie, sl, did); posting_add(mut idx.entity_postings, sl.clone(), did) }
     if !subj.is_empty() && subj != sl { posting_add(mut idx.entity_postings, subj.clone(), did) }
     if !key.is_empty() { posting_add(mut idx.entity_postings, key.clone(), did) }
-    let ta = norma_core.analyze_text(claim_core_text(c, false))
+    let ta = norma_core.analyze_text(claim_core_text(c))
     for t in ta.terms {
         if t.is_empty() { continue }
         let is_new = !idx.term_postings.contains_str(t)
@@ -222,11 +282,17 @@ priv fn index_single_doc(mut idx: SpaceIndex, c: norma_core.Claim, cidx: u32, is
             for dh in norma_core.delete1_hashes(t) { sym_vocab_add(mut idx.sym_vocab, dh, t) }
         }
     }
+    let top_c: [u16; 4] = [0u16; 4]
+    let top_n = if ta.concepts.len() < 4u64 { ta.concepts.len() } else { 4u64 }
+    for ci in 0u64..top_n { top_c[ci] = ta.concepts[ci] }
     for cid in ta.concepts { posting_add(mut idx.concept_postings, cid, did) }
     for g in ta.trigrams { posting_add(mut idx.trigram_postings, g, did) }
     for e in norma_core.extract_entities(c.slot, c.payload) {
         let el = std.text.ascii_lower_str(e)
         if !el.is_empty() && el != sl && el != subj && el != key { posting_add(mut idx.entity_postings, el, did) }
+    }
+    for et in move extract_evidence_tokens(c.evidence) {
+        posting_add(mut idx.evidence_postings, move et, did)
     }
     for a in c.anchors {
         if norma_core.anchor_path(a) is .Some(path) {
@@ -238,13 +304,51 @@ priv fn index_single_doc(mut idx: SpaceIndex, c: norma_core.Claim, cidx: u32, is
     let eff_t = norma_core.effective_trust(c, corroborated)
     idx.docs.push(DocEntry {
         doc_id: did, claim_idx: cidx, term_count: ta.terms.len().to_u32(), concept_count: ta.concepts.len().to_u32(),
-        trigram_count: ta.trigrams.len().to_u32(), eff_trust: eff_t, is_tentative: is_tent, is_pinned_rule: is_claim_pinned_rule(c),
+        trigram_count: ta.trigrams.len().to_u32(), top_concepts: top_c, top_concepts_len: top_n.to_u8(),
+        eff_trust: eff_t, is_tentative: is_tent, is_pinned_rule: is_claim_pinned_rule(c),
         is_forbid_rule: is_claim_forbid_rule(c), is_rule: is_claim_rule(c), alive: true,
     })
     idx.alive_docs += 1u64; idx.total_terms_sum += ta.terms.len()
     if is_tent { idx.tentative_doc_ids.push(did) }
     else if c.scope.specificity() == 0u8 { xor_frontier_item(mut idx.global_frontier_xor, "A", c.slot, c.scope, c.id) }
     did
+}
+
+priv fn unindex_single_doc(mut idx: SpaceIndex, odid: u32, oc: norma_core.Claim) {
+    if odid.to_u64() >= idx.docs.len() || !idx.docs[odid.to_u64()].alive { return }
+    let od = idx.docs[odid.to_u64()]
+    idx.docs[odid.to_u64()].alive = false
+    idx.alive_docs = if idx.alive_docs > 0u64 { idx.alive_docs - 1u64 } else { 0u64 }
+    idx.total_terms_sum = if idx.total_terms_sum >= od.term_count.to_u64() { idx.total_terms_sum - od.term_count.to_u64() } else { 0u64 }
+    idx.tombstones += 1u64
+    if idx.doc_by_cidx.get_view(od.claim_idx) is .Some(cur) && cur == odid {
+        let _ = idx.doc_by_cidx.remove(od.claim_idx)
+    }
+    let sl = std.text.ascii_lower_str(oc.slot); let (subj, key) = split_slot_parts(sl)
+    if !sl.is_empty() { trie_posting_remove(mut idx.slot_trie, sl, odid); posting_remove(mut idx.entity_postings, sl, odid) }
+    if !subj.is_empty() && subj != sl { posting_remove(mut idx.entity_postings, subj, odid) }
+    if !key.is_empty() { posting_remove(mut idx.entity_postings, key, odid) }
+    let ta = norma_core.analyze_text(claim_core_text(oc))
+    for t in ta.terms { if !t.is_empty() { posting_remove(mut idx.term_postings, t, odid) } }
+    for cid in ta.concepts { posting_remove(mut idx.concept_postings, cid, odid) }
+    for g in ta.trigrams { posting_remove(mut idx.trigram_postings, g, odid) }
+    for e in norma_core.extract_entities(oc.slot, oc.payload) {
+        let el = std.text.ascii_lower_str(e)
+        if !el.is_empty() && el != sl && el != subj && el != key { posting_remove(mut idx.entity_postings, el, odid) }
+    }
+    for et in extract_evidence_tokens(oc.evidence) {
+        posting_remove(mut idx.evidence_postings, et, odid)
+    }
+    for a in oc.anchors {
+        if norma_core.anchor_path(a) is .Some(path) {
+            let pl = std.text.ascii_lower_str(path)
+            if !pl.is_empty() { posting_remove(mut idx.anchor_postings, pl, odid) }
+            if std.path.file_name_view(pl) is .Some(bn) && bn != pl { posting_remove(mut idx.anchor_postings, bn.to_owned(), odid) }
+        }
+    }
+    if !od.is_tentative && oc.scope.specificity() == 0u8 {
+        xor_frontier_item(mut idx.global_frontier_xor, "A", oc.slot, oc.scope, oc.id)
+    }
 }
 
 // Store only non-global or non-Active entries (global Active is the default, costing 0 bytes at 10k/100k scale).
@@ -276,7 +380,7 @@ priv fn build_space_index_from_items(
     move slot_scopes: Map<str, Vec<(norma_core.Scope, norma_core.ScopeSlotKind)>>,
     move corroborated_ids: Set<str>, claims: [norma_core.Claim],
 ) -> SpaceIndex {
-    raw_items.sort_by { a, b => cmp_truth_order(claims[a.0.to_u64()], claims[b.0.to_u64()]) }
+    raw_items.sort_by { a, b => norma_core.cmp_truth_priority(claims[a.0.to_u64()], claims[b.0.to_u64()], corroborated_ids) }
     let n_docs = raw_items.len()
     let gx: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
     for ce in contested { if ce.scope.specificity() == 0u8 { xor_frontier_item(mut gx, "C", ce.slot, ce.scope, ce.conflict_id) } }
@@ -286,7 +390,8 @@ priv fn build_space_index_from_items(
         doc_by_cidx: Map.with_capacity(n_docs), slot_scopes: move slot_scopes,
         contested: move contested, drifted_indices: move drifted_indices, corroborated_ids: move corroborated_ids,
         term_postings: Map.new(), concept_postings: Map.new(), trigram_postings: Map.new(),
-        entity_postings: Map.new(), anchor_postings: Map.new(), slot_trie: trie.RadixMap.new(), sym_vocab: Map.new(),
+        entity_postings: Map.new(), anchor_postings: Map.new(), evidence_postings: Map.new(),
+        slot_trie: trie.RadixMap.new(), sym_vocab: Map.new(),
         graph_built: false, graph: graph.UnGraph.new<(), u16>().to_csr(), delta_edges: Map.new(),
         truth_doc_ids: Vec.with_capacity(n_docs), pending_truth_ids: [], tentative_doc_ids: [],
     }
@@ -296,6 +401,37 @@ priv fn build_space_index_from_items(
         idx.truth_doc_ids.push(did)
     }
     idx
+}
+
+priv fn flush_pending_truths(mut idx: SpaceIndex, claims: [norma_core.Claim]) {
+    if idx.pending_truth_ids.is_empty() { return }
+    let pend: Vec<u32> = Vec.with_capacity(idx.pending_truth_ids.len())
+    for did in idx.pending_truth_ids { if idx.docs[did.to_u64()].alive { pend.push(did) } }
+    idx.pending_truth_ids.clear()
+    if pend.is_empty() { return }
+    if pend.len() > 1u64 {
+        pend.sort_by { a, b =>
+            norma_core.cmp_truth_priority(claims[idx.docs[a.to_u64()].claim_idx.to_u64()], claims[idx.docs[b.to_u64()].claim_idx.to_u64()], idx.corroborated_ids)
+        }
+    }
+    let old = std.mem.take(mut idx.truth_doc_ids)
+    let merged: Vec<u32> = Vec.with_capacity(old.len() + pend.len())
+    let i: u64 = 0u64; let j: u64 = 0u64
+    while i < old.len() && j < pend.len() {
+        let da = old[i]
+        if !idx.docs[da.to_u64()].alive { i += 1u64; continue }
+        let db = pend[j]
+        if da == db { merged.push(da); i += 1u64; j += 1u64; continue }
+        let ord = norma_core.cmp_truth_priority(
+            claims[idx.docs[da.to_u64()].claim_idx.to_u64()],
+            claims[idx.docs[db.to_u64()].claim_idx.to_u64()],
+            idx.corroborated_ids,
+        )
+        if ord == .Greater { merged.push(db); j += 1u64 } else { merged.push(da); i += 1u64 }
+    }
+    while i < old.len() { let da = old[i]; i += 1u64; if idx.docs[da.to_u64()].alive { merged.push(da) } }
+    while j < pend.len() { merged.push(pend[j]); j += 1u64 }
+    idx.truth_doc_ids = move merged
 }
 
 priv fn add_weighted_posting_edges(postings: Map<str, Posting>, docs: [DocEntry], max_deg: u64, is_anchor: bool, mut edges: Vec<(graph.NodeId, graph.NodeId, u16)>) {
@@ -357,22 +493,51 @@ priv fn add_delta_edge_pair(mut de: Map<u32, Vec<(u32, u16)>>, u: u32, v: u32, w
     if u != v { de.push_entry(u, (v, w)); de.push_entry(v, (u, w)) }
 }
 
+priv fn link_incremental_posting_key(mut de: Map<u32, Vec<(u32, u16)>>, postings: Map<str, Posting>, docs: [DocEntry], did: u32, key: str, max_deg: u64, is_anchor: bool) {
+    if key.len() < 2u64 { return }
+    if postings.get_view_str(key) is .Some(p) && p is .Many(r) {
+        let cnt = r.len()
+        if cnt >= 2u64 && cnt <= max_deg {
+            let wf = if is_anchor { 800.0 / std.f64.sqrt(cnt.to_f64()) } else { 700.0 / std.f64.ln(1.0 + cnt.to_f64()) }
+            let cap_w = if is_anchor { 800.0 } else { 700.0 }
+            let w = if wf < 10.0 { 10u16 } else if wf > cap_w { cap_w.to_u16() } else { wf.to_u16() }
+            let added: u64 = 0u64
+            for v in r.to_vec() {
+                if v != did && v.to_u64() < docs.len() && docs[v.to_u64()].alive {
+                    add_delta_edge_pair(mut de, did, v, w); added += 1u64; if added >= 8u64 { break }
+                }
+            }
+        }
+    }
+}
+
 priv fn add_incremental_edges_for_doc(mut idx: SpaceIndex, did: u32, c: norma_core.Claim, claims: [norma_core.Claim], id_first: Map<u64, u64>, id_dups: Map<u64, Vec<u64>>) {
     if !idx.graph_built { return }
     for pair in collect_causal_targets(idx, did, c, claims, id_first, id_dups) { add_delta_edge_pair(mut idx.delta_edges, did, pair.0, pair.1) }
+    let seen_e: Set<str> = Set.new()
     let sl = std.text.ascii_lower_str(c.slot); let (subj, key) = split_slot_parts(sl)
     for ek in [sl, subj, key] {
-        if ek.len() < 2u64 { continue }
-        if idx.entity_postings.get_view_str(ek) is .Some(p) && p is .Many(r) {
-            let cnt = r.len()
-            if cnt >= 2u64 && cnt <= 64u64 {
-                let wf = 700.0 / std.f64.ln(1.0 + cnt.to_f64())
-                let w = if wf < 10.0 { 10u16 } else if wf > 700.0 { 700u16 } else { wf.to_u16() }
-                let added: u64 = 0u64
-                for v in r.to_vec() {
-                    if v != did && v.to_u64() < idx.docs.len() && idx.docs[v.to_u64()].alive {
-                        add_delta_edge_pair(mut idx.delta_edges, did, v, w); added += 1u64; if added >= 8u64 { break }
-                    }
+        if !ek.is_empty() && seen_e.insert(ek.clone()) {
+            link_incremental_posting_key(mut idx.delta_edges, idx.entity_postings, idx.docs.view_of(), did, ek, 64u64, false)
+        }
+    }
+    for e in norma_core.extract_entities(c.slot, c.payload) {
+        let el = std.text.ascii_lower_str(e)
+        if !el.is_empty() && seen_e.insert(el.clone()) {
+            link_incremental_posting_key(mut idx.delta_edges, idx.entity_postings, idx.docs.view_of(), did, el, 64u64, false)
+        }
+    }
+    let seen_a: Set<str> = Set.new()
+    for a in c.anchors {
+        if norma_core.anchor_path(a) is .Some(path) {
+            let pl = std.text.ascii_lower_str(path)
+            if !pl.is_empty() && seen_a.insert(pl.clone()) {
+                link_incremental_posting_key(mut idx.delta_edges, idx.anchor_postings, idx.docs.view_of(), did, pl, 32u64, true)
+            }
+            if std.path.file_name_view(pl) is .Some(bn) && bn != pl {
+                let bns = bn.to_owned()
+                if seen_a.insert(bns.clone()) {
+                    link_incremental_posting_key(mut idx.delta_edges, idx.anchor_postings, idx.docs.view_of(), did, bns, 32u64, true)
                 }
             }
         }

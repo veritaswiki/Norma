@@ -38,8 +38,15 @@ pub fn slot_key(scope: Scope, slot: str) -> str { "${scope.canonical_str()}|$slo
 pub fn compute_blob_id(bytes: [u8]) -> str { "b3:${std.enc.hex_32(std.hash.blake3(bytes))}" }
 
 priv fn hash_len_str(mut h: std.hash.Blake3, s: str) {
-    let b = std.bytes.Bytes.with_capacity(8u64); b.push_u64_le(s.len())
-    h.update(b.view_of()); h.update(std.bytes.of_str(s))
+    let n = s.len()
+    let len_le: [u8; 8] = [
+        (n & 0xFFu64).to_u8(), ((n >> 8u64) & 0xFFu64).to_u8(),
+        ((n >> 16u64) & 0xFFu64).to_u8(), ((n >> 24u64) & 0xFFu64).to_u8(),
+        ((n >> 32u64) & 0xFFu64).to_u8(), ((n >> 40u64) & 0xFFu64).to_u8(),
+        ((n >> 48u64) & 0xFFu64).to_u8(), ((n >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    h.update(len_le)
+    h.update(std.bytes.of_str(s))
 }
 priv fn trust_code(t: Trust) -> str { match t { .Hypothesis => "0", .Corroborated => "1", .Verified => "2", .Axiom => "3" } }
 priv fn canonical_anchor_str(a: Anchor) -> str {
@@ -78,12 +85,26 @@ pub fn compute_conflict_id(slot: str, tip_ids: [str]) -> str {
     let hex = std.enc.hex_32(h.finish()); hex[0..16].clone()
 }
 
+priv fn cmp_str_slices(a: [str], b: [str]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ord = std.text.cmp(a[i], b[i])
+        if ord != .Equal { return ord }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn cmp_claim_content_tiebreak(a: Claim, b: Claim) -> Ordering {
+    let ev_ord = std.text.cmp(a.evidence, b.evidence)
+    if ev_ord != .Equal { return ev_ord }
+    let bl_ord = cmp_str_slices(a.blobs.view_of(), b.blobs.view_of())
+    if bl_ord != .Equal { return bl_ord }
+    if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+}
+
 priv fn put_claim_prefer(mut by_id: Map<str, Claim>, c: Claim) {
     if by_id.get_view_str(c.id) is .Some(prev) {
-        let prefer = if c.seq != prev.seq { c.seq < prev.seq }
-            else if c.evidence != prev.evidence { std.text.cmp(c.evidence, prev.evidence) == .Less }
-            else { c.blobs.len() < prev.blobs.len() }
-        if prefer { by_id.insert(c.id.clone(), c.clone()) }
+        if cmp_claim_content_tiebreak(c, prev) == .Less { by_id.insert(c.id.clone(), c.clone()) }
     } else { by_id.insert(c.id.clone(), c.clone()) }
 }
 priv fn cmp_claim_order(a: Claim, b: Claim) -> Ordering {
@@ -97,7 +118,7 @@ pub fn merge_claim_logs(a: [Claim], b: [Claim]) -> Vec<Claim> {
     let out: Vec<Claim> = by_id.values(); out.sort_by { x, y => cmp_claim_order(x, y) }; out
 }
 
-priv fn is_claim_drifted(c: Claim, reality: RealityCheck) -> bool {
+pub fn is_claim_drifted(c: Claim, reality: RealityCheck) -> bool {
     for anchor in c.anchors {
         match anchor {
             .LeaseUntilMs { unix_ms } => { if reality.now_ms >= unix_ms { return true } }
@@ -114,6 +135,29 @@ priv fn is_claim_drifted(c: Claim, reality: RealityCheck) -> bool {
     false
 }
 
+pub fn is_pinned_priority(c: Claim) -> bool {
+    c.trust == .Axiom || match c.payload { .Rule { pin, .. } => pin, _ => false }
+}
+
+pub fn is_set_payload(p: Payload) -> bool {
+    match p { .Fact { cardinality, .. } => cardinality == .Set, _ => false }
+}
+
+pub fn is_set_claim(c: Claim) -> bool { is_set_payload(c.payload) }
+
+pub fn cmp_truth_priority(a: Claim, b: Claim, corroborated_ids: Set<str>) -> Ordering {
+    let pa = is_pinned_priority(a); let pb = is_pinned_priority(b)
+    if pa != pb { return if pa { .Less } else { .Greater } }
+    let sa = a.scope.specificity(); let sb = b.scope.specificity()
+    if sa != sb { return if sa > sb { .Less } else { .Greater } }
+    let sc = std.text.cmp(a.slot, b.slot)
+    if sc != .Equal { return sc }
+    let ta = effective_trust(a, corroborated_ids.contains_str(a.id))
+    let tb = effective_trust(b, corroborated_ids.contains_str(b.id))
+    if ta != tb { return if ta > tb { .Less } else { .Greater } }
+    std.text.cmp(a.id, b.id)
+}
+
 priv fn corroboration_hash(c: Claim) -> str {
     match c.payload {
         .Fact { value, value_type, cardinality } => {
@@ -123,6 +167,18 @@ priv fn corroboration_hash(c: Claim) -> str {
             } else { c.payload_hash.clone() }
         }
         _ => c.payload_hash.clone()
+    }
+}
+
+priv fn payload_corroboration_hash(payload: Payload, raw_hash: str) -> str {
+    match payload {
+        .Fact { value, value_type, cardinality } => {
+            let trimmed = std.text.trim(value)
+            if trimmed != value {
+                compute_payload_hash(Payload.Fact { value: move trimmed, value_type: value_type, cardinality: cardinality })
+            } else { raw_hash.clone() }
+        }
+        _ => raw_hash.clone()
     }
 }
 
@@ -175,17 +231,21 @@ priv fn sorted_disjoint(a: [str], b: [str]) -> bool {
 
 priv fn group_corroborated(gids: [str], claims_by_id: Map<str, Claim>, anc_e0: Map<str, Vec<str>>) -> bool {
     if gids.len() < 2u64 { return false }
+    let norm_entries: Vec<(str, str)> = Vec.with_capacity(gids.len())
+    for gid in gids {
+        let .Some(c) = claims_by_id.get_view_str(gid) else { continue }
+        let s = std.text.ascii_lower_str(std.text.trim(c.session))
+        if !s.is_empty() { norm_entries.push((move s, c.id.clone())) }
+    }
+    if norm_entries.len() < 2u64 { return false }
     let empty: Vec<str> = []
-    for i in 0u64..gids.len() {
-        let .Some(ci) = claims_by_id.get_view_str(gids[i]) else { continue }
-        let si = std.text.ascii_lower_str(std.text.trim(ci.session))
-        if si.is_empty() { continue }
-        let ai = match anc_e0.get_view_str(ci.id) { .Some(v) => v.view_of(), .None => empty.view_of() }
-        for j in (i + 1u64)..gids.len() {
-            let .Some(cj) = claims_by_id.get_view_str(gids[j]) else { continue }
-            let sj = std.text.ascii_lower_str(std.text.trim(cj.session))
-            if sj.is_empty() || si == sj { continue }
-            let aj = match anc_e0.get_view_str(cj.id) { .Some(v) => v.view_of(), .None => empty.view_of() }
+    for i in 0u64..norm_entries.len() {
+        let (si, idi) = norm_entries[i]
+        let ai = match anc_e0.get_view_str(idi) { .Some(v) => v.view_of(), .None => empty.view_of() }
+        for j in (i + 1u64)..norm_entries.len() {
+            let (sj, idj) = norm_entries[j]
+            if si == sj { continue }
+            let aj = match anc_e0.get_view_str(idj) { .Some(v) => v.view_of(), .None => empty.view_of() }
             if sorted_disjoint(ai, aj) { return true }
         }
     }
@@ -214,7 +274,6 @@ priv fn dominated_in_slot(actors: Set<str>, slot_set: Set<str>, claims_by_id: Ma
     dom
 }
 
-priv fn is_set_fact(c: Claim) -> bool { match c.payload { .Fact { cardinality, .. } => cardinality == .Set, _ => false } }
 priv fn is_retract(c: Claim) -> bool { c.payload is .Retract { .. } }
 
 pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedSpace {
@@ -317,7 +376,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
         let hashes: Set<str> = Set.new()
         let has_ret = false
         for t in live_tips {
-            if !is_set_fact(t) { all_set = false }
+            if !is_set_claim(t) { all_set = false }
             let _ = hashes.insert(corroboration_hash(t))
             if is_retract(t) { has_ret = true }
         }
@@ -340,6 +399,10 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
     }
 }
 
+pub fn compute_corroboration_hash(payload: Payload, raw_hash: str) -> str {
+    payload_corroboration_hash(payload, raw_hash)
+}
+
 pub fn check_stale_resurrection(
     folded: FoldedSpace, scope: Scope, slot: str, payload_hash: str, causes: [str], override_stale: bool,
 ) fails { CoreError } {
@@ -353,10 +416,19 @@ pub fn check_stale_resurrection(
         match fr {
             .Active { tips } => {
                 is_set_slot = !tips.is_empty()
-                for t in tips { if !is_set_fact(t) { is_set_slot = false }; let _ = f_ids.insert(t.id.clone()); let _ = f_hashes.insert(t.payload_hash.clone()) }
+                for t in tips {
+                    if !is_set_claim(t) { is_set_slot = false }
+                    let _ = f_ids.insert(t.id.clone())
+                    let _ = f_hashes.insert(t.payload_hash.clone())
+                    let _ = f_hashes.insert(corroboration_hash(t))
+                }
             }
             .Contested { tips, .. } | .Tentative { tips } | .Drifted { tips } => {
-                for t in tips { let _ = f_ids.insert(t.id.clone()); let _ = f_hashes.insert(t.payload_hash.clone()) }
+                for t in tips {
+                    let _ = f_ids.insert(t.id.clone())
+                    let _ = f_hashes.insert(t.payload_hash.clone())
+                    let _ = f_hashes.insert(corroboration_hash(t))
+                }
             }
             .Retracted => {
                 let cited: Set<str> = Set.new()
@@ -379,7 +451,7 @@ pub fn check_stale_resurrection(
         if folded.status_by_id.get_view_str(old_id) is .Some(st) {
             if st == .Historical {
                 if folded.claims_by_id.get_view_str(old_id) is .Some(old) {
-                    if old.payload_hash == payload_hash && !is_retract(old) {
+                    if !is_retract(old) && (old.payload_hash == payload_hash || corroboration_hash(old) == payload_hash) {
                         fail CoreError.StaleResurrectionBlocked { slot: slot.clone() }
                     }
                 }

@@ -15,6 +15,13 @@ from scoring import digest, require
 
 S_HASH = 'd6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442'
 BUDGETS = (256, 512, 1200)
+MAX_BATCH = 32
+MAX_BATCH_BYTES = 220 * 1024
+TURN_SLOT_RE = re.compile(r'^session:(s[0-9a-f]{10}):(user|assistant)\.turn_(\d+)$')
+NORM2_TURN_LINE_RE = re.compile(
+    r'^\[(?:[cb]3:)?[0-9a-f]+ E\d\] session:(s[0-9a-f]{10}):(user|assistant)\.turn_(\d+) = ',
+    re.M,
+)
 
 
 def visible_at(stamp, cut):
@@ -96,61 +103,187 @@ def references(query, records):
         db.close()
 
 
+def _clean_env(home):
+    return {
+        'PATH': '/usr/bin:/bin',
+        'HOME': str(home),
+        'TMPDIR': str(home),
+        'LANG': 'C.UTF-8',
+        'LC_ALL': 'C.UTF-8',
+        'NO_COLOR': '1',
+    }
+
+
 def invoke(binary, home, *args):
-    env = {'PATH': '/usr/bin:/bin', 'HOME': home, 'TMPDIR': home, 'LANG': 'C.UTF-8',
-           'NORMA_LEXICON_PATH': home + '/disabled', 'RUST_BACKTRACE': '0'}
-    proc = subprocess.run([binary, '--data-dir', home + '/db', *args], env=env, cwd=home,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          timeout=90)
+    env = _clean_env(home)
+    proc = subprocess.run(
+        [str(binary), '--data-dir', os.path.join(str(home), 'db'), *args],
+        env=env,
+        cwd=str(home),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=90,
+        encoding='utf-8',
+    )
     if proc.returncode:
         raise RuntimeError('cli_' + args[0])
     return json.loads(proc.stdout)
 
 
 def index(binary, home, records):
-    src = Path(home) / 'messages.jsonl'
-    n = 0
-    with src.open('w') as file:
-        for sid, stamp, messages in records:
-            for role, text in messages:
-                data = {'session_id': sid, 'role': role, 'content': text}
-                if stamp:
-                    data['timestamp'] = stamp
-                print(json.dumps(data, ensure_ascii=False), file=file)
-                n += 1
-    result = invoke(binary, home, 'ingest-sessions', '--input', str(src), '--space', 'bench', '--json')
-    require(n == result['turns_ingested'], 'turn_loss')
-    return n
+    claims = []
+    for sid, stamp, messages in records:
+        for pos, (role, text) in enumerate(messages, 1):
+            val = f'[{stamp}] {text}' if stamp else text
+            claims.append({
+                'space': 'bench',
+                'slot': f'session:{sid}:{role}.turn_{pos}',
+                'kind': 'fact',
+                'value': val,
+                'trust': 'verified',
+                'evidence': f'session:{sid}:{pos}',
+            })
+    if not claims:
+        return 0
+
+    env = _clean_env(home)
+    data_dir = os.path.join(str(home), 'db')
+    os.makedirs(data_dir, mode=0o700, exist_ok=True)
+    os.chmod(data_dir, 0o700)
+    proc = subprocess.Popen(
+        [str(binary), '--data-dir', data_dir, 'mcp', '--durability', 'bulk'],
+        env=env,
+        cwd=str(home),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding='utf-8',
+        bufsize=1,
+    )
+    ingested = 0
+    next_id = 1
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        init_req = {
+            'jsonrpc': '2.0',
+            'id': next_id,
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': '2025-03-26',
+                'capabilities': {},
+                'clientInfo': {'name': 'norma-memory-eval', 'version': '2.0.0'},
+            },
+        }
+        next_id += 1
+        proc.stdin.write(json.dumps(init_req, ensure_ascii=False) + '\n')
+        proc.stdin.flush()
+        init_line = proc.stdout.readline()
+        require(bool(init_line) and 'result' in json.loads(init_line), 'mcp_init_failed')
+
+        def flush_batch(batch_items):
+            nonlocal ingested
+            wire = json.dumps(batch_items if len(batch_items) > 1 else batch_items[0], ensure_ascii=False)
+            proc.stdin.write(wire + '\n')
+            proc.stdin.flush()
+            resp_line = proc.stdout.readline()
+            require(bool(resp_line), 'mcp_batch_eof')
+            parsed = json.loads(resp_line)
+            items = parsed if isinstance(parsed, list) else [parsed]
+            for r in items:
+                require(isinstance(r, dict) and 'result' in r and not r['result'].get('isError'), 'mcp_claim_failed')
+                ingested += 1
+
+        batch = []
+        batch_bytes = 2
+        for item in claims:
+            req = {
+                'jsonrpc': '2.0',
+                'id': next_id,
+                'method': 'tools/call',
+                'params': {'name': 'mem_claim', 'arguments': item},
+            }
+            next_id += 1
+            req_bytes = len(json.dumps(req, ensure_ascii=False).encode('utf-8')) + 1
+            if batch and (len(batch) >= MAX_BATCH or batch_bytes + req_bytes > MAX_BATCH_BYTES):
+                flush_batch(batch)
+                batch = []
+                batch_bytes = 2
+            batch.append(req)
+            batch_bytes += req_bytes
+        if batch:
+            flush_batch(batch)
+    finally:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            raise RuntimeError('mcp_close_timeout')
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if rc != 0:
+            raise RuntimeError('mcp_exit_nonzero')
+
+    require(len(claims) == ingested, 'turn_loss')
+    return ingested
 
 
 def retrieve(binary, query, records):
     ids = {sid: i for i, (sid, _, _) in enumerate(records)}
     with tempfile.TemporaryDirectory() as home:
         n = index(binary, home, records)
-        hits = invoke(binary, home, 'recall', '--query', query, '--space', 'bench', '--limit', '256', '--json')['hits']
+        hits = invoke(
+            binary, home, 'project', '--query', query, '--space', 'bench',
+            '--limit', '256', '--max-tokens', '16384', '--json',
+        )['hits']
         ranks = []
         unmapped = 0
         for hit in hits:
-            state = hit['atom']['kind'].get('state', {})
-            subject = state.get('subject', '').split(':')
-            if len(subject) == 3 and subject[0] == 'session' and subject[1] in ids and state['slot'].startswith('turn_'):
-                ranks.append(ids[subject[1]])
+            slot = hit.get('claim', {}).get('slot', '')
+            m = TURN_SLOT_RE.match(slot)
+            if m and m.group(1) in ids:
+                ranks.append(ids[m.group(1)])
             else:
                 unmapped += 1
         compiled = {}
         for budget in BUDGETS:
-            response = invoke(binary, home, 'compile', '--query', query, '--space', 'bench',
-                              '--max-tokens', str(budget), '--format', 'json')
-            block = response['delta_block']
-            matched = re.findall(r'^\[[0-9a-f]+ E\d\] session:(s[0-9a-f]{10}):(user|assistant)\.turn_(\d+) [^\n]+', block, re.M)
+            response = invoke(
+                binary, home, 'project', '--query', query, '--space', 'bench',
+                '--max-tokens', str(budget), '--json',
+            )
+            full_text = response['full_text']
+            matched = NORM2_TURN_LINE_RE.findall(full_text)
             origins = set()
             for sid, role, pos in matched:
                 if sid in ids and 0 < int(pos) <= len(records[ids[sid]][2]) and records[ids[sid]][2][int(pos) - 1][0] == role:
                     origins.add(ids[sid])
-            compiled[budget] = {'origins': sorted(origins), 'estimate': response['tokens_used'],
-                                'bytes': len(response['full_text'].encode())}
-        return {'rank': list(dict.fromkeys(ranks))[:10], 'unmapped': unmapped,
-                'hits': len(hits), 'turns': n, 'compiled': compiled}
+            compiled[budget] = {
+                'origins': sorted(origins),
+                'estimate': response['tokens_used'],
+                'bytes': len(full_text.encode()),
+            }
+        return {
+            'rank': list(dict.fromkeys(ranks))[:10],
+            'unmapped': unmapped,
+            'hits': len(hits),
+            'turns': n,
+            'compiled': compiled,
+        }
 
 
 def predict(job):

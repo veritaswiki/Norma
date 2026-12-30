@@ -13,94 +13,6 @@ priv const MAX_WIRE_CACHE_ENTRIES: u64 = 256u64
 priv const WIRE_CACHE_TTL_MS: i64 = 500i64
 priv const MAX_LEASE_SECONDS: u64 = 31_536_000_000u64
 
-@derive(Eq, std.Json, std.JsonSchema)
-@std.Json(deny_unknown_fields)
-pub struct MemClaimArgs {
-    pub space: str = "default"
-    pub slot: str
-    pub kind: str = "fact"
-    pub value: Option<std.json.Value> = .None
-    pub value_type: Option<str> = .None
-    pub cardinality: Option<str> = .None
-    pub forbid: bool = false
-    pub rule: Option<str> = .None
-    pub redirect: Option<str> = .None
-    pub pin: bool = false
-    pub triggers: Vec<str> = []
-    pub steps: Vec<str> = []
-    pub expect: Option<str> = .None
-    pub blob_data: Option<str> = .None
-    pub blob_kind: Option<str> = .None
-    pub hint: Option<str> = .None
-    pub reason: Option<str> = .None
-    pub trust: Option<str> = .None
-    pub session: Option<str> = .None
-    pub evidence: str = ""
-    pub causes: Vec<str> = []
-    pub read_cut_seq: Option<u64> = .None
-    pub anchor_file: Option<str> = .None
-    pub anchor_digest: Option<str> = .None
-    pub workspace_dir: Option<str> = .None
-    pub region_start: Option<str> = .None
-    pub region_end: Option<str> = .None
-    pub lease_seconds: Option<u64> = .None
-    pub override_stale: bool = false
-    pub workspace: Option<str> = .None
-    pub repo: Option<str> = .None
-    pub task: Option<str> = .None
-    pub scope_session: Option<str> = .None
-    pub idempotency_key: Option<str> = .None
-}
-
-@derive(Eq, std.Json, std.JsonSchema)
-@std.Json(deny_unknown_fields)
-pub struct MemProjectArgs {
-    pub space: str = "default"
-    pub query: str = ""
-    pub active_entities: Vec<str> = []
-    pub max_tokens: u32 = norma_core.DEFAULT_BUDGET_TOKENS
-    pub limit: u64 = 12u64
-    pub known_prefix_hash: Option<str> = .None
-    pub since_seq: Option<u64> = .None
-    pub as_of_ms: Option<i64> = .None
-    pub verbose: bool = false
-    pub include_tentative: bool = false
-    pub check_anchors: bool = false
-    pub workspace_dir: Option<str> = .None
-    pub reveal_contested: bool = false
-    pub include_evidence: bool = false
-    pub explain: bool = false
-    pub workspace: Option<str> = .None
-    pub repo: Option<str> = .None
-    pub task: Option<str> = .None
-    pub session: Option<str> = .None
-}
-
-@derive(Eq, std.Json, std.JsonSchema)
-@std.Json(deny_unknown_fields)
-pub struct MemDerefArgs {
-    pub space: Option<str> = .None
-    pub ids: Vec<str> = []
-    pub byte_offset: u64 = 0u64
-    pub byte_limit: u64 = norma_core.MAX_DEREF_BYTES
-    pub include_provenance: bool = false
-}
-
-@derive(Eq, std.Json, std.JsonSchema)
-@std.Json(deny_unknown_fields)
-pub struct MemInspectArgs {
-    pub space: Option<str> = .None
-    pub slot: Option<str> = .None
-    pub list_contested: bool = false
-    pub list_tentative: bool = false
-    pub list_drifted: bool = false
-    pub check_anchors: bool = false
-    pub workspace_dir: Option<str> = .None
-    pub include_doctor: bool = false
-    pub limit: u64 = 50u64
-    pub as_of_ms: Option<i64> = .None
-}
-
 @derive(Eq, Show)
 pub struct McpConfig {
     pub session: str = "default"
@@ -124,216 +36,18 @@ pub linear struct McpSession {
     priv clean_slots: Set<str>
     priv wire_cache: Map<str, WireCacheEntry>
     priv wire_cache_head: u64
+    priv tools_list_raw: Option<str>
     priv initialized: bool
 }
 
 priv enum ToolFail { Tool { msg: str }, Rpc { code: i32, msg: str } }
-
-priv fn is_forbidden_schema_key(k: str) -> bool {
-    k == "$$ref" || k == "$$defs" || k == "definitions" || k == "oneOf" || k == "anyOf" || k == "allOf"
-}
-
-priv fn is_null_type_schema(v: std.json.Value) -> bool {
-    if v.get_view("type") is .Some(tv) { if tv.as_str_view() is .Some(s) { return s == "null" } }
-    false
-}
-
-priv fn vec_to_json_list(xs: Vec<std.json.Value>) -> std.json.Value {
-    let out: buf<std.json.Value> = std.buf.new()
-    for x in xs { std.buf.push(mut out, x.clone()) }
-    .List { items: move out }
-}
-
-priv fn prop_desc(k: str) -> str {
-    match k {
-        "space" => "Memory namespace"
-        "slot" => "Logical claim slot key"
-        "kind" => "Claim kind"
-        "value" => "Fact value or fallback text"
-        "value_type" => "Fact value type"
-        "cardinality" => "Single or set slot mode"
-        "forbid" => "Forbid rule (needs redirect)"
-        "rule" => "Rule constraint text"
-        "redirect" => "Approved alternative for forbid rule"
-        "pin" => "Pin rule in active prefix"
-        "triggers" => "Procedure trigger keywords"
-        "steps" => "Ordered procedure steps (1..4)"
-        "expect" => "Expected procedure outcome"
-        "blob_data" => "Inline UTF-8 blob content"
-        "blob_kind" => "Blob media classification"
-        "hint" => "Short searchable blob hint"
-        "reason" => "Retraction rationale"
-        "trust" => "Epistemic trust tier"
-        "session" => "Caller session ID"
-        "evidence" => "Source citation or proof"
-        "causes" => "Parent claim IDs to supersede/merge"
-        "read_cut_seq" => "Causal read-cut head seq"
-        "anchor_file" => "File path to anchor (needs workspace_dir)"
-        "anchor_digest" => "Explicit BLAKE3 hex digest"
-        "workspace_dir" => "Confined workspace root for anchors"
-        "region_start" => "Region anchor start marker or re:regex"
-        "region_end" => "Optional region end marker or re:regex"
-        "lease_seconds" => "Lease TTL in seconds"
-        "override_stale" => "Allow overriding stale ancestor"
-        "workspace" => "Scope workspace filter"
-        "repo" => "Scope repo filter"
-        "task" => "Scope task filter"
-        "scope_session" => "Scope session filter"
-        "idempotency_key" => "Dedup key for retries"
-        "query" => "Hybrid recall query"
-        "active_entities" => "Boosted entity tokens"
-        "max_tokens" => "Context token budget (64..16384)"
-        "limit" => "Max items to return"
-        "known_prefix_hash" => "Prior prefix_hash for KV cache hit"
-        "since_seq" => "Emit frontier delta since seq"
-        "as_of_ms" => "Point-in-time cutoff (unix ms)"
-        "verbose" => "Include full legacy JSON fields"
-        "include_tentative" => "Include uncorroborated E0 claims"
-        "check_anchors" => "Verify file/region/lease anchors live"
-        "reveal_contested" => "Show contested tip values"
-        "include_evidence" => "Include sufficiency evidence report"
-        "explain" => "Include scoring explanation"
-        "ids" => "Claim or blob IDs/handles"
-        "byte_offset" => "Blob read start offset"
-        "byte_limit" => "Max blob bytes to return"
-        "include_provenance" => "Include causal ancestor chain"
-        "list_contested" => "List contested slots"
-        "list_tentative" => "List tentative E0 claims"
-        "list_drifted" => "List drifted claims"
-        "include_doctor" => "Include store health report"
-        _ => ""
-    }
-}
-
-priv fn prop_enum(k: str) -> Vec<str> {
-    match k {
-        "kind" => ["fact", "rule", "procedure", "blob", "retract"]
-        "trust" => ["hypothesis", "corroborated", "verified", "axiom"]
-        "cardinality" => ["single", "set"]
-        "value_type" => ["text", "int", "bool", "sym", "blob_ref"]
-        "blob_kind" => ["json", "diff", "code", "log", "script", "text"]
-        _ => []
-    }
-}
-
-priv fn enrich_prop_schema(prop_name: str, val: std.json.Value) -> std.json.Value {
-    let .Object { keys, values } = val else { return val.clone() }
-    let ks = std.buf.view_of(keys); let vs = std.buf.view_of(values)
-    let ob = std.json.object()
-    let has_desc = false; let has_enum = false
-    for i in 0u64..ks.len {
-        if ks[i] == "description" { has_desc = true }
-        if ks[i] == "enum" { has_enum = true }
-        ob.push(ks[i], vs[i].clone())
-    }
-    if !has_desc {
-        let d = prop_desc(prop_name)
-        if !d.is_empty() { ob.push("description", .Str { value: d }) }
-    }
-    if !has_enum {
-        let evs = prop_enum(prop_name)
-        if !evs.is_empty() {
-            let list: buf<std.json.Value> = std.buf.new()
-            for e in evs { std.buf.push(mut list, .Str { value: e.clone() }) }
-            ob.push("enum", .List { items: move list })
-        }
-    }
-    ob.finish()
-}
-
-priv fn flatten_schema_node(val: std.json.Value) -> std.json.Value {
-    match val {
-        .List { items } => {
-            let out: buf<std.json.Value> = std.buf.new()
-            for item in std.buf.view_of(items) { std.buf.push(mut out, flatten_schema_node(item)) }
-            .List { items: move out }
-        }
-        .Object { keys, values } => {
-            let ks = std.buf.view_of(keys)
-            let vs = std.buf.view_of(values)
-            for i in 0u64..ks.len {
-                if (ks[i] == "anyOf" || ks[i] == "oneOf") && vs[i] is .List { items } {
-                    for branch in std.buf.view_of(items) { if !is_null_type_schema(branch) { return flatten_schema_node(branch) } }
-                    return std.json.object().finish()
-                }
-            }
-            let ob = std.json.object()
-            for i in 0u64..ks.len {
-                let k = ks[i]
-                if k == "$$schema" || is_forbidden_schema_key(k) { continue }
-                if k == "type" && vs[i] is .List { items } {
-                    let picked = "string"
-                    for item in std.buf.view_of(items) {
-                        if item.as_str_view() is .Some(ts) { if ts != "null" { picked = ts.to_owned(); break } }
-                    }
-                    ob.push("type", .Str { value: picked })
-                    continue
-                }
-                if k == "properties" && vs[i] is .Object { keys: pks, values: pvs } {
-                    let pk_v = std.buf.view_of(pks); let pv_v = std.buf.view_of(pvs)
-                    let pob = std.json.object()
-                    for j in 0u64..pk_v.len {
-                        pob.push(pk_v[j], enrich_prop_schema(pk_v[j], flatten_schema_node(pv_v[j])))
-                    }
-                    ob.push("properties", pob.finish())
-                    continue
-                }
-                ob.push(k, flatten_schema_node(vs[i]))
-            }
-            ob.finish()
-        }
-        other => other.clone()
-    }
-}
-
-priv fn make_tool_def<T: std.JsonSchema>(name: str, desc: str) -> std.json.Value {
-    let ob = std.json.object()
-    ob.push("name", .Str { value: name.clone() })
-    ob.push("description", .Str { value: desc.clone() })
-    ob.push("inputSchema", flatten_schema_node(T.json_schema()))
-    ob.finish()
-}
-
-pub fn tool_definitions_json() -> Vec<std.json.Value> {
-    [
-        make_tool_def<MemClaimArgs>(TOOL_MEM_CLAIM, "Assert, supersede, retract, or attach a blob claim in the Causal-DAG store."),
-        make_tool_def<MemProjectArgs>(TOOL_MEM_PROJECT, "Compile KV-cached active truth table, causal delta, and hybrid ranked memory within a token budget."),
-        make_tool_def<MemDerefArgs>(TOOL_MEM_DEREF, "Fetch bounded claim or blob payloads by ID with optional causal provenance chain."),
-        make_tool_def<MemInspectArgs>(TOOL_MEM_INSPECT, "Inspect store frontier counts, contested/tentative/drifted slots, history, or doctor health."),
-    ]
-}
-
-priv fn verify_schema_node(val: std.json.Value) -> bool {
-    match val {
-        .List { items } => { for item in std.buf.view_of(items) { if !verify_schema_node(item) { return false } }; true }
-        .Object { keys, values } => {
-            let ks = std.buf.view_of(keys); let vs = std.buf.view_of(values)
-            for i in 0u64..ks.len {
-                let k = ks[i]
-                if is_forbidden_schema_key(k) || (k == "type" && vs[i].is_array()) { return false }
-                if !verify_schema_node(vs[i]) { return false }
-            }
-            true
-        }
-        _ => true
-    }
-}
-
-pub fn verify_flat_schema_hygiene(schema: std.json.Value) -> bool {
-    if !schema.is_object() { return false }
-    let ok_type = if schema.get_view("type") is .Some(tv) {
-        if tv.as_str_view() is .Some(ts) { ts == "object" } else { false }
-    } else { false }
-    let ok_props = if schema.get_view("properties") is .Some(pv) { pv.is_object() } else { false }
-    ok_type && ok_props && verify_schema_node(schema)
-}
 
 pub fn McpSession.new(move store: norma_store.Store, cfg: McpConfig) -> McpSession {
     let head = store.head_seq()
     McpSession {
         store: move store, cfg: cfg.clone(), redactor: norma_core.Redactor.compiled(),
         idemp_cache: Map.new(), clean_ids: Set.new(), clean_prefixes: Set.new(), clean_slots: Set.new(),
-        wire_cache: Map.new(), wire_cache_head: head, initialized: false,
+        wire_cache: Map.new(), wire_cache_head: head, tools_list_raw: .None, initialized: false,
     }
 }
 
@@ -403,26 +117,57 @@ priv fn resolve_session(opt: Option<str>, fallback: str) -> str {
     match opt { .Some(v) => if v.is_empty() { fallback.clone() } else { v.clone() }, .None => fallback.clone() }
 }
 
+priv fn resolve_target_scope_session(explicit: Option<str>, cfg_session: str) -> Option<str> {
+    match explicit {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v.clone()) }
+        .None => if cfg_session.is_empty() || cfg_session == "default" { .None } else { .Some(cfg_session.clone()) }
+    }
+}
+
 priv fn opt_str_or(opt: Option<str>) -> str {
     match opt { .Some(v) => v.clone(), .None => "" }
 }
 
-priv fn push_opt_field(mut b: std.text.Builder, opt: Option<str>) {
-    b.push_byte('\0')
-    if opt is .Some(v) { b.push_byte('\x01'); b.push_str(v) }
+priv fn derive_blob_hint(slot: str, explicit_hint: Option<str>, raw_preview: str) -> str {
+    if explicit_hint is .Some(h) {
+        let tr = std.text.trim(h)
+        if !tr.is_empty() { return tr }
+    }
+    let clean_prev = std.text.trim(raw_preview)
+    if !clean_prev.is_empty() {
+        let cut = std.text.floor_char_boundary(clean_prev, if clean_prev.len() < 80u64 { clean_prev.len() } else { 80u64 })
+        let one_line = std.text.replace(std.text.replace(clean_prev[0..cut].clone(), "\r", " "), "\n", " ")
+        if !std.text.trim_view(one_line).is_empty() { return "$slot: $one_line" }
+    }
+    "$slot: blob"
 }
 
-priv fn project_wire_key(a: MemProjectArgs, eff_session: str) -> str {
+priv fn push_len_str(mut b: std.text.Builder, s: str) {
+    b.push_str("${s.len()}:")
+    b.push_str(s)
+    b.push_byte(';')
+}
+
+priv fn push_opt_field(mut b: std.text.Builder, opt: Option<str>) {
+    match opt {
+        .Some(v) => { b.push_byte('1'); push_len_str(mut b, v) }
+        .None => b.push_byte('0')
+    }
+}
+
+priv fn project_wire_key(a: MemProjectArgs, eff_session: str, eff_scope_sess: Option<str>) -> str {
     let b = std.text.Builder.with_capacity(128u64)
-    b.push_str(a.space); b.push_byte('\0'); b.push_str(eff_session); b.push_byte('\0')
-    b.push_str(a.query)
-    for e in a.active_entities { b.push_byte('\x01'); b.push_str(e) }
+    push_len_str(mut b, a.space)
+    push_len_str(mut b, eff_session)
+    push_len_str(mut b, a.query)
+    b.push_str("${a.active_entities.len()}:")
+    for e in a.active_entities { push_len_str(mut b, e) }
     push_opt_field(mut b, a.workspace)
     push_opt_field(mut b, a.repo)
     push_opt_field(mut b, a.task)
-    push_opt_field(mut b, a.session)
+    push_opt_field(mut b, eff_scope_sess)
     push_opt_field(mut b, a.known_prefix_hash)
-    b.push_byte('\0'); b.push_str("${a.max_tokens}|${a.limit}|")
+    b.push_str("${a.max_tokens}|${a.limit}|")
     if a.since_seq is .Some(sq) { b.push_str("$sq") }
     b.push_byte('|')
     if a.as_of_ms is .Some(am) { b.push_str("$am") }
@@ -440,7 +185,7 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
 {
     let cache_key: Option<str> = if args.idempotency_key is .Some(k) {
         if !k.is_empty() {
-            let full = "$TOOL_MEM_CLAIM\0${args.space}\0$k"
+            let full = "$TOOL_MEM_CLAIM\0${args.space.len()}:${args.space}\0$k"
             if s.idemp_cache.get_view(full) is .Some(cached) { return cached.to_owned() }
             .Some(full)
         } else { .None }
@@ -470,17 +215,27 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
         }
         "procedure" => .Procedure { triggers: args.triggers.clone(), steps: args.steps.clone(), expect: opt_str_or(args.expect) }
         "blob" => {
-            let bhint = opt_str_or(args.hint)
             if args.blob_data is .Some(raw) {
+                let raw_hint = derive_blob_hint(args.slot, args.hint, raw)
+                let (probed_pl, _) = core_ok(move (try s.redactor.redact_claim_payload(args.slot, .Blob { blob_id: "", hint: raw_hint.clone() }, s.cfg.redact_mode)))?
+                let bhint = match probed_pl { .Blob { hint: h2, .. } => h2, _ => raw_hint }
                 let bkind = match args.blob_kind { .Some(k) => core_ok(move (try norma_core.parse_blob_kind(k)))?, .None => norma_core.BlobKind.Text }
-                let meta = s.store.put_blob(norma_store.PutBlobRequest { kind: bkind, hint: bhint.clone(), data: std.bytes.of_str(raw) })?
+                let meta = s.store.put_blob(norma_store.PutBlobRequest { kind: bkind, hint: bhint, data: std.bytes.of_str(raw) })?
                 blobs.push(meta.blob_id.clone())
-                .Blob { blob_id: meta.blob_id, hint: bhint }
+                .Blob { blob_id: meta.blob_id, hint: meta.hint }
             } else if args.value is .Some(.Str { value }) {
                 if !std.text.starts_with(value, "b3:") { fail ToolFail.Tool { msg: "invalid blob_data: provide blob_data or b3: blob_id" } }
-                blobs.push(value.clone())
-                .Blob { blob_id: value.clone(), hint: bhint }
-            } else { fail ToolFail.Tool { msg: "invalid blob_data: blob claim requires blob_data" } }
+                let check_dr = provide { norma_store.ReadOnlyFs } {
+                    s.store.deref(norma_store.DerefRequest { ids: [value.clone()], byte_limit: 1u64 })?
+                }
+                if !check_dr.not_found.is_empty() || check_dr.blobs.is_empty() {
+                    fail ToolFail.Tool { msg: "blob not found (upload blob_data first)" }
+                }
+                let full_bid = check_dr.blobs[0].meta.blob_id.clone()
+                let bhint = derive_blob_hint(args.slot, args.hint, check_dr.blobs[0].meta.hint)
+                blobs.push(full_bid.clone())
+                .Blob { blob_id: full_bid, hint: bhint }
+            } else { fail ToolFail.Tool { msg: "invalid blob_data: blob claim requires blob_data or b3: blob_id" } }
         }
         "retract" => .Retract { reason: match args.reason { .Some(r) => r.clone(), .None => match args.value { .Some(.Str { value }) => value.clone(), _ => "retracted" } } }
         _ => fail ToolFail.Tool { msg: "invalid kind: expected fact, rule, procedure, blob, or retract" }
@@ -490,7 +245,7 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     let rs_opt = opt_str_or(args.region_start)
     if args.anchor_file is .Some(path) && !path.is_empty() {
         let explicit_digest: Option<str> = match args.anchor_digest {
-            .Some(d) => if !d.is_empty() { .Some(try { std.text.strip_prefix(d, "b3:")? } catch { NotFound => d.clone() }) } else { .None }
+            .Some(d) => if !std.text.trim_view(d).is_empty() { .Some(norma_core.normalize_b3_hex(d)) } else { .None }
             .None => .None
         }
         if !rs_opt.is_empty() {
@@ -553,9 +308,10 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
         let cur_head = s.store.head_seq()
         if cur_head != s.wire_cache_head { s.wire_cache.clear(); s.wire_cache_head = cur_head }
         let eff_sess = resolve_session(a.session, s.cfg.session)
+        let eff_scope_sess = resolve_target_scope_session(a.session, s.cfg.session)
         let can_cache = !a.check_anchors && a.as_of_ms.is_none()
         let now_ms = if can_cache { std.time.wall_ns() / 1_000_000i64 } else { 0i64 }
-        let wkey = if can_cache { project_wire_key(a, eff_sess) } else { "" }
+        let wkey = if can_cache { project_wire_key(a, eff_sess, eff_scope_sess) } else { "" }
         if can_cache && !wkey.is_empty() {
             if s.wire_cache.get_view_str(wkey) is .Some(ent) {
                 if ent.head_seq == cur_head && now_ms < ent.expires_ms { return .Result { raw: ent.outcome_raw.clone() } }
@@ -565,14 +321,14 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
         let resp = provide { norma_store.ReadOnlyFs } {
             s.store.project(norma_store.ProjectRequest {
                 space: a.space, session: eff_sess,
-                target_scope: norma_core.Scope { workspace: a.workspace, repo: a.repo, task: a.task, session: a.session },
+                target_scope: norma_core.Scope { workspace: a.workspace, repo: a.repo, task: a.task, session: eff_scope_sess },
                 query: a.query, active_entities: a.active_entities, max_tokens: a.max_tokens, limit: a.limit,
                 known_prefix_hash: a.known_prefix_hash, since_seq: a.since_seq, as_of_ms: a.as_of_ms, now_ms: a.as_of_ms,
                 include_tentative: a.include_tentative, check_anchors: a.check_anchors,
                 workspace_dir: eff_ws, reveal_contested: reveal, include_evidence: a.include_evidence, explain: a.explain,
             })?
         }
-        scrub_project_resp(mut s.redactor, mut resp, mut s.clean_ids, mut s.clean_prefixes, mut s.clean_slots, reveal)
+        scrub_project_resp(mut s.redactor, mut resp, mut s.clean_ids, mut s.clean_prefixes, mut s.clean_slots, reveal, verbose)
         let json_text = encode_project_mcp(resp, verbose, MAX_PROJECT_EGRESS_BYTES)
         let raw = tool_result_raw(json_text, false)
         if can_cache && !wkey.is_empty() {
@@ -608,6 +364,7 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
     scrub_inspect_resp(mut s.redactor, mut resp, mut s.clean_ids, mut s.clean_slots)
     let encoded = std.json.encode(resp)
     if doc_opt is .Some(doc) {
+        scrub_doctor_report(mut s.redactor, mut doc)
         if encoded.len() >= 2u64 && std.text.byte(encoded, encoded.len() - 1u64) == '}' {
             let combined = encoded[0..(encoded.len() - 1u64)].clone()
             combined.push(",\"doctor\":")
@@ -683,15 +440,23 @@ priv fn dispatch_request(mut s: McpSession, req: jsonrpc.Request) -> jsonrpc.Res
         let raw = "{\"protocolVersion\":\"$MCP_PROTOCOL_VERSION\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"norma\",\"version\":\"${norma_core.NORMA_VERSION}\"}}"
         return jsonrpc.Response { id: move id, outcome: .Result { raw: raw } }
     }
-    if method == "ping" || method == "notifications/initialized" || method == "notifications/cancelled" {
-        if method == "notifications/initialized" { s.initialized = true }
+    if method == "ping" {
         return jsonrpc.Response { id: move id, outcome: .Result { raw: "{}" } }
+    }
+    if std.text.starts_with(method, "notifications/") {
+        return jsonrpc.Response.err(move id, sess_rpc_err(mut s, jsonrpc.ERR_INVALID_REQUEST, "JSON-RPC notifications must not include an id"))
     }
     if method == "tools/list" {
         try { validate_opt_object_params(mut s, req.params)? } catch { e => return jsonrpc.Response.err(move id, move e) }
-        let res = std.json.object()
-        res.push("tools", vec_to_json_list(tool_definitions_json()))
-        return jsonrpc.Response { id: move id, outcome: .Result { raw: std.json.Value.encode(res.finish()) } }
+        let raw = match s.tools_list_raw {
+            .Some(cached) => cached.clone()
+            .None => {
+                let built = encode_tools_list_result_raw()
+                s.tools_list_raw = .Some(built.clone())
+                built
+            }
+        }
+        return jsonrpc.Response { id: move id, outcome: .Result { raw: move raw } }
     }
     if method == "tools/call" { return jsonrpc.Response { id: move id, outcome: handle_tools_call(mut s, req.params) } }
     jsonrpc.Response.err(move id, sess_rpc_err(mut s, jsonrpc.ERR_METHOD_NOT_FOUND, "method not found"))

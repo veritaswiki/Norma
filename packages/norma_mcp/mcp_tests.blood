@@ -199,34 +199,6 @@ priv fn synthetic_gh_canary() -> str {
     s
 }
 
-@derive(Copy)
-priv struct McpWriteCount {
-    writes: u64 = 0u64
-}
-
-priv layer McpWriteSpyFs(state: std.sync.Shared<std.sync.Mutex<McpWriteCount>>): std.sys.Fs needs { std.sys.Fs } {
-    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        match how {
-            .Read | .ReadNonBlock | .ReadNonBlockNoFollow => {}
-            _ => state.with { m => m.with { mut s => s.writes += 1u64 } }
-        }
-        std.sys.Fs.open(path, how)?
-    }
-    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
-        state.with { m => m.with { mut s => s.writes += 1u64 } }
-        std.sys.Fs.write(path, bytes)?
-    }
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        state.with { m => m.with { mut s => s.writes += 1u64 } }
-        std.sys.Fs.write_all(fd, bytes)?
-    }
-    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
-        state.with { m => m.with { mut s => s.writes += 1u64 } }
-        std.sys.Fs.create_dir_mode(path, mode)?
-    }
-    ..
-}
 
 test "MCP firewall rejects @secret: tags, StrictReject secrets, blob secrets, and -32003 read-only writes" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
@@ -291,9 +263,9 @@ test "MCP firewall rejects @secret: tags, StrictReject secrets, blob secrets, an
 }
 
 test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadOnlyFs reads, and tool isError" {
-    let spy = std.sync.Shared.new_mutex(McpWriteCount {})
+    let spy = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move spy)
-    provide { std.sys.MemFs, McpWriteSpyFs(spy), std.sys.Clock.Test } {
+    provide { std.sys.MemFs, norma_store.MutationCountFs(spy), std.sys.Clock.Test } {
         let store = norma_store.Store.open("/mcp-e2e", norma_store.StoreConfig {})?
         let sess = McpSession.new(move store, McpConfig { session: "agent-1" })
         defer McpSession.close(move sess)
@@ -311,11 +283,15 @@ test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadO
         let c1_dup_p = assert_tool_ok_payload(assert_valid_json(c1_dup_b)?)?
         assert c1_dup_p == c1_p
 
-        // Same idempotency_key in different space creates a new claim
+        // Same idempotency_key in different space creates an independent non-merged claim in space "other"
         let c_other_req = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"other\",\"slot\":\"svc:api.port\",\"value\":\"7070\",\"idempotency_key\":\"k1\"}}}"
         let .Some(c_other_b) = sess.handle_line_bytes(c_other_req) else { assert false; return }
         let c_other_p = assert_tool_ok_payload(assert_valid_json(c_other_b)?)?
         assert c_other_p != c1_p
+        assert c_other_p.get_view("merged") == .Some(.Bool { value: false })
+        let .Some(c_other_claim) = c_other_p.get_view("claim") else { assert false; return }
+        assert c_other_claim.get_view("space") == .Some(.Str { value: "other" })
+        assert std.text.contains(std.json.Value.encode(c_other_claim.clone()), "7070")
 
         // 2. Supersede 8080 -> 9090 via causes
         let sup_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"app\",\"slot\":\"svc:api.port\",\"value\":\"9090\",\"causes\":[\"$c1_id\"]}}}"
@@ -332,7 +308,7 @@ test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadO
         assert std.text.contains(pink_err, "redirect")
 
         // Reset spy before MCP read-only tools (enforced under ReadOnlyFs)
-        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+        spy.with_mutex { mut n => n = 0u64 }
 
         // 3. mem_project + KV prefix short-circuit
         let proj_req = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"app\",\"query\":\"svc api port\",\"max_tokens\":512}}}"
@@ -368,7 +344,7 @@ test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadO
         assert healthy_v.as_bool() == .Some(true)
 
         // Verify ZERO writes occurred across mem_project, mem_deref, and mem_inspect+doctor
-        let ro_writes = spy.with { m => m.with { mut s => s.writes } }
+        let ro_writes = spy.with_mutex { n => n }
         assert ro_writes == 0u64
     }
 }
@@ -485,9 +461,9 @@ test "v2.1 MCP handle bypass, since_seq delta, compact wire cache, and 16K struc
 }
 
 test "v2.1 MCP workspace_dir confinement, RegionDigest anchors, as_of_ms time travel, lazy_lock RO+sync, and BrokenPipe" {
-    let spy = std.sync.Shared.new_mutex(McpWriteCount {})
+    let spy = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move spy)
-    provide { std.sys.MemFs, McpWriteSpyFs(spy), std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+    provide { std.sys.MemFs, norma_store.MutationCountFs(spy), std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
         std.sys.Fs.make_dir_all("/ws-ok")?
         std.sys.Fs.make_dir_all("/ws-out")?
         std.sys.Fs.write("/ws-ok/cfg.toml", std.bytes.of_str("# hdr\nMAX_CONN = 64\n# end\n"))?
@@ -508,7 +484,7 @@ test "v2.1 MCP workspace_dir confinement, RegionDigest anchors, as_of_ms time tr
         }
 
         // Open MCP with lazy_lock: true (0 writes on open + RO tools!) and server workspace confinement
-        spy.with { m => m.with { mut s => s.writes = 0u64 } }
+        spy.with_mutex { mut n => n = 0u64 }
         let st = norma_store.Store.open("/mcp-lazy", norma_store.StoreConfig { lazy_lock: true })?
         let sess = McpSession.new(move st, McpConfig { workspace_dir: .Some("/ws-ok") })
         defer McpSession.close(move sess)
@@ -537,7 +513,7 @@ test "v2.1 MCP workspace_dir confinement, RegionDigest anchors, as_of_ms time tr
         assert_rpc_error_code(assert_valid_json(esc_ws_b)?, -32003i64)
 
         // Verify ZERO writes occurred across lazy_lock open + RO queries + rejected anchor claims!
-        assert spy.with { m => m.with { mut s => s.writes } } == 0u64
+        assert spy.with_mutex { n => n } == 0u64
 
         // External concurrent writer adds a claim -> lazy MCP sync_from_disk_if_stale sees it immediately!
         {
@@ -662,4 +638,139 @@ test "v2.1 MCP audit P1-1 split-secret clean_ids bypass and P1-2 metadata egress
     }
 }
 
+test "v2.2 MCP blob auto-hint, b3 blob ref check, notification id -32600, default scope session, all-payload split-secret & DoctorReport scrubbing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = norma_store.Store.open("/mcp-v22", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig { session: "w1" })
+        defer McpSession.close(move sess)
 
+        // 1. JSON-RPC notification method sent WITH an id MUST fail with -32600 (Invalid Request)
+        let bad_notif = b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"notifications/initialized\",\"params\":{}}"
+        let .Some(bn_b) = sess.handle_line_bytes(bad_notif) else { assert false; return }
+        assert_rpc_error_code(assert_valid_json(bn_b)?, -32600i64)
+
+        // 2. kind="blob" WITHOUT hint auto-derives a crisp non-empty hint from slot + first line
+        let auto_blob = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"b\",\"slot\":\"doc.auto\",\"kind\":\"blob\",\"blob_data\":\"first line summary\\nsecond line details\"}}}"
+        let .Some(ab_b) = sess.handle_line_bytes(auto_blob) else { assert false; return }
+        let ab_p = assert_tool_ok_payload(assert_valid_json(ab_b)?)?
+        let .Some(ab_c) = ab_p.get_view("claim") else { assert false; return }
+        assert std.text.contains(std.json.Value.encode(ab_c.clone()), "doc.auto: first line summary")
+        let .Some(ab_blobs) = ab_c.get_view("blobs") else { assert false; return }
+        let .Some(ab_id_v) = ab_blobs.at_view(0u64) else { assert false; return }
+        let .Some(ab_id) = ab_id_v.as_str() else { assert false; return }
+
+        // 3. kind="blob" with non-existent b3: ref returns tool isError; existing b3: ref succeeds!
+        let miss_ref = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"b\",\"slot\":\"doc.miss\",\"kind\":\"blob\",\"value\":\"b3:0000000000000000000000000000000000000000000000000000000000000000\"}}}"
+        let .Some(mr_b) = sess.handle_line_bytes(miss_ref) else { assert false; return }
+        let mr_err = assert_tool_is_error(assert_valid_json(mr_b)?)
+        assert std.text.contains(mr_err, "blob not found")
+
+        let ok_ref = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"b\",\"slot\":\"doc.ref\",\"kind\":\"blob\",\"value\":\"$ab_id\"}}}"
+        let .Some(or_b) = sess.handle_line_bytes(std.bytes.of_str(ok_ref)) else { assert false; return }
+        let or_p = assert_tool_ok_payload(assert_valid_json(or_b)?)?
+        assert std.text.contains(std.json.Value.encode(or_p), ab_id)
+
+        // 4. McpConfig.session == "w1" defaults target_scope.session on mem_project when session arg is omitted
+        let sc_claim = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"scoped\",\"slot\":\"sess.only\",\"value\":\"visible-in-w1\",\"scope_session\":\"w1\"}}}"
+        let .Some(scc_b) = sess.handle_line_bytes(sc_claim) else { assert false; return }
+        let _ = assert_tool_ok_payload(assert_valid_json(scc_b)?)?
+        let sc_proj = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"scoped\",\"query\":\"sess only\"}}}"
+        let .Some(scp_b) = sess.handle_line_bytes(sc_proj) else { assert false; return }
+        let scp_p = assert_tool_ok_payload(assert_valid_json(scp_b)?)?
+        let scp_ft = match scp_p.get_view("full_text") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+        assert std.text.contains(scp_ft, "visible-in-w1")
+
+        // 5. Split-secret masking across ALL non-Fact payload variants (.Rule, .Procedure, .Blob, .Retract)
+        let sv_rule = "Ru12Le34"; sv_rule.push("Ef56Gh78")
+        let sv_proc = "Pr12Oc34"; sv_proc.push("Ef56Gh78")
+        let sv_blob = "Bl12Ob34"; sv_blob.push("Ef56Gh78")
+        let sv_ret = "Re12Tr34"; sv_ret.push("Ef56Gh78")
+
+        let r_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"slot\":\"api_key\",\"kind\":\"rule\",\"rule\":\"$sv_rule\"}}}"
+        let .Some(rb) = sess.handle_line_bytes(std.bytes.of_str(r_req)) else { assert false; return }
+        assert !std.text.contains(std.text.from_utf8_slice(rb)?, sv_rule)
+
+        let pr_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"slot\":\"secret_token\",\"kind\":\"procedure\",\"triggers\":[\"auth\"],\"steps\":[\"$sv_proc\"],\"expect\":\"ok\"}}}"
+        let .Some(prb) = sess.handle_line_bytes(std.bytes.of_str(pr_req)) else { assert false; return }
+        assert !std.text.contains(std.text.from_utf8_slice(prb)?, sv_proc)
+
+        let bl_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"slot\":\"client_secret\",\"kind\":\"blob\",\"blob_data\":\"safe body\",\"hint\":\"$sv_blob\"}}}"
+        let .Some(blb) = sess.handle_line_bytes(std.bytes.of_str(bl_req)) else { assert false; return }
+        assert !std.text.contains(std.text.from_utf8_slice(blb)?, sv_blob)
+
+        let rt_req = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"slot\":\"access_token\",\"kind\":\"retract\",\"reason\":\"$sv_ret\"}}}"
+        let .Some(rtb) = sess.handle_line_bytes(std.bytes.of_str(rt_req)) else { assert false; return }
+        assert !std.text.contains(std.text.from_utf8_slice(rtb)?, sv_ret)
+
+        let sp_comp = b"{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"sp\",\"query\":\"api_key secret_token client_secret\",\"max_tokens\":512}}}"
+        let .Some(spc_b) = sess.handle_line_bytes(sp_comp) else { assert false; return }
+        let spc_s = std.text.from_utf8_slice(spc_b)?
+        assert !std.text.contains(spc_s, sv_rule) && !std.text.contains(spc_s, sv_proc) && !std.text.contains(spc_s, sv_blob)
+
+        let sp_verb = b"{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"sp\",\"query\":\"api_key secret_token client_secret\",\"max_tokens\":512,\"verbose\":true}}}"
+        let .Some(spv_b) = sess.handle_line_bytes(sp_verb) else { assert false; return }
+        let spv_s = std.text.from_utf8_slice(spv_b)?
+        assert !std.text.contains(spv_s, sv_rule) && !std.text.contains(spv_s, sv_proc) && !std.text.contains(spv_s, sv_blob)
+
+        let sp_insp = b"{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"space\":\"sp\",\"slot\":\"access_token\"}}}"
+        let .Some(spi_b) = sess.handle_line_bytes(sp_insp) else { assert false; return }
+        assert !std.text.contains(std.text.from_utf8_slice(spi_b)?, sv_ret)
+
+        // 6. scrub_doctor_report scrubs secrets across checks, errors, and warnings
+        let aws = synthetic_aws_canary()
+        let gh = synthetic_gh_canary()
+        let red = norma_core.Redactor.compiled()
+        let dirty_doc = norma_store.DoctorReport {
+            healthy: false, version: "2.0.0", head_seq: 1u64, total_claims: 1u64, total_blobs: 0u64,
+            log_chain_ok: true, redactor_ok: true, permissions_ok: false,
+            checks: ["check:$aws"], errors: ["err:$gh"],
+            had_torn_tail: false, orphan_tmp_count: 1u64, warnings: ["warn:$aws"],
+        }
+        scrub_doctor_report(mut red, mut dirty_doc)
+        let enc_doc = std.json.encode(dirty_doc)
+        assert !std.text.contains(enc_doc, aws)
+        assert !std.text.contains(enc_doc, gh)
+    }
+}
+
+test "MCP audit fixes: project_wire_key framing, non-echoing blob error, and verbose delta_block scrub" {
+    // 1. project_wire_key must not collide on embedded \x01 / \0 delimiters
+    let a1 = MemProjectArgs { space: "sp", query: "a\x01b", active_entities: [] }
+    let a2 = MemProjectArgs { space: "sp", query: "a", active_entities: ["b"] }
+    assert project_wire_key(a1, "s", .None) != project_wire_key(a2, "s", .None)
+
+    let a3 = MemProjectArgs { space: "a\x00b", query: "q" }
+    let a4 = MemProjectArgs { space: "a", query: "q" }
+    assert project_wire_key(a3, "c", .None) != project_wire_key(a4, "b\x00c", .None)
+
+    let a5 = MemProjectArgs { space: "sp", query: "q", workspace: .Some("x"), repo: .None }
+    let a6 = MemProjectArgs { space: "sp", query: "q", workspace: .None, repo: .Some("x") }
+    assert project_wire_key(a5, "s", .None) != project_wire_key(a6, "s", .None)
+
+    // 2. scrub_project_resp (verbose=true) ALWAYS scrubs delta_block even with clean/empty hits, conflicts, handles, delta_since
+    let aws = synthetic_aws_canary()
+    let red = norma_core.Redactor.compiled()
+    let c_ids: Set<str> = Set.new(); let c_pref: Set<str> = Set.new(); let c_slots: Set<str> = Set.new()
+    let p_verb = norma_store.ProjectResponse {
+        space: "sec", head_seq: 1u64, prefix_hash: "b3:00", frontier_hash: "b3:01", prefix_unchanged: false,
+        tokens_used: 10u32, tokens_budget: 256u32, full_text: "delta key=$aws",
+        prefix_block: "", delta_since_block: "", handles_block: "", delta_block: "delta key=$aws",
+        hits: [], conflicts: [], emitted_blobs: [], overflow_handles: [],
+    }
+    scrub_project_resp(mut red, mut p_verb, mut c_ids, mut c_pref, mut c_slots, false, true)
+    assert !std.text.contains(p_verb.delta_block, aws)
+    assert !std.text.contains(p_verb.full_text, aws)
+
+    // 3. blob not found error must not echo arbitrary caller input after b3:
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = norma_store.Store.open("/mcp-audit-fixes", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig {})
+        defer McpSession.close(move sess)
+        let canary = "b3:deadbeef-caller-input-canary"
+        let miss_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"b\",\"slot\":\"doc.miss\",\"kind\":\"blob\",\"value\":\"$canary\"}}}"
+        let .Some(mb) = sess.handle_line_bytes(std.bytes.of_str(miss_req)) else { assert false; return }
+        let err_msg = assert_tool_is_error(assert_valid_json(mb)?)
+        assert std.text.contains(err_msg, "blob not found")
+        assert !std.text.contains(err_msg, canary)
+    }
+}
