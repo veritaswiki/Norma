@@ -119,6 +119,14 @@ blood build --release norma_eval.main -o target/release/norma-eval
 | `LongMemEval-S` | 500 | 开放问答 | **72.00%**（360/500） | 59.40% | **+12.60 pp** |
 | `PersonaMem 32k` | 589 | 单选题 | **64.86%**（382/589） | 68.93% | **-4.07 pp** |
 
+## 会员身份
+
+<a href="https://www.nvidia.com/en-us/startups/"><img src="site/public/assets/nvidia-inception-program-badge.png" alt="NVIDIA Inception Program member badge" width="160" /></a>
+
+Norma 是 [NVIDIA Inception 初创加速计划](https://www.nvidia.cn/startups/)的会员。会员身份不代表 NVIDIA 对产品的认证、背书、赞助或投资。
+
+<sub>© 2025 NVIDIA, the NVIDIA logo, and NVIDIA Inception are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries. The badge is a third-party brand asset, not covered by Norma’s Apache-2.0 license. See [NVIDIA badge guidelines](https://design.nvidia.com/partners/inception/nvidia-inception-program/member-badge).</sub>
+
 ## 参与贡献与许可
 
 见 [CONTRIBUTING.md](CONTRIBUTING.md)、[AGENTS.md](AGENTS.md) 与 [ROADMAP.md](ROADMAP.md)。源码采用 [Apache-2.0](LICENSE) 许可，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。

@@ -24,3 +24,9 @@ Check the Blood toolchain's `LICENSE`, `THIRD-PARTY-NOTICES.md`, and `UNICODE-LI
 ## Historical v0.4.x preview notices
 
 Published `v0.4.4` binary preview archives were built from the historical Rust tree and bundle their corresponding license files (`licenses/*.txt`, `NOTICE`, and `Cargo.lock` inside each archive). External public benchmarks referenced in historical `v0.4.3` results retain their upstream licenses (e.g., [LongMemEval-cleaned](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/tree/98d7416c24c778c2fee6e6f3006e7a073259d48f) MIT; [LoCoMo](https://github.com/snap-research/locomo/blob/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376/LICENSE.txt) CC BY-NC 4.0) and are not distributed with Norma.
+
+## NVIDIA Inception program badge
+
+The unmodified PNG at `site/public/assets/nvidia-inception-program-badge.png` is from NVIDIA’s official Inception member badge download (Zip Inception Badges, 2023-08-08). It is included solely to identify Norma’s program membership on the project website and README. The badge remains NVIDIA intellectual property, is not covered by Norma’s Apache-2.0 license, and no rights to reuse the mark are granted by this repository. Consult the [NVIDIA member badge guidelines](https://design.nvidia.com/partners/inception/nvidia-inception-program/member-badge) for permitted use.
+
+© 2025 NVIDIA, the NVIDIA logo, and NVIDIA Inception are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries.
