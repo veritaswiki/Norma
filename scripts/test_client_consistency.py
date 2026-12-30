@@ -1070,6 +1070,349 @@ class ClientConsistency(unittest.TestCase):
                 32768,
             )
 
+    def test_retracted_plus_hypothesis_read_cut_and_bridge_stale_retract(self):
+        # NEW-P2-1: Corroborated followup after retract + unconfirmed hypothesis
+        # cites only the retract ID and stays active/visible in mem_project.
+        base = self.claim("v1", "--space", "rhy")["claim"]
+        retracted = self.cli("claim", "--space", "rhy", "--slot", SLOT,
+                             "--kind", "retract", "--causes", base["id"])["claim"]
+        hyp = self.claim("idea", "--space", "rhy", "--trust", "hypothesis", "--session", "probe")["claim"]
+        with self.mcp() as client:
+            head = self.call(client, "mem_project", space="rhy", query=QUERY)["head_seq"]
+            saved = self.call(client, "mem_claim", space="rhy", slot=SLOT, value="v2",
+                              trust="corroborated", read_cut_seq=head)
+            self.assertEqual(saved["claim"]["causes"], [retracted["id"]])
+            self.assertNotIn(hyp["id"], saved["claim"]["causes"])
+            self.assertEqual(saved["status"], "active")
+            proj = self.call(client, "mem_project", space="rhy", query=QUERY)
+            self.assertIn('"v2"', proj["full_text"])
+            self.assertNotIn("!CONFLICT", proj["full_text"])
+
+        # Cross-slot bridge stale retraction fails closed with files unchanged.
+        x1 = self.claim("first", "--space", "rbridge")["claim"]
+        b1 = self.cli("claim", "--space", "rbridge", "--slot", "other.bridge",
+                      "--value", "mid", "--causes", x1["id"])["claim"]
+        self.cli("claim", "--space", "rbridge", "--slot", SLOT, "--kind", "retract",
+                 "--causes", b1["id"])
+        before = fingerprint(self.store)
+        self.cli("claim", "--space", "rbridge", "--slot", SLOT, "--kind", "retract",
+                 "--causes", x1["id"], error="stale resurrection blocked")
+        self.assertEqual(fingerprint(self.store), before)
+
+    def test_composite_kv_secrets_and_short_email_redaction(self):
+        # NEW-P2-2 & NEW-P3-10: composite/leading-delimiter/inline-email secrets
+        # in db_password and standalone 6-byte email.
+        tok = "Ab12" + "Cd34" + "Ef56" + "Gh78"
+        pw = "MyP4" + "ssWd" + "99!" + "Xy"
+        samples = [
+            ("[REDACTED:EMAIL]" + tok, tok),
+            ("=" + tok, tok),
+            ("alice@acme.org:" + pw, pw),
+            ("reader@example.invalid:" + tok, tok),
+        ]
+        # Seed store once so MCP startup doesn't create norma.lock/norma.log on an empty dir.
+        self.claim("seed", "--space", "seed_sp")
+        for idx, (val, secret) in enumerate(samples):
+            with self.subTest(case=idx):
+                before = fingerprint(self.store)
+                proc = subprocess.run(
+                    [BIN, "--data-dir", self.store, "claim", "--slot", "db_password",
+                     "--value", val, "--strict-secrets", "--json"],
+                    env=self.env, input="", capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn(secret, proc.stderr)
+                self.assertNotIn(secret, proc.stdout)
+                self.assertEqual(fingerprint(self.store), before)
+                with self.mcp(strict_secrets=True) as client:
+                    ok, _, msg = client.call_tool(
+                        "mem_claim", {"space": "default", "slot": "db_password", "value": val}
+                    )
+                    self.assertFalse(ok)
+                    self.assertNotIn(secret, msg)
+                self.assertEqual(fingerprint(self.store), before)
+
+                redacted = self.cli("claim", "--space", f"rd{idx}", "--slot", "db_password",
+                                    "--value", val)["claim"]["payload"]["fact"]["value"]
+                self.assertNotIn(secret, redacted)
+                self.assertIn("[REDACTED:", redacted)
+                again = self.cli("claim", "--space", f"rdi{idx}", "--slot", "db_password",
+                                 "--value", redacted)["claim"]["payload"]["fact"]["value"]
+                self.assertEqual(again, redacted)
+
+        # Pure placeholder passes --strict-secrets.
+        pure = "[REDACTED:GENERIC_SECRET_KV]"
+        ok_cli = self.cli("claim", "--space", "pure", "--slot", "db_password",
+                          "--value", pure, "--strict-secrets")
+        self.assertEqual(ok_cli["claim"]["payload"]["fact"]["value"], pure)
+        with self.mcp(strict_secrets=True) as client:
+            ok_mcp = self.call(client, "mem_claim", space="pure_m", slot="db_password", value=pure)
+            self.assertEqual(ok_mcp["claim"]["payload"]["fact"]["value"], pure)
+
+        # Standalone 6-byte email redacts in default mode and rejects in strict mode.
+        short_email = "a@b.co"
+        before = fingerprint(self.store)
+        self.cli("claim", "--slot", "contact.email", "--value", short_email,
+                 "--strict-secrets", error="EMAIL")
+        with self.mcp(strict_secrets=True) as client:
+            self.call(client, "mem_claim", slot="contact.email", value=short_email, error="EMAIL")
+        self.assertEqual(fingerprint(self.store), before)
+        c_red = self.cli("claim", "--space", "em_cli", "--slot", "contact.email",
+                         "--value", short_email)["claim"]["payload"]["fact"]["value"]
+        self.assertNotIn(short_email, c_red)
+        self.assertIn("[REDACTED:EMAIL]", c_red)
+        with self.mcp() as client:
+            m_red = self.call(client, "mem_claim", space="em_mcp", slot="contact.email",
+                              value=short_email)["claim"]["payload"]["fact"]["value"]
+            self.assertNotIn(short_email, m_red)
+            self.assertIn("[REDACTED:EMAIL]", m_red)
+
+    def test_blob_source_kind_restrictions_and_empty_region_start(self):
+        # NEW-P2-3 & NEW-P3-9
+        blob_file = self.store.parent / "payload.txt"
+        blob_file.write_text("attached body")
+        ws = self.store.parent / "reg-ws"
+        ws.mkdir(mode=0o700)
+        before = fingerprint(self.store)
+
+        with self.mcp() as client:
+            for kind in (None, "fact", "rule", "procedure", "retract"):
+                args = dict(slot="k.test", blob_data="nope")
+                if kind is not None:
+                    args["kind"] = kind
+                ok, _, _ = client.call_tool("mem_claim", {"space": "default", **args})
+                self.assertFalse(ok, f"expected MCP failure for kind={kind}")
+            ok, _, _ = client.call_tool("mem_claim", {
+                "space": "default", "slot": "k.reg", "value": "v",
+                "workspace_dir": str(ws), "anchor_file": "a.md",
+                "anchor_digest": "a" * 64, "region_start": "", "region_end": "END",
+            })
+            self.assertFalse(ok)
+            self.assertEqual(self.call(client, "mem_inspect")["head_seq"], 0)
+
+        for kind in (None, "fact", "rule", "procedure", "retract"):
+            kind_flags = () if kind is None else ("--kind", kind)
+            for src_flags in (("--blob-data", "nope"), ("--blob-file", blob_file)):
+                self.cli("claim", "--slot", "k.test", *kind_flags, *src_flags, error="blob")
+        self.cli("claim", "--kind", "blob", "--slot", "k.both", "--blob-data", "a",
+                 "--value", "b", error="value")
+        self.cli("claim", "--slot", "k.reg", "--value", "v", "--workspace-dir", ws,
+                 "--anchor-file", "a.md", "--anchor-digest", "a" * 64,
+                 "--region-start", "", "--region-end", "END", error="region-start")
+        self.assertEqual(fingerprint(self.store), before)
+
+        # Controls: rule and retract value fallback still succeed.
+        rule = self.cli("claim", "--slot", "k.rule", "--kind", "rule", "--value", "do not push")["claim"]
+        self.assertIn("rule", rule["payload"])
+        retract = self.cli("claim", "--slot", "k.rule", "--kind", "retract",
+                           "--value", "obsolete", "--causes", rule["id"])["claim"]
+        self.assertIn("retract", retract["payload"])
+
+        # CLI --kind blob --value "b3:00..." uploads literal UTF-8 as a new blob.
+        lit = "b3:" + "0" * 64
+        uploaded = self.cli("claim", "--kind", "blob", "--slot", "k.lit", "--value", lit)["claim"]
+        bid, = uploaded["blobs"]
+        self.assertEqual(self.cli("deref", bid)["blobs"][0]["text_utf8"], lit)
+
+    def test_exact_4mib_claim_frame_boundary_and_atomic_batch(self):
+        # NEW-P2-5: exact 4 MiB JSON frame at final assigned seq (head=1 and head=9),
+        # with NO +20B padding assumption. Pad `evidence` so id/payload_hash stay valid.
+        limit = 4 * 1024 * 1024
+        seed_st = self.store.parent / "frame-seed"
+        base_obj = self.cli("claim", "--slot", "big.frame", "--value", "ok", store=seed_st)["claim"]
+
+        def build_padded(final_seq, total_bytes):
+            obj = dict(base_obj)
+            obj["seq"] = final_seq
+            obj["evidence"] = ""
+            base_len = len(json.dumps(obj, separators=(",", ":")).encode())
+            obj["evidence"] = "e" * (total_bytes - base_len)
+            encoded = json.dumps(obj, separators=(",", ":")).encode()
+            self.assertEqual(len(encoded), total_bytes)
+            return encoded
+
+        for head_before, final_seq in ((0, 1), (9, 10)):
+            for delta in (-1, 0, 1):
+                with self.subTest(head_before=head_before, delta=delta):
+                    st = self.store.parent / f"frame-{head_before}-{delta}"
+                    st.mkdir(mode=0o700)
+                    for i in range(head_before):
+                        self.cli("claim", "--slot", f"seed.{i}", "--value", "ok", store=st)
+                    encoded = build_padded(final_seq, limit + delta)
+                    jl = self.store.parent / f"in-{head_before}-{delta}.jsonl"
+                    jl.write_bytes(encoded + b"\n")
+                    before = fingerprint(st)
+                    if delta <= 0:
+                        res = self.cli("admin", "import", jl, store=st)
+                        self.assertEqual(res["claims_imported"], 1)
+                        self.assertEqual(self.cli("inspect", store=st)["head_seq"], head_before + 1)
+                    else:
+                        self.cli("admin", "import", jl, store=st, error="4 MiB")
+                        if head_before == 0:
+                            self.assertFalse((st / "norma.blobs").exists())
+                            log_path = st / "norma.log"
+                            if log_path.exists():
+                                self.assertEqual(log_path.read_bytes(), b"")
+                            self.assertEqual(self.cli("inspect", store=st)["head_seq"], 0)
+                        else:
+                            self.assertEqual(fingerprint(st), before)
+
+        # Multi-claim batch: claim 1 is a valid blob claim, claim 2 exceeds 4 MiB.
+        peer = self.store.parent / "batch-peer"
+        self.cli("claim", "--kind", "blob", "--slot", "b.ok", "--hint", "ok",
+                 "--blob-data", "batch-blob-body", store=peer)
+        batch_jl = self.store.parent / "batch.jsonl"
+        self.cli("admin", "export", "--out", batch_jl, store=peer)
+        lines = batch_jl.read_bytes().splitlines()
+        oversized = build_padded(2, limit + 1)
+        batch_jl.write_bytes(b"\n".join([*lines, oversized]) + b"\n")
+
+        for cmd in ("import", "sync"):
+            with self.subTest(batch_cmd=cmd):
+                dst = self.store.parent / f"batch-dst-{cmd}"
+                self.cli("claim", "--slot", "keep.one", "--value", "v", store=dst)
+                before = fingerprint(dst)
+                self.cli("admin", cmd, batch_jl, store=dst, error="4 MiB")
+                self.assertEqual(fingerprint(dst), before)
+                insp = self.cli("inspect", store=dst)
+                self.assertEqual((insp["head_seq"], insp["total_blobs"]), (1, 0))
+
+    def test_explicit_anchor_digest_enforces_workspace_confinement_trailing_slash(self):
+        # NEW-P2-6
+        ws = self.store.parent / "conf-ws"
+        nested = ws / "nested"
+        nested.mkdir(parents=True)
+        src = nested / "source.md"
+        src.write_text("inside\n")
+        outside = self.store.parent / "other.md"
+        outside.write_text("outside\n")
+        link = ws / "link.md"
+        link.symlink_to(outside)
+        ws_slash = str(ws) + "/"
+        digest = "a" * 64
+
+        before = fingerprint(self.store)
+        for bad, err in (
+            ("../other.md", "not permitted"),
+            (str(outside), "workspace"),
+            ("link.md", "not permitted"),
+        ):
+            with self.subTest(bad=bad):
+                self.cli("claim", "--slot", "anc.bad", "--value", "v",
+                         "--workspace-dir", ws_slash, "--anchor-file", bad,
+                         "--anchor-digest", digest, error=err)
+        self.assertEqual(fingerprint(self.store), before)
+
+        for idx, good in enumerate(("nested/source.md", str(src))):
+            with self.subTest(good=good):
+                saved = self.cli("claim", "--slot", f"anc.ok{idx}", "--value", "v",
+                                 "--workspace-dir", ws_slash, "--anchor-file", good,
+                                 "--anchor-digest", digest)
+                self.assertEqual(saved["claim"]["seq"], idx + 1)
+
+    def test_cross_space_late_grandparent_bridge_warm_vs_cold_parity(self):
+        # NEW-P2-7: G(alpha) -> P(beta) -> C(alpha)
+        peer = self.store.parent / "grand-peer"
+        g = self.cli("claim", "--space", "alpha", "--slot", "zzz.grand",
+                     "--value", "grand", store=peer)["claim"]
+        p = self.cli("claim", "--space", "beta", "--slot", "mid.parent",
+                     "--value", "parent", "--causes", g["id"], store=peer)["claim"]
+        c = self.cli("claim", "--space", "alpha", "--slot", "aaa.child",
+                     "--value", "child", "--causes", p["id"], store=peer)["claim"]
+
+        def import_claims(claims):
+            path = self.store.parent / "grand-part.jsonl"
+            path.write_text("".join(json.dumps(x) + "\n" for x in claims))
+            self.cli("admin", "import", path)
+
+        import_claims([g, c])
+        # Exercise Retract and expired Drifted writes in alpha before late bridge arrival.
+        tmp = self.cli("claim", "--space", "alpha", "--slot", "tmp.ret", "--value", "gone")["claim"]
+        self.cli("claim", "--space", "alpha", "--slot", "tmp.ret", "--kind", "retract",
+                 "--causes", tmp["id"])
+        self.cli("claim", "--space", "alpha", "--slot", "tmp.exp", "--value", "old",
+                 "--lease-seconds", "0")
+
+        with self.mcp(read_only=True) as warm:
+            self.call(warm, "mem_project", space="alpha", query="zzz.grand", verbose=True)
+            import_claims([p])
+            live = self.call(warm, "mem_project", space="alpha", query="zzz.grand", verbose=True)
+            with self.mcp(read_only=True) as cold:
+                fresh = self.call(cold, "mem_project", space="alpha", query="zzz.grand", verbose=True)
+        self.assertTrue(any(h["claim"]["slot"] == "zzz.grand" for h in live["hits"]))
+        self.assertTrue(any(h["claim"]["slot"] == "zzz.grand" for h in fresh["hits"]))
+        for field in ("frontier_hash", "hits", "conflicts", "full_text"):
+            self.assertEqual(live[field], fresh[field], field)
+
+    def test_invalid_blob_slot_and_admin_args_do_not_create_store(self):
+        # NEW-P3-1
+        cases = [
+            (("claim", "--kind", "blob", "--slot", "bad|slot", "--blob-data", "x"), "slot"),
+            (("admin", "export", "--format", "bogus"), "format"),
+            (("admin", "import", str(self.store.parent / "nonexistent.jsonl")), "no such file"),
+            (("admin", "sync", str(self.store.parent / "nonexistent")), "no such file"),
+        ]
+        for idx, (args, err) in enumerate(cases):
+            with self.subTest(args=args):
+                out = self.store.parent / f"no-store-{idx}"
+                proc = subprocess.run(
+                    [BIN, "--data-dir", out, *args, "--json"],
+                    env=self.env, input="", capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse(out.exists(), f"{args} created store dir unexpectedly")
+
+    def test_multi_tip_drifted_set_slot_emits_each_drifted_line(self):
+        # NEW-P3-7
+        for mode in ("withdrawn", "mixed"):
+            with self.subTest(mode=mode):
+                space = f"drift_{mode}"
+                self.cli("claim", "--space", space, "--slot", "set.tok", "--value", "t1",
+                         "--cardinality", "set", "--lease-seconds", "0", "--session", "s1")
+                self.cli("claim", "--space", space, "--slot", "set.tok", "--value", "t2",
+                         "--cardinality", "set", "--lease-seconds", "0", "--session", "s2")
+                head = self.cli("inspect", "--space", space)["head_seq"]
+                if mode == "mixed":
+                    self.cli("claim", "--space", space, "--slot", "set.tok", "--value", "live3",
+                             "--cardinality", "set", "--session", "s3")
+                with self.mcp(read_only=True) as client:
+                    proj = self.call(client, "mem_project", space=space, query="set.tok",
+                                     since_seq=head, verbose=True)
+                delta = proj["delta_since_block"]
+                drifted_lines = [ln for ln in delta.splitlines() if ln.startswith("^ DRIFTED")]
+                self.assertEqual(len(drifted_lines), 2, delta)
+                if mode == "mixed":
+                    self.assertIn("live3", delta + proj["full_text"])
+
+    def test_umask_077_rejects_0755_export_dest_and_keeps_0700_0600_modes(self):
+        # NEW-P3-11
+        st = self.store.parent / "perm-store"
+        dest = self.store.parent / "perm-export"
+        dest.mkdir(mode=0o755)
+        os.chmod(dest, 0o755)
+
+        def set_umask_077():
+            os.umask(0o077)
+
+        proc = subprocess.run(
+            [BIN, "--data-dir", st, "claim", "--slot", SLOT, "--value", "ok", "--json"],
+            env=self.env, input="", capture_output=True, text=True, timeout=10,
+            preexec_fn=set_umask_077,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(st.stat().st_mode & 0o777, 0o700)
+        for p in st.iterdir():
+            if p.is_file():
+                self.assertEqual(p.stat().st_mode & 0o777, 0o600, p.name)
+
+        bad = subprocess.run(
+            [BIN, "--data-dir", st, "admin", "export", "--format", "backup", "--out", dest, "--json"],
+            env=self.env, input="", capture_output=True, text=True, timeout=10,
+            preexec_fn=set_umask_077,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(list(dest.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
