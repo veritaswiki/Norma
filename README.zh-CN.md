@@ -1,76 +1,34 @@
 # Norma
 
-[![CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) [![许可证](https://img.shields.io/github/license/veritaswiki/Norma)](LICENSE) · [English](README.md)
+**AI 智能体的因果记忆引擎。**
 
-**Norma 是给 AI 智能体用的本地记忆引擎，能区分事实更新和证据冲突。** Norma v2 采用纯 **Blood**（`0.0.26`）实现的因果 Merkle-DAG 记忆内核（`State = fold(Log)`），**零 `unsafe`、零 FFI**，由编译器严格强制包级能力边界。它将事实、规则、流程和证据编译成不超出预算的确定性 KV 缓存 `NORM/2` 上下文；默认读取路径无需模型、向量嵌入服务或 API 密钥。
+[![CI](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/veritaswiki/Norma/actions/workflows/ci.yml) [![许可证](https://img.shields.io/github/license/veritaswiki/Norma)](LICENSE) · [官网](https://norma.wiki/?lang=zh) · [English](README.md)
 
-API 端口从 `8080` 改成了 `9090`，随后另一个工具又报出 `7070`。智能体该连哪个端口？
+Norma 是面向 AI 智能体的开源、本地优先记忆引擎。它解决的不只是记住信息，而是让智能体知道**什么仍然有效、什么已经变化，以及依据是什么**。
 
-- 写入 `9090` 时通过 `--causes` 指明它替换的旧记录 ID：下次投影只会返回 `svc:api.port = "9090"`，不会再读到 `8080`。
-- 另一个工具不带因果前驱直接写入 `7070`：DAG 折叠自动识别分叉（`Contested`），输出不含冲突值的 `!CONFLICT ... => ARBITRATION_REQUIRED` 标记，直到包含全部冲突分叉 ID 的合并写入完成仲裁。
+Norma v2 将记忆建模为因果 Merkle-DAG 中的不可变声明（`State = fold(Log)`），把特定作用域内的事实、规则、流程与证据编译为确定性、有严格令牌预算的 `NORM/2` 上下文。默认读取路径无需大模型、向量嵌入服务或 API 密钥。
 
-[命令行示例](#命令行示例) · [接入 MCP](#接入-mcp) · [架构](#架构) · [复现实测结果](#复现实测结果) · [开发计划](docs/development-plan.zh-CN.md)
+<a href="https://norma.wiki/?lang=zh"><img src="site/public/assets/norma-social-v2.png" width="640" alt="Norma 因果记忆引擎：不可变声明、因果状态与确定性上下文。" /></a>
 
-**[源码预览版](docs/source-preview.md)**：请在可信的单用户机器上使用临时目录与合成数据试用。导入数据前请阅读[安全与隐私说明](SECURITY.md)。
+[为什么需要 Norma](#为什么需要-norma) · [架构](#架构) · [使用场景](#使用场景) · [当前进展](#当前进展) · [验证证据](#复现实测结果) · [命令行示例](#命令行示例) · [接入 MCP](#接入-mcp) · [开发计划](ROADMAP.md)
 
-## 最新开发进展 · 2026 年 12 月 29 日
+## 为什么需要 Norma
 
-[v2.1 工程增强提交](https://github.com/veritaswiki/Norma/commit/693dbd9c0e5ddc4beaf8e870fcb9aecb74f297b5) 更新了基于 Blood 的 v2 源码预览（工作区版本 `2.0.0`），并非新的正式发布版本。
+长期运行的智能体不仅面临召回问题：事实会过时、多个来源可能相互矛盾，上下文越长也未必意味着判断越准确。
 
-- **增量索引与投影：** 增量维护索引、差量上下文、历史时间点回放与活跃锚点缓存。
-- **存储与并发：** 分块 v3 快照、并发只读访问、含 Blob 的 CRDT 同步与损坏时拒绝开启。
-- **原生 MCP：** 四个扁平 Schema 工具完成声明、投影、溯源和检查，默认读取路径保持本地化且无需模型。
-
-**发布状态：** 目前仅为源码预览。下方 21/21 本地门禁与 720 次模拟崩溃恢复校验为项目报告结果；[干净环境 GitHub Actions](https://github.com/veritaswiki/Norma/actions/runs/52507852019) 在锁定依赖校验阶段停止，尚未执行后续测试，未独立复现这些结果。历史 Rust 基准和已发布的 v0.4.4 二进制包不代表 v2。请使用新建临时库；旧版存储格式不能直接迁移。
-
-### 已发布的二进制预览版（v0.4.4）
-
-**[Linux x86-64 预览版 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)
-
-在 Bash 中运行（需 Python 3.9+、glibc 2.39+、libgcc_s、curl 与 sha256sum），在临时目录中校验并试跑已发布的 `0.4.4` 预览包：
-
-```bash
-(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")
-```
-
-**[macOS 苹果芯片版](docs/linux-preview.md#macos)** · `norma-0.4.4-darwin-arm64.pyz` SHA-256 `4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d`。
-
-**[Linux 原生 MCP 包](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · 支持原生扩展包的客户端可安装 `.mcpb`。
-
-## 命令行示例（Norma v2.0.0 源码构建）
-
-需要 Git、Blood `0.0.26`、Clang 16+、Bash 和 `jq`。
-
-```bash
-git clone https://github.com/veritaswiki/Norma.git
-cd Norma
-blood build --release norma_cli.main -o target/release/norma
-```
-
-写入初始观测、执行因果替换，再模拟一个未读取更新的独立分叉写入：
-
-```bash
-DATA_DIR=$(mktemp -d)
-norma() { ./target/release/norma --data-dir "$DATA_DIR" "$@"; }
-
-old=$(norma claim --space default --slot svc:api.port --value 8080 --trust verified --evidence demo:8080 --json | jq -er .claim.id)
-norma claim --space default --slot svc:api.port --value 9090 --trust verified --evidence demo:9090 --causes "$old" --json | jq .superseded_ids
-norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
-
-# 未声明因果前驱的并发写入 -> Contested 冲突分叉
-norma claim --space default --slot svc:api.port --value 7070 --trust verified --evidence demo:7070 --json | jq .conflict_id
-norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
-```
-
-其他原生 v2 命令：`norma deref <id> --provenance --json`、`norma inspect --doctor --json`、`norma project --since-seq <seq>`（因果增量投影）、`norma project --as-of-ms <ms|ISO>`（历史时间点回放）、`norma admin sync <dir-or.jsonl>`（含 Blob 的多智能体 CRDT 收敛）、`norma admin compact`、`norma admin export --format jsonl|backup|markdown --out <path>`，以及 `./scripts/package-linux.sh`（确定性 Linux `.pyz` 与 `.mcpb` 打包）。
-
-## 接入 MCP
-
-在本地 stdio MCP 客户端中将命令指向 `target/release/norma`，参数设为 `["--data-dir", "/abs/path/to/store", "mcp"]`（支持 `lazy_lock` 多客户端共存、`--read-only` / `chmod 0500` 只读库以及 `--workspace-dir` 锚点边界限制）。Norma v2 仅暴露 **4 个带字段说明与枚举的扁平 Schema 原生工具**：`mem_claim`、`mem_project`、`mem_deref`、`mem_inspect`。详见[可运行 Python 示例](docs/mcp.md)。
+| 核心问题 | Norma 的解决方式 |
+| --- | --- |
+| **事实过期** | 通过显式因果替换和撤回，将当前有效状态与历史记录分离。 |
+| **证据冲突** | 独立竞争声明保留为冲突状态，输出不含冲突值的仲裁标记，不静默选择其一。 |
+| **上下文成本与可追溯性** | 确定性作用域投影、前缀缓存、增量读取和有界按需溯源，在严格令牌预算内提供上下文。 |
 
 ## 架构
 
-Norma v2 收敛为 **5 个 Blood 包**，能力边界由编译器强制校验（`0` `unsafe`、`0` FFI）：
+`不可变声明 → 因果折叠 → 作用域召回与投影 → NORM/2 上下文`
+
+日志保留声明及其因果关系，折叠计算当前有效状态和冲突。投影器为智能体筛选相关状态与证据，而不是把全部历史塞入上下文；也支持历史时间点回放。
+
+Norma v2 采用 **Blood 0.0.26** 实现，共 **5 个包**，能力边界由编译器强制校验（`0` `unsafe`、`0` FFI）：
 
 | 包 | 编译器能力 `caps` | 职责 |
 | --- | --- | --- |
@@ -79,6 +37,26 @@ Norma v2 收敛为 **5 个 Blood 包**，能力边界由编译器强制校验（
 | `packages/norma_mcp` | `[.Fs, .Clock, .Stdio]` | 有界 256 KiB NDJSON stdio 循环（防 `SIGPIPE`）、进出口防火墙、紧凑结构化线协议编码（最高 16K 令牌始终合法 JSON）与 4 个扁平 Schema MCP 工具。 |
 | `packages/norma_cli` | `[.Fs, .Clock, .Env, .Stdio]` | 5 个正交子命令（`claim`、`project`、`deref`、`inspect`、`admin`）+ `mcp`，全部只读路径由 `ReadOnlyFs` 封装并支持子命令级 `--help`。 |
 | `packages/norma_eval` | `[.Fs, .Clock, .Env, .Stdio, .Process]` | 真值衰减与 CRDT 基准、G01–G21 对抗与效能门禁、`std.Tape` 属性测试、`SimFs` `sim_fs_cut_sweep()` 断电崩溃扫描。 |
+
+## 使用场景
+
+- **长期运行的编程智能体：** 跨会话记录仓库事实、决策与流程的变化，并查看记忆依据。
+- **本地多智能体协作：** 同步独立更新的声明日志与 Blob，保留未解决冲突并显式仲裁。
+- **记忆系统研究与评估：** 复现不依赖模型的真值衰减、检索、收敛及模拟崩溃恢复验证。
+
+**[源码预览版](docs/source-preview.md)**：面向可信单用户机器上的本地 CLI 与 stdio MCP。请使用临时库和合成数据；不支持远程 HTTP/SSE、多租户托管或应用层磁盘加密。参阅[安全与隐私说明](SECURITY.md)和[产品定义](docs/PRODUCT.md)。
+
+## 当前进展
+
+### 最新开发进展 · 2026 年 12 月 29 日
+
+[v2.1 工程增强提交](https://github.com/veritaswiki/Norma/commit/693dbd9c0e5ddc4beaf8e870fcb9aecb74f297b5) 更新了基于 Blood 的 v2 源码预览（工作区版本 `2.0.0`），并非新的正式发布版本。
+
+- **增量索引与投影：** 增量维护索引、差量上下文、历史时间点回放与活跃锚点缓存。
+- **存储与并发：** 分块 v3 快照、并发只读访问、含 Blob 的 CRDT 同步与损坏时拒绝开启。
+- **原生 MCP：** 四个扁平 Schema 工具完成声明、投影、溯源和检查，默认读取路径保持本地化且无需模型。
+
+**发布状态：** 目前仅为源码预览。下方 21/21 本地门禁与 720 次模拟崩溃恢复校验为项目报告结果；[干净环境 GitHub Actions](https://github.com/veritaswiki/Norma/actions/runs/52507852019) 在锁定依赖校验阶段停止，尚未执行后续测试，未独立复现这些结果。历史 Rust 基准和已发布的 v0.4.4 二进制包不代表 v2。请使用新建临时库；旧版存储格式不能直接迁移。
 
 ## 复现实测结果
 
@@ -118,6 +96,55 @@ blood build --release norma_eval.main -o target/release/norma-eval
 | `LegalBench-RAG` | 776 | `recall@5` | **32.93%** | 17.15% | **+15.78 pp** |
 | `LongMemEval-S` | 500 | 开放问答 | **72.00%**（360/500） | 59.40% | **+12.60 pp** |
 | `PersonaMem 32k` | 589 | 单选题 | **64.86%**（382/589） | 68.93% | **-4.07 pp** |
+
+## 命令行示例
+
+**Norma v2.0.0 源码构建。**
+
+需要 Git、Blood `0.0.26`、Clang 16+、Bash 和 `jq`。
+
+```bash
+git clone https://github.com/veritaswiki/Norma.git
+cd Norma
+blood build --release norma_cli.main -o target/release/norma
+```
+
+以下仅用 API 端口变化演示因果替换与冲突仲裁，不代表 Norma 的全部应用范围。
+
+写入初始观测、执行因果替换，再模拟一个未读取更新的独立分叉写入：
+
+```bash
+DATA_DIR=$(mktemp -d)
+norma() { ./target/release/norma --data-dir "$DATA_DIR" "$@"; }
+
+old=$(norma claim --space default --slot svc:api.port --value 8080 --trust verified --evidence demo:8080 --json | jq -er .claim.id)
+norma claim --space default --slot svc:api.port --value 9090 --trust verified --evidence demo:9090 --causes "$old" --json | jq .superseded_ids
+norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
+
+# 未声明因果前驱的并发写入 -> Contested 冲突分叉
+norma claim --space default --slot svc:api.port --value 7070 --trust verified --evidence demo:7070 --json | jq .conflict_id
+norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
+```
+
+其他原生 v2 命令：`norma deref <id> --provenance --json`、`norma inspect --doctor --json`、`norma project --since-seq <seq>`（因果增量投影）、`norma project --as-of-ms <ms|ISO>`（历史时间点回放）、`norma admin sync <dir-or.jsonl>`（含 Blob 的多智能体 CRDT 收敛）、`norma admin compact`、`norma admin export --format jsonl|backup|markdown --out <path>`，以及 `./scripts/package-linux.sh`（确定性 Linux `.pyz` 与 `.mcpb` 打包）。
+
+## 接入 MCP
+
+在本地 stdio MCP 客户端中将命令指向 `target/release/norma`，参数设为 `["--data-dir", "/abs/path/to/store", "mcp"]`（支持 `lazy_lock` 多客户端共存、`--read-only` / `chmod 0500` 只读库以及 `--workspace-dir` 锚点边界限制）。Norma v2 仅暴露 **4 个带字段说明与枚举的扁平 Schema 原生工具**：`mem_claim`、`mem_project`、`mem_deref`、`mem_inspect`。详见[可运行 Python 示例](docs/mcp.md)。
+
+## 已发布的二进制预览版（v0.4.4）
+
+**[Linux x86-64 预览版 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)
+
+在 Bash 中运行（需 Python 3.9+、glibc 2.39+、libgcc_s、curl 与 sha256sum），在临时目录中校验并试跑已发布的 `0.4.4` 预览包：
+
+```bash
+(set -eu; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; f=norma-0.4.4-linux-x86_64.pyz; curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/veritaswiki/Norma/releases/download/v0.4.4/$f" -o "$f"; echo "86fafc06ccb3762d814fc2a9cb39d973583966969765a8764ffff52f333e33d7  $f" | sha256sum -c -; python3 "$f")
+```
+
+**[macOS 苹果芯片版](docs/linux-preview.md#macos)** · `norma-0.4.4-darwin-arm64.pyz` SHA-256 `4b24540e8e3cb5dca5073f7e5c3401c58a3de49a155f2e1c1bb916aad7149c1d`。
+
+**[Linux 原生 MCP 包](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · 支持原生扩展包的客户端可安装 `.mcpb`。
 
 ## 会员身份
 
