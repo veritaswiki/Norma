@@ -23,12 +23,13 @@ priv const SNAP_V3_HDR_LEN: u64 = 64u64
 priv const SNAP_V3_CHUNK_HDR: u64 = 40u64
 priv const SNAP_V3_TRAILER: u64 = 32u64
 priv const SNAP_V3_FLUSH_BYTES: u64 = 2_097_152u64
+priv const SNAP_V3_REENCODE_CHECK_MIN: u64 = 5_500_000u64
 priv const BLOB_HDR_LEN: u64 = 20u64
 
 @derive(std.Json)
 priv struct SnapBody { pub claims: Vec<norma_core.Claim> }
-priv struct LoadedSnap { pub head_seq: u64, pub root_hash: [u8; 32], pub claims: Vec<norma_core.Claim>, pub snap_bytes: u64 }
-priv struct LogReplay { pub claims: Vec<norma_core.Claim>, pub head_seq: u64, pub chain_hash: [u8; 32], pub valid_end: u64, pub had_torn_tail: bool, pub had_stale_prefix: bool }
+priv struct LoadedSnap { pub head_seq: u64, pub root_hash: [u8; 32], pub claims: Vec<norma_core.Claim>, pub snap_bytes: u64, pub has_unsnappable_claim: bool }
+priv struct LogReplay { pub claims: Vec<norma_core.Claim>, pub head_seq: u64, pub chain_hash: [u8; 32], pub valid_end: u64, pub had_torn_tail: bool, pub had_stale_prefix: bool, pub has_unsnappable_claim: bool }
 @derive(Copy, Eq)
 priv struct BlobLoc { pub offset: u64, pub meta_len: u32, pub zstd_len: u32, pub raw_len: u32, pub crc32c: u32 }
 priv struct BlobCatalog { pub metas: Map<str, norma_core.BlobMeta>, pub locs: Map<str, BlobLoc>, pub file_len: u64, pub had_torn_tail: bool }
@@ -229,6 +230,51 @@ priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
     try { let st = std.sys.Fs.stat(path)?; if st.kind == .File { st.len } else { 0u64 } } catch { std.sys.IoError { .. } => 0u64 }
 }
 
+priv fn opt_str_len(v: Option<str>) -> u64 { match v { .Some(s) => s.len(), .None => 0u64 } }
+
+priv fn claim_exceeds_snap_v3_chunk(claim: norma_core.Claim) -> bool {
+    std.bytes.of_str(std.json.encode(claim)).len() + 1u64 > MAX_SNAP_CHUNK_BYTES
+}
+
+priv fn claim_maybe_exceeds_snap_v3_chunk(c: norma_core.Claim) -> bool {
+    let raw_str_bytes = c.id.len() + c.space.len() + c.slot.len() + c.payload_hash.len() + c.session.len() + c.evidence.len()
+        + opt_str_len(c.scope.workspace) + opt_str_len(c.scope.repo) + opt_str_len(c.scope.task) + opt_str_len(c.scope.session)
+    let extra_items: u64 = 0u64
+    match c.payload {
+        .Fact { value, .. } => raw_str_bytes += value.len()
+        .Rule { rule, redirect, .. } => raw_str_bytes += rule.len() + opt_str_len(redirect)
+        .Procedure { triggers, steps, expect } => {
+            for t in triggers { raw_str_bytes += t.len() }
+            for st in steps { raw_str_bytes += st.len() }
+            raw_str_bytes += expect.len()
+            extra_items += triggers.len() + steps.len()
+        }
+        .Blob { blob_id, hint } => raw_str_bytes += blob_id.len() + hint.len()
+        .Retract { reason } => raw_str_bytes += reason.len()
+    }
+    for cid in c.causes { raw_str_bytes += cid.len() }
+    for bid in c.blobs { raw_str_bytes += bid.len() }
+    for a in c.anchors {
+        match a {
+            .FileDigest { path, blake3_hex } => raw_str_bytes += path.len() + blake3_hex.len()
+            .RegionDigest { path, start_marker, end_marker, blake3_hex } => {
+                raw_str_bytes += path.len() + start_marker.len() + end_marker.len() + blake3_hex.len()
+            }
+            .LeaseUntilMs { .. } => ()
+        }
+    }
+    if raw_str_bytes >= MAX_SNAP_CHUNK_BYTES
+        || c.causes.len() >= MAX_SNAP_CHUNK_BYTES
+        || c.blobs.len() >= MAX_SNAP_CHUNK_BYTES
+        || extra_items >= MAX_SNAP_CHUNK_BYTES
+        || c.anchors.len() >= MAX_SNAP_CHUNK_BYTES
+    {
+        return true
+    }
+    let extra_overhead = (c.causes.len() + c.blobs.len() + extra_items) * 4u64 + c.anchors.len() * 200u64
+    1024u64 + raw_str_bytes * 6u64 + extra_overhead >= MAX_SNAP_CHUNK_BYTES
+}
+
 priv fn load_snap_v2(s: [u8]) -> LoadedSnap fails { StoreError } {
     if s.len() < SNAP_HDR_LEN { fail StoreError.RebuildRequired { reason: "truncated snapshot header" } }
     let head_seq = std.bytes.load_u64_le(s, 8u64); let root_hash = read_hash32(s, 16u64)
@@ -240,7 +286,16 @@ priv fn load_snap_v2(s: [u8]) -> LoadedSnap fails { StoreError } {
     let decomp = try { std.compress.zstd.decompress(zbytes, raw_len.to_u64() + 1u64)? } catch { _ => fail StoreError.RebuildRequired { reason: "corrupt zstd snapshot" } }
     if decomp.len() != raw_len.to_u64() { fail StoreError.RebuildRequired { reason: "snapshot uncompressed length mismatch" } }
     let body = try { std.json.decode_bytes<SnapBody>(decomp.view_of())? } catch { std.json.Bad { .. } => fail StoreError.RebuildRequired { reason: "corrupt snapshot payload" } }
-    LoadedSnap { head_seq: head_seq, root_hash: root_hash, claims: move body.claims, snap_bytes: s.len() }
+    let has_unsnappable = false
+    if raw_len.to_u64() >= SNAP_V3_REENCODE_CHECK_MIN {
+        for c in body.claims {
+            if claim_maybe_exceeds_snap_v3_chunk(c) && claim_exceeds_snap_v3_chunk(c) {
+                has_unsnappable = true
+                break
+            }
+        }
+    }
+    LoadedSnap { head_seq: head_seq, root_hash: root_hash, claims: move body.claims, snap_bytes: s.len(), has_unsnappable_claim: has_unsnappable }
 }
 
 priv fn load_snap_v3(s: [u8]) -> LoadedSnap fails { StoreError } {
@@ -264,6 +319,7 @@ priv fn load_snap_v3(s: [u8]) -> LoadedSnap fails { StoreError } {
     if !hash_eq(file_h.finish(), read_hash32(s, body_end)) { fail StoreError.RebuildRequired { reason: "snapshot trailer checksum mismatch" } }
     let init_cap = if total_claims > 65_536u64 { 65_536u64 } else { total_claims }
     let claims: Vec<norma_core.Claim> = Vec.with_capacity(init_cap)
+    let has_unsnappable = false
     let scratch = std.compress.zstd.DecompressScratch.new(); let decomp: Vec<u8> = Vec.new(); let dpos = SNAP_V3_HDR_LEN
     for _ci in 0u32..chunk_count {
         let rlen = std.bytes.load_u32_le(s, dpos); let zlen = std.bytes.load_u32_le(s, dpos + 4u64)
@@ -274,19 +330,25 @@ priv fn load_snap_v3(s: [u8]) -> LoadedSnap fails { StoreError } {
         let dv = decomp.view_of(); let lp: u64 = 0u64
         while lp < dv.len() {
             let ls = lp; while lp < dv.len() && dv[lp] != '\n' { lp += 1u64 }
-            if lp > ls { claims.push(try { std.json.decode_bytes<norma_core.Claim>(dv[ls..lp])? } catch { std.json.Bad { .. } => fail StoreError.RebuildRequired { reason: "corrupt v3 claim json" } }) }
+            if lp > ls {
+                let claim = try { std.json.decode_bytes<norma_core.Claim>(dv[ls..lp])? } catch { std.json.Bad { .. } => fail StoreError.RebuildRequired { reason: "corrupt v3 claim json" } }
+                if !has_unsnappable && (lp - ls) >= SNAP_V3_REENCODE_CHECK_MIN && claim_exceeds_snap_v3_chunk(claim) {
+                    has_unsnappable = true
+                }
+                claims.push(move claim)
+            }
             if lp < dv.len() && dv[lp] == '\n' { lp += 1u64 }
         }
         dpos = zend
     }
     if claims.len() != total_claims { fail StoreError.RebuildRequired { reason: "snapshot claim count mismatch" } }
-    LoadedSnap { head_seq: head_seq, root_hash: root_hash, claims: move claims, snap_bytes: s.len() }
+    LoadedSnap { head_seq: head_seq, root_hash: root_hash, claims: move claims, snap_bytes: s.len(), has_unsnappable_claim: has_unsnappable }
 }
 
 priv fn load_snap(data_dir: str) -> LoadedSnap needs { std.sys.Fs } fails { StoreError } {
     let snap_path = std.path.join(data_dir, "norma.snap")
     if !(try { std.sys.Fs.exists(snap_path)? } catch { e => fail io_err(e, "exists-snap") }) {
-        return LoadedSnap { head_seq: 0u64, root_hash: zero_hash(), claims: [], snap_bytes: 0u64 }
+        return LoadedSnap { head_seq: 0u64, root_hash: zero_hash(), claims: [], snap_bytes: 0u64, has_unsnappable_claim: false }
     }
     let raw = try { std.sys.Fs.read(snap_path)? } catch { e => fail io_err(e, "read-snap") }
     if raw.is_empty() { fail StoreError.RebuildRequired { reason: "empty snapshot file" } }
@@ -398,7 +460,7 @@ priv fn has_valid_blob_frame_after(s: [u8], from: u64) -> bool {
 }
 
 priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogReplay fails { StoreError } {
-    if raw.len() == 0u64 { return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: false } }
+    if raw.len() == 0u64 { return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: false, has_unsnappable_claim: false } }
     if raw.len() >= 4u64 && !magic_eq4(raw, 0u64, LOG_MAGIC) && !is_all_zero(raw[0..raw.len()]) { fail StoreError.RebuildRequired { reason: "invalid log magic" } }
     if raw.len() >= 8u64 && magic_eq4(raw, 0u64, LOG_MAGIC) { let v0 = std.bytes.load_u32_le(raw, 4u64); if v0 != STORE_FORMAT_VER && v0 != 0u32 { fail StoreError.RebuildRequired { reason: "unsupported log version" } } }
     if base_seq > 0u64 && raw.len() >= LOG_HDR_LEN && magic_eq4(raw, 0u64, LOG_MAGIC) {
@@ -422,10 +484,10 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
                 }
                 p = fend
             }
-            return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: true }
+            return LogReplay { claims: [], head_seq: base_seq, chain_hash: base_hash, valid_end: 0u64, had_torn_tail: false, had_stale_prefix: true, has_unsnappable_claim: false }
         }
     }
-    let out: Vec<norma_core.Claim> = []; let pos: u64 = 0u64; let valid_end: u64 = 0u64; let cur_seq = base_seq; let cur_hash = base_hash; let torn = false
+    let out: Vec<norma_core.Claim> = []; let pos: u64 = 0u64; let valid_end: u64 = 0u64; let cur_seq = base_seq; let cur_hash = base_hash; let torn = false; let has_unsnappable = false
     while pos < raw.len() {
         // Under power loss with out-of-order 512B sector persistence (verified by
         // SimDisk/SimFs, e.g., frame 2 appended at pos=482..960 where sector 1 at
@@ -457,9 +519,12 @@ priv fn replay_log_bytes(raw: [u8], base_seq: u64, base_hash: [u8; 32]) -> LogRe
         if !hash_eq(prev_h, cur_hash) { fail StoreError.RebuildRequired { reason: "log prev_hash chain mismatch" } }
         if seq != cur_seq + 1u64 { fail StoreError.RebuildRequired { reason: "log sequence mismatch" } }
         let claim = try { std.json.decode_bytes<norma_core.Claim>(payload)? } catch { std.json.Bad { .. } => fail StoreError.RebuildRequired { reason: "corrupt log claim json" } }
+        if !has_unsnappable && plen.to_u64() >= SNAP_V3_REENCODE_CHECK_MIN && claim_exceeds_snap_v3_chunk(claim) {
+            has_unsnappable = true
+        }
         out.push(move claim); cur_seq = seq; cur_hash = frame_h; valid_end = fend; pos = fend
     }
-    LogReplay { claims: move out, head_seq: cur_seq, chain_hash: cur_hash, valid_end: valid_end, had_torn_tail: torn, had_stale_prefix: false }
+    LogReplay { claims: move out, head_seq: cur_seq, chain_hash: cur_hash, valid_end: valid_end, had_torn_tail: torn, had_stale_prefix: false, has_unsnappable_claim: has_unsnappable }
 }
 
 priv fn load_blobs_catalog(data_dir: str) -> BlobCatalog needs { std.sys.Fs } fails { StoreError } {

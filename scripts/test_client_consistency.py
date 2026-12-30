@@ -1413,6 +1413,34 @@ class ClientConsistency(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertEqual(list(dest.iterdir()), [])
 
+    def test_normal_auto_checkpoint_and_compact_orphan_cleanup(self):
+        # Cross 2 MiB WAL using synthetic evidence to trigger normal auto-checkpoint.
+        snap = self.store / "norma.snap"
+        log = self.store / "norma.log"
+        ev = "e" * 60_000
+        triggered = False
+        for i in range(45):
+            self.cli("claim", "--slot", f"ckpt.s{i}", "--value", f"v{i}", "--evidence", ev)
+            if snap.exists() and log.stat().st_size == 0:
+                triggered = True
+                break
+        self.assertTrue(triggered, "expected auto-checkpoint to create norma.snap and truncate norma.log")
+
+        # Add an orphan temp file; dry-run must leave it untouched, real compact cleans it up.
+        orphan_tmp = self.store / ".norma.snap.blood-tmp-cli"
+        orphan_tmp.write_bytes(b"orphan-tmp")
+        before_snap = snap.read_bytes()
+        head_before = self.cli("inspect")["head_seq"]
+        self.cli("admin", "compact", "--dry-run")
+        self.assertTrue(orphan_tmp.exists())
+        self.assertEqual(snap.read_bytes(), before_snap)
+
+        self.cli("admin", "compact")
+        self.assertFalse(orphan_tmp.exists())
+        self.assertTrue(snap.exists())
+        self.assertEqual(log.stat().st_size, 0)
+        self.assertEqual(self.cli("inspect")["head_seq"], head_before)
+
 
 if __name__ == "__main__":
     unittest.main()

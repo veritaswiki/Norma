@@ -23,7 +23,7 @@ priv struct StoreCache {
 pub linear struct Store {
     priv data_dir: str, priv cfg: StoreConfig, priv lock_fd: Option<std.os.Fd>, priv log_fd: Option<std.os.Fd>,
     priv log_size: u64, priv snap_size: u64, priv chain_hash: [u8; 32], priv head: u64,
-    priv disk_sig: DiskSig, priv reload_gen: u64, priv history_gen: u64, priv had_torn_tail: bool, priv recovery_required: bool,
+    priv disk_sig: DiskSig, priv reload_gen: u64, priv history_gen: u64, priv had_torn_tail: bool, priv recovery_required: bool, priv has_unsnappable_claim: bool,
     priv claims: Vec<norma_core.Claim>, priv missing_parents: Set<str>,
     priv claim_id_first: Map<u64, u64>, priv claim_id_dups: Map<u64, Vec<u64>>,
     priv short_id_first: Map<u32, u64>, priv short_id_dups: Map<u32, Vec<u64>>,
@@ -89,13 +89,13 @@ priv fn build_claim_indices(claims: [norma_core.Claim]) -> ClaimIndices {
 
 priv fn open_finish(
     data_dir: str, cfg: StoreConfig, move lock_fd: Option<std.os.Fd>, move log_fd: Option<std.os.Fd>,
-    log_size: u64, snap_size: u64, head: u64, chain_hash: [u8; 32], move disk_sig: DiskSig, had_torn: bool,
+    log_size: u64, snap_size: u64, head: u64, chain_hash: [u8; 32], move disk_sig: DiskSig, had_torn: bool, has_unsnappable: bool,
     move claims: Vec<norma_core.Claim>, move blobs: BlobCatalog,
 ) -> Store {
     let ci = build_claim_indices(claims.view_of())
     Store {
         data_dir: data_dir.clone(), cfg: cfg, lock_fd: move lock_fd, log_fd: move log_fd,
-        log_size: log_size, snap_size: snap_size, chain_hash: chain_hash, head: head, disk_sig: move disk_sig, reload_gen: 0u64, history_gen: 0u64, had_torn_tail: had_torn, recovery_required: false,
+        log_size: log_size, snap_size: snap_size, chain_hash: chain_hash, head: head, disk_sig: move disk_sig, reload_gen: 0u64, history_gen: 0u64, had_torn_tail: had_torn, recovery_required: false, has_unsnappable_claim: has_unsnappable,
         claims: move claims, missing_parents: move ci.missing_parents, claim_id_first: move ci.id_f, claim_id_dups: move ci.id_d, short_id_first: move ci.sh_f, short_id_dups: move ci.sh_d,
         slot_hist_first: move ci.hi_f, slot_hist_rest: move ci.hi_r, space_counts: move ci.sp_c, anchored_slot_rep: move ci.anc_rep, leased_slot_rep: move ci.lease_rep,
         idempotency_idx: Map.new(), blobs: move blobs,
@@ -179,7 +179,8 @@ priv fn open_rw_inner(data_dir: str, cfg: StoreConfig, move lock_fd: std.os.Fd) 
         .Err(e) => { std.sys.Fs.close_quiet(move log_fd); release_file_lock(.Some(move lock_fd)); fail e }
         .Ok(pair) => {
             let (rep, blobs) = move pair; let all = move snap.claims; for c in move rep.claims { all.push(move c) }
-            open_finish(data_dir, cfg, .Some(move lock_fd), .Some(move log_fd), rep.valid_end, snap.snap_bytes, rep.head_seq, rep.chain_hash, move current_disk_sig(data_dir), false, move all, move blobs)
+            let unsnappable = snap.has_unsnappable_claim || rep.has_unsnappable_claim
+            open_finish(data_dir, cfg, .Some(move lock_fd), .Some(move log_fd), rep.valid_end, snap.snap_bytes, rep.head_seq, rep.chain_hash, move current_disk_sig(data_dir), false, unsnappable, move all, move blobs)
         }
     }
 }
@@ -200,8 +201,9 @@ pub fn Store.open(data_dir: str, cfg: StoreConfig) -> Store needs { std.sys.Fs, 
         if !cfg.read_only && cfg.lazy_lock && !(try { std.sys.Fs.exists(data_dir)? } catch { e => fail io_err(e, "exists-dir") }) { ensure_dir_0700(data_dir)? }
         check_dir_security(data_dir)?; let cr = open_ro_consistent(data_dir)?
         let torn = cr.rep.had_torn_tail || cr.rep.had_stale_prefix || cr.blobs.had_torn_tail
+        let unsnappable = cr.snap.has_unsnappable_claim || cr.rep.has_unsnappable_claim
         let all = move cr.snap.claims; for c in move cr.rep.claims { all.push(move c) }
-        return open_finish(data_dir, cfg, .None, .None, cr.rep.valid_end, cr.snap.snap_bytes, cr.rep.head_seq, cr.rep.chain_hash, move cr.sig, torn, move all, move cr.blobs)
+        return open_finish(data_dir, cfg, .None, .None, cr.rep.valid_end, cr.snap.snap_bytes, cr.rep.head_seq, cr.rep.chain_hash, move cr.sig, torn, unsnappable, move all, move cr.blobs)
     }
     let lfd = acquire_exclusive_lock(data_dir)?; open_rw_inner(data_dir, cfg, move lfd)?
 }
@@ -241,6 +243,7 @@ priv fn reload_store_from_consistent(mut s: Store, move cr: ConsistentRead) {
     let continues = is_logical_continuation(s.claims.view_of(), s.head, s.chain_hash, all.view_of(), cr.rep.head_seq, cr.rep.chain_hash)
     let ci = build_claim_indices(all.view_of())
     s.log_size = cr.rep.valid_end; s.snap_size = cr.snap.snap_bytes; s.head = cr.rep.head_seq; s.chain_hash = cr.rep.chain_hash; s.disk_sig = move cr.sig; s.reload_gen += 1u64; s.had_torn_tail = torn
+    s.has_unsnappable_claim = cr.snap.has_unsnappable_claim || cr.rep.has_unsnappable_claim
     s.claims = move all; s.missing_parents = move ci.missing_parents; s.claim_id_first = move ci.id_f; s.claim_id_dups = move ci.id_d; s.short_id_first = move ci.sh_f; s.short_id_dups = move ci.sh_d
     s.slot_hist_first = move ci.hi_f; s.slot_hist_rest = move ci.hi_r; s.space_counts = move ci.sp_c; s.anchored_slot_rep = move ci.anc_rep; s.leased_slot_rep = move ci.lease_rep; s.blobs = move cr.blobs
     if !continues {
@@ -293,6 +296,7 @@ priv fn refresh_from_disk(mut s: Store, locked: bool) needs { std.sys.Fs } fails
                                 s.reload_gen += 1u64
                             }
                             s.log_size += rep.valid_end; s.head = rep.head_seq; s.chain_hash = rep.chain_hash
+                            if rep.has_unsnappable_claim { s.has_unsnappable_claim = true }
                             s.had_torn_tail = s.blobs.had_torn_tail
                             s.disk_sig = move cur
                             return
@@ -340,21 +344,42 @@ priv fn repair_tx_files(s: Store, log_fd: std.os.Fd) needs { std.sys.Fs } fails 
     }
 }
 
+priv fn unsnappable_compact_err() -> StoreError {
+    StoreError.InvalidInput { field: "snapshot", reason: "cannot compact store: legacy claim exceeds 16 MiB v3 snapshot chunk bound" }
+}
+
 priv fn acquire_tx_if_lazy(mut s: Store) -> bool needs { std.sys.Fs } fails { StoreError } {
+    acquire_tx_if_lazy_inner(mut s, false)?
+}
+
+priv fn acquire_tx_if_lazy_for_compact(mut s: Store) -> bool needs { std.sys.Fs } fails { StoreError } {
+    acquire_tx_if_lazy_inner(mut s, true)?
+}
+
+priv fn acquire_tx_if_lazy_inner(mut s: Store, reject_unsnappable: bool) -> bool needs { std.sys.Fs } fails { StoreError } {
     if s.cfg.read_only { fail StoreError.ReadOnlyStore }
     if !s.cfg.lazy_lock || s.lock_fd.is_some() {
         if s.recovery_required {
             refresh_from_disk(mut s, true)?
+            if reject_unsnappable && s.has_unsnappable_claim { fail unsnappable_compact_err() }
             let .Some(fd) = s.log_fd else { fail StoreError.ReadOnlyStore }
             repair_tx_files(s, fd)?
             s.had_torn_tail = false; s.blobs.had_torn_tail = false; s.recovery_required = false
             s.disk_sig = current_disk_sig(s.data_dir)
+        } else if reject_unsnappable && s.has_unsnappable_claim {
+            fail unsnappable_compact_err()
         }
         return false
     }
+    if reject_unsnappable {
+        refresh_from_disk(mut s, false)?
+        if s.has_unsnappable_claim { fail unsnappable_compact_err() }
+    }
     let lfd = acquire_exclusive_lock(s.data_dir)?
     let prep: Result<std.os.Fd, StoreError> = try {
-        sweep_orphan_tmps(s.data_dir); refresh_from_disk(mut s, true)?
+        refresh_from_disk(mut s, true)?
+        if reject_unsnappable && s.has_unsnappable_claim { fail unsnappable_compact_err() }
+        sweep_orphan_tmps(s.data_dir)
         let log_path = std.path.join(s.data_dir, "norma.log")
         let log_ex = try { std.sys.Fs.exists(log_path)? } catch { e => fail io_err(e, "log-exists") }
         let log_fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_path), .ReadWriteCreateNoFollow, 0o600u32)? } catch { e => fail io_err(e, "log-open") }
@@ -369,7 +394,11 @@ priv fn acquire_tx_if_lazy(mut s: Store) -> bool needs { std.sys.Fs } fails { St
             match std.mem.replace(mut s.log_fd, .Some(move log_fd)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => () }
             true
         }
-        .Err(e) => { s.recovery_required = true; release_file_lock(.Some(move lfd)); fail e }
+        .Err(e) => {
+            if !(e is .InvalidInput { .. }) { s.recovery_required = true }
+            release_file_lock(.Some(move lfd))
+            fail e
+        }
     }
 }
 
@@ -659,7 +688,7 @@ priv fn finish_batch<T>(mut s: Store, before: u64, label: str, move result: Resu
 
 priv fn checkpoint_if_needed(mut s: Store, force: bool) needs { std.sys.Fs } fails { StoreError } {
     let thresh = if s.snap_size / 4u64 > WAL_CHECKPOINT_BYTES { s.snap_size / 4u64 } else { WAL_CHECKPOINT_BYTES }
-    if !force && (s.cfg.durability == .Bulk || s.log_size <= thresh) { return }
+    if !force && (s.cfg.durability == .Bulk || s.log_size <= thresh || s.has_unsnappable_claim) { return }
     s.snap_size = save_snap(s.data_dir, s.head, s.chain_hash, s.claims.view_of())?
     if s.log_fd is .Some(fd) {
         try { std.sys.Fs.truncate(fd, 0u64)? } catch { e => fail io_err(e, "checkpoint-truncate") }

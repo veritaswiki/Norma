@@ -217,7 +217,7 @@ priv fn cmd_admin(args: [str], mut g: GlobalOpts)
                 store.compact(true)?
             }
         } else {
-            let store = norma_store.Store.open(data_dir, norma_store.StoreConfig {})?; defer norma_store.Store.close(move store)
+            let store = norma_store.Store.open(data_dir, norma_store.StoreConfig { lazy_lock: true })?; defer norma_store.Store.close(move store)
             store.compact(false)?
         }
         emit_out(g.json, rep, "compact dry_run=${rep.dry_run} before=${rep.before_bytes} after=${rep.after_bytes} swept_blobs=${rep.swept_blobs} claims=${rep.total_claims}")?

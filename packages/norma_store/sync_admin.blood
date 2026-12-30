@@ -95,15 +95,21 @@ pub fn Store.doctor(s: Store) -> DoctorReport needs { std.sys.Fs, std.sys.Clock 
 
 pub fn Store.compact(mut s: Store, dry_run: bool) -> CompactReport needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let _ = std.time.wall_ns(); if !dry_run && s.cfg.read_only { fail StoreError.ReadOnlyStore }
-    // Refresh first so compaction cannot sweep a blob referenced by a peer's new claim.
-    let acq = if dry_run { false } else { acquire_tx_if_lazy(mut s)? }
-    let before = file_size_or_zero(std.path.join(s.data_dir, "norma.log")) + file_size_or_zero(std.path.join(s.data_dir, "norma.snap")) + file_size_or_zero(std.path.join(s.data_dir, "norma.blobs"))
-    let keep: Set<str> = Set.new(); for c in s.claims { if c.payload is .Blob { blob_id, .. } { let _ = keep.insert(blob_id.clone()) }; for b in c.blobs { let _ = keep.insert(b.clone()) } }
     if dry_run {
+        refresh_from_disk(mut s, s.lock_fd.is_some())?
+        if s.has_unsnappable_claim { fail unsnappable_compact_err() }
+        let before = file_size_or_zero(std.path.join(s.data_dir, "norma.log")) + file_size_or_zero(std.path.join(s.data_dir, "norma.snap")) + file_size_or_zero(std.path.join(s.data_dir, "norma.blobs"))
+        let keep: Set<str> = Set.new(); for c in s.claims { if c.payload is .Blob { blob_id, .. } { let _ = keep.insert(blob_id.clone()) }; for b in c.blobs { let _ = keep.insert(b.clone()) } }
         let sw: u64 = 0u64; let kb: u64 = 0u64; s.blobs.locs.for_each { id, loc => if keep.contains_str(id) { kb += BLOB_HDR_LEN + loc.meta_len.to_u64() + loc.zstd_len.to_u64() } else { sw += 1u64 } }
         return CompactReport { dry_run: true, before_bytes: before, after_bytes: encode_snap_v3(s.head, s.chain_hash, s.claims.view_of())?.len() + kb, swept_blobs: sw, total_claims: s.claims.len() }
     }
+    // Refresh first so compaction cannot sweep a blob referenced by a peer's new claim,
+    // and reject unsnappable legacy stores before locking, sweeping, or rewriting.
+    let acq = acquire_tx_if_lazy_for_compact(mut s)?
     let res: Result<CompactReport, StoreError> = try {
+        if s.has_unsnappable_claim { fail unsnappable_compact_err() }
+        let before = file_size_or_zero(std.path.join(s.data_dir, "norma.log")) + file_size_or_zero(std.path.join(s.data_dir, "norma.snap")) + file_size_or_zero(std.path.join(s.data_dir, "norma.blobs"))
+        let keep: Set<str> = Set.new(); for c in s.claims { if c.payload is .Blob { blob_id, .. } { let _ = keep.insert(blob_id.clone()) }; for b in c.blobs { let _ = keep.insert(b.clone()) } }
         sweep_orphan_tmps(s.data_dir); let swept = rewrite_blobs_filtered(s.data_dir, mut s.blobs, keep)?; checkpoint_if_needed(mut s, true)?
         let after = file_size_or_zero(std.path.join(s.data_dir, "norma.log")) + file_size_or_zero(std.path.join(s.data_dir, "norma.snap")) + file_size_or_zero(std.path.join(s.data_dir, "norma.blobs"))
         CompactReport { dry_run: false, before_bytes: before, after_bytes: after, swept_blobs: swept, total_claims: s.claims.len() }

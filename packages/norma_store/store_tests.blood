@@ -3248,3 +3248,267 @@ test "Rework-P1 literal NLOG/BLB1 truncated tails, stale-prefix damage, and open
         assert std.sys.Fs.read(ord_lp)?.view_of() == torn_ord_log.view_of()
     }
 }
+
+priv fn make_exact_legacy_claim(slot: str, seq: u64, target_json_len: u64, ts_ms: i64) -> norma_core.Claim {
+    let base = make_legacy_claim(slot, seq, "", ts_ms)
+    let base_len = std.bytes.of_str(std.json.encode(base)).len()
+    assert target_json_len > base_len
+    let c = make_legacy_claim(slot, seq, std.text.repeat("e", target_json_len - base_len), ts_ms)
+    assert std.bytes.of_str(std.json.encode(c)).len() == target_json_len
+    c
+}
+
+priv fn expect_unsnappable_compact(res: Result<CompactReport, StoreError>) -> bool {
+    match res {
+        .Err(StoreError.InvalidInput { field: "snapshot", .. }) => true
+        _ => false
+    }
+}
+
+priv fn encode_legacy_snap_v2(head_seq: u64, root_hash: [u8; 32], move claims: Vec<norma_core.Claim>) -> Vec<u8> {
+    let body_json = std.json.encode(SnapBody { claims: move claims })
+    let raw = std.bytes.of_str(body_json)
+    let z = std.compress.zstd.compress(raw)
+    let raw_len = raw.len().to_u32()
+    let zlen = z.len().to_u32()
+    let h = compute_snap_hash(head_seq, root_hash, raw_len, zlen, z.view_of())
+    let out = std.bytes.Bytes.with_capacity(SNAP_HDR_LEN + z.len())
+    out.push_bytes(SNAP_MAGIC); out.push_u32_le(STORE_FORMAT_VER); out.push_u64_le(head_seq)
+    out.push_bytes(root_hash); out.push_u32_le(raw_len); out.push_u32_le(zlen); out.push_bytes(h)
+    out.push_bytes(z.view_of()); out.into_vec()
+}
+
+priv fn encode_single_claim_snap_v3_no_nl(head_seq: u64, root_hash: [u8; 32], claim: norma_core.Claim) -> Vec<u8> {
+    let raw = std.bytes.of_str(std.json.encode(claim))
+    let z = std.compress.zstd.compress(raw)
+    let rlen = raw.len().to_u32(); let zlen = z.len().to_u32()
+    let ch = compute_chunk_hash(rlen, zlen, z.view_of())
+    let hdr = std.bytes.Bytes.with_capacity(SNAP_V3_HDR_LEN)
+    hdr.push_bytes(SNAP_MAGIC); hdr.push_u32_le(SNAP_FORMAT_V3); hdr.push_u64_le(head_seq); hdr.push_bytes(root_hash)
+    hdr.push_u64_le(1u64); hdr.push_u32_le(1u32); hdr.push_u32_le(std.hash.crc32c(hdr.view_of()))
+    let fh = std.hash.Blake3.new(); fh.update(b"NSNP3F\x00"); fh.update(hdr.view_of()); fh.update(ch)
+    let out = std.bytes.Bytes.with_capacity(SNAP_V3_HDR_LEN + SNAP_V3_CHUNK_HDR + z.len() + SNAP_V3_TRAILER)
+    out.push_bytes(hdr.view_of())
+    out.push_u32_le(rlen); out.push_u32_le(zlen); out.push_bytes(ch); out.push_bytes(z.view_of())
+    out.push_bytes(fh.finish()); out.into_vec()
+}
+
+test "Ckpt-16M boundary: 16MiB-1 auto-checkpoints; 16MiB and 16MiB+4K defer checkpoint and reject compact cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // (1) 16 MiB - 1 fits in a single v3 chunk with trailing newline and auto-checkpoints cleanly
+        {
+            let dir = "/ckpt-16m-m1"
+            std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+            let c1 = make_exact_legacy_claim("c.fit", 1u64, MAX_SNAP_CHUNK_BYTES - 1u64, 1_000i64)
+            let (f1, _h1) = encode_legacy_log_frame(c1, zero_hash())
+            write_atomic_durable(std.path.join(dir, "norma.log"), f1.view_of(), 0o600u32, .Stable)?
+            let s = Store.open(dir, StoreConfig {})?
+            defer Store.close(move s)
+            let r2 = s.claim(fact_req("c.trigger", "ok"))?
+            assert r2.claim.seq == 2u64
+            assert std.sys.Fs.exists(std.path.join(dir, "norma.snap"))?
+            assert file_size_or_zero(std.path.join(dir, "norma.log")) == 0u64
+            let _ = s.compact(true)?
+            let _ = s.compact(false)?
+            assert s.head_seq() == 2u64
+        }
+
+        // (2) 16 MiB and 16 MiB + 4096 defer auto-checkpoint and reject compact with zero side effects
+        let cases: [(str, u64)] = [
+            ("/ckpt-16m-eq", MAX_SNAP_CHUNK_BYTES),
+            ("/ckpt-16m-p4k", MAX_SNAP_CHUNK_BYTES + 4096u64),
+        ]
+        for (dir, target_len) in cases {
+            std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+            let lp = std.path.join(dir, "norma.log")
+            let bp = std.path.join(dir, "norma.blobs")
+            let sp = std.path.join(dir, "norma.snap")
+            let orphan_tmp = std.path.join(dir, ".norma.snap.blood-tmp-ckpt")
+
+            let c1 = make_exact_legacy_claim("c.big", 1u64, target_len, 1_000i64)
+            let c1_id = c1.id.clone()
+            let (f1, _h1) = encode_legacy_log_frame(c1, zero_hash())
+            write_atomic_durable(lp, f1.view_of(), 0o600u32, .Stable)?
+            // Seed an orphan blob in norma.blobs via a temp store copy so blobs file is valid
+            let bseed = "/ckpt-bseed"
+            {
+                let sb = Store.open(bseed, StoreConfig {})?
+                defer Store.close(move sb)
+                let _ = sb.put_blob(PutBlobRequest { hint: "orphan", data: b"orphan-data".to_vec(), now_ms: .Some(1_000i64) })?
+            }
+            let orphan_blobs = std.sys.Fs.read(std.path.join(bseed, "norma.blobs"))?
+            write_atomic_durable(bp, orphan_blobs.view_of(), 0o600u32, .Stable)?
+            write_atomic_durable(orphan_tmp, b"tmp-keep", 0o600u32, .Stable)?
+
+            let log_size_0 = file_size_or_zero(lp)
+            for ll in [false, true] {
+                let s = Store.open(dir, StoreConfig { lazy_lock: ll })?
+                defer Store.close(move s)
+                let cur_log = std.sys.Fs.read(lp)?
+                let cur_blobs = std.sys.Fs.read(bp)?
+                assert expect_unsnappable_compact(try s.compact(true))
+                if !ll {
+                    // Place orphan tmp right before Store.compact(false) to test Store.compact's own guard
+                    write_atomic_durable(orphan_tmp, b"tmp-keep", 0o600u32, .Stable)?
+                }
+                assert expect_unsnappable_compact(try s.compact(false))
+                assert std.sys.Fs.exists(orphan_tmp)?
+                assert std.sys.Fs.read(lp)?.view_of() == cur_log.view_of()
+                assert std.sys.Fs.read(bp)?.view_of() == cur_blobs.view_of()
+                assert !(std.sys.Fs.exists(sp)?)
+            }
+
+            // Ordinary claim, claim_batch, and merge_claims succeed while auto-checkpoint stays deferred
+            {
+                let s = Store.open(dir, StoreConfig {})?
+                defer Store.close(move s)
+                let r2 = s.claim(fact_req("c.next", "v2"))?
+                let rb = s.claim_batch([fact_req("c.b1", "vb1"), fact_req("c.b2", "vb2")])?
+                let mc = make_legacy_claim("c.merged", 99u64, "m-ev", 2_000i64)
+                let mr = s.merge_claims([mc])?
+                assert r2.claim.seq == 2u64 && rb.len() == 2u64 && mr.merged_added == 1u64
+                assert !(std.sys.Fs.exists(sp)?)
+                assert file_size_or_zero(lp) > log_size_0
+            }
+
+            // Fresh RO and RW reopen preserve the big claim + appended claims
+            for rw in [false, true] {
+                let s = if rw { Store.open(dir, StoreConfig {})? } else { Store.open_ro(dir)? }
+                defer Store.close(move s)
+                assert s.head_seq() == 5u64
+                let all = s.all_claims(.None)
+                assert all.len() == 5u64 && all[0].id == c1_id
+            }
+        }
+    }
+}
+
+test "Ckpt-16M legacy NSNP2 and non-newline NSNP3 snapshots detect unsnappable claim" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // (1) Legacy NSNP2 snapshot with a 16 MiB claim
+        {
+            let dir = "/ckpt-nsnp2"
+            std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+            let c1 = make_exact_legacy_claim("s2.big", 1u64, MAX_SNAP_CHUNK_BYTES, 1_000i64)
+            let snap_bytes = encode_legacy_snap_v2(1u64, zero_hash(), [c1])
+            let sp = std.path.join(dir, "norma.snap")
+            let lp = std.path.join(dir, "norma.log")
+            write_atomic_durable(sp, snap_bytes.view_of(), 0o600u32, .Stable)?
+            let s = Store.open(dir, StoreConfig { lazy_lock: true })?
+            defer Store.close(move s)
+            assert expect_unsnappable_compact(try s.compact(true))
+            assert expect_unsnappable_compact(try s.compact(false))
+            let ev_big = std.text.repeat("w", WAL_CHECKPOINT_BYTES + 4096u64)
+            let r2 = s.claim(ClaimRequest {
+                slot: "s2.after",
+                payload: .Fact { value: "ok", value_type: .Text, cardinality: .Single },
+                evidence: ev_big,
+                now_ms: .Some(2_000i64),
+            })?
+            assert r2.claim.seq == 2u64
+            assert std.sys.Fs.read(sp)?.view_of() == snap_bytes.view_of()
+            assert file_size_or_zero(lp) > WAL_CHECKPOINT_BYTES
+        }
+
+        // (2) Valid NSNP3 snapshot with exact 16 MiB claim JSON and NO trailing newline
+        {
+            let dir = "/ckpt-nsnp3-nonl"
+            std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+            let c1 = make_exact_legacy_claim("s3.big", 1u64, MAX_SNAP_CHUNK_BYTES, 1_000i64)
+            let snap_bytes = encode_single_claim_snap_v3_no_nl(1u64, zero_hash(), c1)
+            let sp = std.path.join(dir, "norma.snap")
+            let lp = std.path.join(dir, "norma.log")
+            write_atomic_durable(sp, snap_bytes.view_of(), 0o600u32, .Stable)?
+            let s = Store.open(dir, StoreConfig { lazy_lock: true })?
+            defer Store.close(move s)
+            assert expect_unsnappable_compact(try s.compact(true))
+            assert expect_unsnappable_compact(try s.compact(false))
+            let ev_big = std.text.repeat("w", WAL_CHECKPOINT_BYTES + 4096u64)
+            let r2 = s.claim(ClaimRequest {
+                slot: "s3.after",
+                payload: .Fact { value: "ok", value_type: .Text, cardinality: .Single },
+                evidence: ev_big,
+                now_ms: .Some(2_000i64),
+            })?
+            assert r2.claim.seq == 2u64
+            assert std.sys.Fs.read(sp)?.view_of() == snap_bytes.view_of()
+            assert file_size_or_zero(lp) > WAL_CHECKPOINT_BYTES
+        }
+    }
+}
+
+test "Ckpt-16M incremental tail refresh, cross-process store replacement, and FaultFs checkpoint error propagation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // (1) Incremental tail refresh sees newly appended 16 MiB legacy frame; store replacement clears flag
+        let dir = "/ckpt-refresh"
+        let clean_dir = "/ckpt-clean-repl"
+        {
+            let sc = Store.open(clean_dir, StoreConfig {})?
+            defer Store.close(move sc)
+            let _ = sc.claim(fact_req("cl.one", "ok"))?
+        }
+        let s = Store.open(dir, StoreConfig { lazy_lock: true })?
+        defer Store.close(move s)
+        let _ = s.claim(fact_req("rf.seed", "ok"))?
+
+        let lp = std.path.join(dir, "norma.log")
+        let sp = std.path.join(dir, "norma.snap")
+        let orphan_tmp = std.path.join(dir, ".norma.snap.blood-tmp-ref")
+        let base_log = std.sys.Fs.read(lp)?
+        let prev_h: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { prev_h[i] = base_log[56u64 + i] }
+        let big = make_exact_legacy_claim("rf.big", 2u64, MAX_SNAP_CHUNK_BYTES, 2_000i64)
+        let (bf, _bh) = encode_legacy_log_frame(big, prev_h)
+        let ext_log = std.bytes.Bytes.with_capacity(base_log.len() + bf.len())
+        ext_log.push_bytes(base_log.view_of()); ext_log.push_bytes(bf.view_of())
+        write_atomic_durable(lp, ext_log.view_of(), 0o600u32, .Stable)?
+        write_atomic_durable(orphan_tmp, b"keep-ref", 0o600u32, .Stable)?
+
+        assert expect_unsnappable_compact(try s.compact(true))
+        assert expect_unsnappable_compact(try s.compact(false))
+        assert std.sys.Fs.exists(orphan_tmp)?
+        assert std.sys.Fs.read(lp)?.view_of() == ext_log.view_of()
+        let r3 = s.claim(fact_req("rf.after", "ok"))?
+        assert r3.claim.seq == 3u64 && !(std.sys.Fs.exists(sp)?)
+
+        // Replace store files with clean small store (new inode): compact(false) clears flag, sweeps tmp, truncates log
+        let clean_log = std.sys.Fs.read(std.path.join(clean_dir, "norma.log"))?
+        write_atomic_durable(lp, clean_log.view_of(), 0o600u32, .Stable)?
+        write_atomic_durable(orphan_tmp, b"sweep-me", 0o600u32, .Stable)?
+        let _ = s.compact(false)?
+        assert !(std.sys.Fs.exists(orphan_tmp)?)
+        assert std.sys.Fs.exists(sp)?
+        assert file_size_or_zero(lp) == 0u64
+        assert s.head_seq() == 1u64
+
+        // (2) Normal store crossing WAL_CHECKPOINT_BYTES auto-checkpoints and FaultFs errors are NOT swallowed
+        let norm_dir = "/ckpt-normal-fault"
+        {
+            let sn = Store.open(norm_dir, StoreConfig {})?
+            defer Store.close(move sn)
+            let ev = std.text.repeat("n", 600_000u64)
+            for i in 0u64..4u64 {
+                let _ = sn.claim(ClaimRequest {
+                    slot: "nf.s$i",
+                    payload: .Fact { value: "v$i", value_type: .Text, cardinality: .Single },
+                    evidence: ev.clone(),
+                    now_ms: .Some(1_000i64 + (i * 100u64).to_i64()),
+                })?
+            }
+            assert std.sys.Fs.exists(std.path.join(norm_dir, "norma.snap"))?
+            assert file_size_or_zero(std.path.join(norm_dir, "norma.log")) == 0u64
+
+            // Trigger another checkpoint under FaultFs(fail_rename: true): must propagate StoreError.Io
+            let big_ev = std.text.repeat("f", WAL_CHECKPOINT_BYTES + 16_384u64)
+            let fault_err = provide { FaultFs(FaultSpec { fail_rename: true }) } {
+                (try sn.claim(ClaimRequest {
+                    slot: "nf.fault",
+                    payload: .Fact { value: "vf", value_type: .Text, cardinality: .Single },
+                    evidence: big_ev,
+                    now_ms: .Some(2_000i64),
+                })) is .Err(StoreError.Io { .. })
+            }
+            assert fault_err
+        }
+    }
+}
