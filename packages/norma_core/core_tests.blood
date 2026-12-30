@@ -1404,3 +1404,129 @@ test "NEW-P2-2 & NEW-P3-10 redactor placeholder matching, composite/delimiter sl
         assert c_s == clean_short && h_s.is_empty()
     }
 }
+
+test "R68-P2-3 & R68-P3-2 split-delimiter slots, Chinese KV [REDACTED:] chains, and Auth header/standalone continuations" {
+    let r = Redactor.compiled()
+
+    // Construct synthetic canary secrets via concatenation
+    let canary = "MyP4ss"; canary.push("w0rd99")
+    let canary2 = "Ab12Cd34"; canary2.push("Ef56Gh78")
+    let canary_short = "Ab12"; canary_short.push("Cd34")
+
+    // R68-P2-3 (a): sensitive slots with split delimiters & opening delimiters
+    let s_semi = "a;"; s_semi.push(canary)
+    let s_comma = "a,"; s_comma.push(canary)
+    let s_rbr = "a]"; s_rbr.push(canary)
+    let s_rpar = "a)"; s_rpar.push(canary)
+    let s_rbrc = "a}"; s_rbrc.push(canary)
+    let s_lpar = "("; s_lpar.push(canary); s_lpar.push(")")
+    let s_lbr = "["; s_lbr.push(canary); s_lbr.push("]")
+    let s_lbrc = "{"; s_lbrc.push(canary); s_lbrc.push("}")
+    let s_ex_semi = "example;"; s_ex_semi.push(canary)
+    let s_email_semi = "u;alice@acme.org:"; s_email_semi.push(canary)
+    let s_inv_semi = "u;reader@example.invalid:"; s_inv_semi.push(canary2)
+
+    for pair in [
+        ("api_key", s_semi.clone()),
+        ("api_key", s_comma),
+        ("api_key", s_rbr),
+        ("api_key", s_rpar),
+        ("api_key", s_rbrc),
+        ("api_key", s_lpar.clone()),
+        ("api_key", s_lbr),
+        ("api_key", s_lbrc),
+        ("db_password", s_ex_semi),
+        ("db_password", s_email_semi),
+        ("db_password", s_inv_semi),
+        ("密码", s_semi),
+        ("密码", s_lpar),
+    ] {
+        let pl = Payload.Fact { value: pair.1.clone(), value_type: .Text, cardinality: .Single }
+        let (p1, h1) = r.redact_claim_payload(pair.0, pl, .Redact)?
+        assert !h1.is_empty()
+        assert p1 is .Fact { value, .. } && !value.contains(canary) && !value.contains(canary2) && value == "[REDACTED:GENERIC_SECRET_KV]"
+        let (p2, h2) = r.redact_claim_payload(pair.0, p1, .Redact)?
+        assert p2 == p1 && h2.is_empty()
+        let rej: Option<CoreError> = try { let _ = r.redact_claim_payload(pair.0, pl, .StrictReject)?; .None } catch { e => .Some(e) }
+        assert rej is .Some(.SecretRejected { .. })
+    }
+
+    // R68-P2-3 (b): Chinese Rule 25 with leading/chained [REDACTED:...] in non-secret slot
+    let cn_lead = "密码=[REDACTED:0]"; cn_lead.push(canary)
+    let cn_short_pre = "密码=abc[REDACTED:0]"; cn_short_pre.push(canary)
+    let cn_long_pre = "密码=abcdef[REDACTED:0]"; cn_long_pre.push(canary)
+    let cn_colon = "密码=[REDACTED:0]:"; cn_colon.push(canary)
+    let cn_trail = "密码=[REDACTED:0]"; cn_trail.push(canary); cn_trail.push("需要保密")
+    for raw in [cn_lead, cn_short_pre, cn_long_pre, cn_colon, cn_trail] {
+        let pl = Payload.Fact { value: raw.clone(), value_type: .Text, cardinality: .Single }
+        let (p1, h1) = r.redact_claim_payload("notes", pl, .Redact)?
+        assert !h1.is_empty()
+        assert p1 is .Fact { value, .. } && !value.contains(canary)
+        let (p2, h2) = r.redact_claim_payload("notes", p1, .Redact)?
+        assert p2 == p1 && h2.is_empty()
+        let rej: Option<CoreError> = try { let _ = r.redact_claim_payload("notes", pl, .StrictReject)?; .None } catch { e => .Some(e) }
+        assert rej is .Some(.SecretRejected { rule_id }) && rule_id == "GENERIC_SECRET_KV"
+    }
+
+    // R68-P3-2 (a): Rule 4 AUTH_HEADER with leading/chained [REDACTED:...]
+    let ah_lead = "Authorization: Bearer [REDACTED:0]"; ah_lead.push(canary)
+    let ah_short_pre = "Authorization: Bearer abc[REDACTED:0]"; ah_short_pre.push(canary)
+    let ah_long_pre = "Authorization: Bearer abcdef[REDACTED:0]"; ah_long_pre.push(canary)
+    let ah_chained = "Authorization: Bearer [REDACTED:0][REDACTED:1]"; ah_chained.push(canary_short)
+    let ah_apikey = "Authorization: Api-Key [REDACTED:0]"; ah_apikey.push(canary)
+    let ah_proxy = "Proxy-Authorization: Basic [REDACTED:0]"; ah_proxy.push(canary)
+    for raw in [ah_lead, ah_short_pre, ah_long_pre, ah_chained, ah_apikey, ah_proxy] {
+        let (r1, h1) = r.redact_text(raw, .Redact)?
+        assert !h1.is_empty() && !r1.contains(canary) && !r1.contains(canary_short)
+        assert r1.contains("[REDACTED:AUTH_HEADER]")
+        let (r2, h2) = r.redact_text(r1, .Redact)?
+        assert r2 == r1 && h2.is_empty()
+        let rej: Option<CoreError> = try { let _ = r.redact_text(raw, .StrictReject)?; .None } catch { e => .Some(e) }
+        assert rej is .Some(.SecretRejected { rule_id }) && rule_id == "AUTH_HEADER"
+    }
+
+    // R68-P3-2 (b): Rule 6 StandaloneAuth with leading/chained [REDACTED:...]
+    let sa_lead = "Bearer [REDACTED:0]"; sa_lead.push(canary)
+    let sa_short = "Bearer [REDACTED:0]"; sa_short.push(canary_short)
+    let sa_basic = "Basic [REDACTED:0]"; sa_basic.push(canary)
+    let sa_pre = "Bearer abc[REDACTED:0]"; sa_pre.push(canary)
+    let sa_long_pre = "Bearer abcdefghijkl[REDACTED:0]"; sa_long_pre.push(canary)
+    let sa_chain = "Bearer [REDACTED:0]abc[REDACTED:1]"; sa_chain.push(canary)
+    let sa_path_bypass = "Bearer /etc/norma/[REDACTED:0]"; sa_path_bypass.push(canary)
+    for raw in [sa_lead, sa_short, sa_basic, sa_pre, sa_long_pre, sa_chain, sa_path_bypass] {
+        let (r1, h1) = r.redact_text(raw, .Redact)?
+        assert !h1.is_empty() && !r1.contains(canary) && !r1.contains(canary_short)
+        assert r1.contains("[REDACTED:AUTH_HEADER]")
+        let (r2, h2) = r.redact_text(r1, .Redact)?
+        assert r2 == r1 && h2.is_empty()
+        let rej: Option<CoreError> = try { let _ = r.redact_text(raw, .StrictReject)?; .None } catch { e => .Some(e) }
+        assert rej is .Some(.SecretRejected { rule_id }) && rule_id == "AUTH_HEADER"
+    }
+
+    // Benign controls: zero hits and exact preservation in both .Redact and .StrictReject
+    for benign_pair in [
+        ("notes", "2026-12-30T10:00:00Z"),
+        ("api_key", "example"),
+        ("api_key", "[REDACTED:0]"),
+        ("api_key", "2026-12-30T10:00:00Z"),
+        ("api_key", "example;[REDACTED:0]"),
+        ("api_key", "https://api.example.com/v1;2026-12-30T10:00:00Z"),
+        ("notes", "https://example.com/path?a=b"),
+        ("notes", "密码=[REDACTED:0]"),
+        ("notes", "密码=[REDACTED:0]需要保密"),
+        ("notes", "密码=[REDACTED:EMAIL]:[REDACTED:GENERIC_SECRET_KV]"),
+        ("notes", "Authorization: Bearer [REDACTED:0]"),
+        ("notes", "Authorization: Bearer [REDACTED:AUTH_HEADER]"),
+        ("notes", "Authorization: Api-Key [REDACTED:0]"),
+        ("notes", "Bearer [REDACTED:AUTH_HEADER]"),
+        ("notes", "Bearer [REDACTED:0]"),
+        ("notes", "Bearer example"),
+        ("notes", "Bearer [REDACTED:0]example"),
+    ] {
+        let pl = Payload.Fact { value: benign_pair.1.clone(), value_type: .Text, cardinality: .Single }
+        let (o1, h1) = r.redact_claim_payload(benign_pair.0, pl, .Redact)?
+        assert o1 == pl && h1.is_empty()
+        let (o2, h2) = r.redact_claim_payload(benign_pair.0, pl, .StrictReject)?
+        assert o2 == pl && h2.is_empty()
+    }
+}

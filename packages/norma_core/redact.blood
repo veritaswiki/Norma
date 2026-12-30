@@ -45,8 +45,43 @@ priv fn is_kv_val_stop(b: u8) -> bool {
     b == '"' || b == '\'' || b == ' ' || b == '\t' || b == '\r' || b == '\n'
         || b == ',' || b == ';' || b == ')' || b == ']' || b == '}'
 }
+priv fn is_cn_kv_val_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '/' || b == '+' || b == '~'
+        || b == '@' || b == '#' || b == '$' || b == '%' || b == '^' || b == '&' || b == '*'
+        || b == '!' || b == '?' || b == ':' || b == '=' || b == '-'
+}
+priv fn is_auth_hdr_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '='
+        || b == ':' || b == '@' || b == '!' || b == '$' || b == '&' || b == '*' || b == '?' || b == '%'
+        || b == '#' || b == '-'
+}
+priv fn is_standalone_auth_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '=' || b == '-'
+}
 priv fn is_slot_lead_delim(b: u8) -> bool {
-    b == '=' || b == ':' || b == ',' || b == ';' || b == ')' || b == ']' || b == '}'
+    b == '=' || b == ':' || b == ',' || b == ';' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+}
+priv fn is_slot_split_delim(b: u8) -> bool {
+    b == ';' || b == ',' || b == ')' || b == ']' || b == '}' || b == '(' || b == '[' || b == '{'
+}
+priv fn is_slot_trail_delim(b: u8) -> bool {
+    b == ')' || b == ']' || b == '}'
+}
+priv fn has_slot_split_delim(bs: [u8]) -> bool {
+    for b in bs { if is_slot_split_delim(b) { return true } }
+    false
+}
+priv fn is_auth_capture_placeholder(bs: [u8], lo: u64, hi: u64) -> bool {
+    if is_full_redacted_placeholder(bs, lo, hi) { return true }
+    let p = if starts_ci(bs, lo, b"bearer") { lo + 6u64 }
+        else if starts_ci(bs, lo, b"basic") { lo + 5u64 }
+        else if starts_ci(bs, lo, b"token") { lo + 5u64 }
+        else if starts_ci(bs, lo, b"api-key") || starts_ci(bs, lo, b"api_key") { lo + 7u64 }
+        else if starts_ci(bs, lo, b"apikey") { lo + 6u64 }
+        else { return false }
+    if p >= hi || (bs[p] != ' ' && bs[p] != '\t') { return false }
+    while p < hi && (bs[p] == ' ' || bs[p] == '\t') { p += 1u64 }
+    is_redacted_tag_seq(bs, p, hi)
 }
 priv fn is_hex(bs: [u8], lo: u64, hi: u64) -> bool {
     if hi <= lo { return false }
@@ -300,9 +335,9 @@ pub fn Redactor.compiled() -> Redactor {
         RuleSpec { rule_id: "PEM_PRIVATE_KEY", priority: 0u8, kind: .Direct, needs_digits: false, pattern: r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?[A-Z0-9 ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?[A-Z0-9 ]*-----", unicode: false, matcher: .None },
         RuleSpec { rule_id: "PEM_PRIVATE_KEY", priority: 1u8, kind: .Direct, needs_digits: false, pattern: r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?[A-Z0-9 ]*-----", unicode: false, matcher: .None },
         RuleSpec { rule_id: "CREDENTIAL_URI", priority: 3u8, kind: .Capture1, needs_digits: false, pattern: r#"(?i)\b(?:postgres|postgresql|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|https?|ftps?|sftp|ssh|socks5h?|clickhouse|mssql|oracle|ldaps?|nats|kafka)://[^:\s/@"']+:([^@\s/"']+)@"#, unicode: false, matcher: .None },
-        RuleSpec { rule_id: "AUTH_HEADER", priority: 4u8, kind: .Capture1, needs_digits: false, pattern: r#"(?i)\b(?:Proxy[-_])?Authorization["']?[ \t]*[:=][ \t]*["']?[ \t]*((?:Bearer|Basic|Token|Api[-_]?Key)[ \t]+[A-Za-z0-9._~+/=:@!$&*?%#-]{6,})"#, unicode: false, matcher: .None },
+        RuleSpec { rule_id: "AUTH_HEADER", priority: 4u8, kind: .Capture1, needs_digits: false, pattern: r#"(?i)\b(?:Proxy[-_])?Authorization["']?[ \t]*[:=][ \t]*["']?[ \t]*((?:Bearer|Basic|Token|Api[-_]?Key)[ \t]+(?:[A-Za-z0-9._~+/=:@!$&*?%#-]{6,}|[A-Za-z0-9._~+/=:@!$&*?%#-]{0,5}\[redacted:[A-Za-z0-9_+-]+\]))"#, unicode: false, matcher: .None },
         RuleSpec { rule_id: "COOKIE_HEADER", priority: 4u8, kind: .Capture1, needs_digits: false, pattern: r#"(?i)\b(?:set-)?cookie["']?[ \t]*:[ \t]*["']?([^\r\n"'\\]{12,})"#, unicode: false, matcher: .None },
-        RuleSpec { rule_id: "AUTH_HEADER", priority: 5u8, kind: .StandaloneAuth, needs_digits: false, pattern: r"(?i)\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})", unicode: false, matcher: .None },
+        RuleSpec { rule_id: "AUTH_HEADER", priority: 5u8, kind: .StandaloneAuth, needs_digits: false, pattern: r"(?i)\b(?:Bearer|Basic)[ \t]+((?:[A-Za-z0-9._~+/=-]{0,11}\[redacted:[A-Za-z0-9_+-]+\])|[A-Za-z0-9._~+/=-]{12,})", unicode: false, matcher: .None },
         RuleSpec { rule_id: "AWS_ACCESS_KEY", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b", unicode: false, matcher: .None },
         RuleSpec { rule_id: "ALIBABA_ACCESS_KEY", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\bLTAI[0-9A-Za-z]{16,24}\b", unicode: false, matcher: .None },
         RuleSpec { rule_id: "TENCENT_SECRET_ID", priority: 5u8, kind: .Direct, needs_digits: false, pattern: r"\bAKID[0-9A-Za-z]{28,40}\b", unicode: false, matcher: .None },
@@ -321,7 +356,7 @@ pub fn Redactor.compiled() -> Redactor {
         RuleSpec { rule_id: "CLOUDFLARE_TOKEN", priority: 5u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\b(?:cf(?:at|ut)?_[A-Za-z0-9_-]{20,}|v1\.0-[0-9a-fA-F]{16,}-[0-9a-fA-F]{32,})", unicode: false, matcher: .None },
         RuleSpec { rule_id: "JWT", priority: 6u8, kind: .TrailingBoundary, needs_digits: false, pattern: r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", unicode: false, matcher: .None },
         RuleSpec { rule_id: "GENERIC_SECRET_KV", priority: 15u8, kind: .SecretKv, needs_digits: false, pattern: r#"(?i)(?:(?:\b|[A-Za-z0-9]_)(?:api[_-]?key|apikey|api[_-]?secret|secret[_-]?key|secret[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|jwt[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|api[_-]?token|bot[_-]?token|oauth[_-]?token|private[_-]?key|signing[_-]?key|master[_-]?key|encryption[_-]?key|password|passwd|pwd|passphrase|secret)|\btoken)["']?[ \t]*(?::=|:|=)[ \t]*["']?([^"'\s,;)\]}\r\n=:][^"'\s,;)\]}\r\n]{5,})"#, unicode: false, matcher: .None },
-        RuleSpec { rule_id: "GENERIC_SECRET_KV", priority: 15u8, kind: .SecretKv, needs_digits: false, pattern: r#"(?:密钥|秘钥|密码|口令|令牌|私钥|凭证)[ \t]*(?:[:=：为是][ \t]*)*["']?([A-Za-z0-9_./+~@#$%^&*!?-][A-Za-z0-9_./+~@#$%^&*!?:=-]{5,})"#, unicode: true, matcher: .None },
+        RuleSpec { rule_id: "GENERIC_SECRET_KV", priority: 15u8, kind: .SecretKv, needs_digits: false, pattern: r#"(?i)(?:密钥|秘钥|密码|口令|令牌|私钥|凭证)[ \t]*(?:[:=：为是][ \t]*)*["']?((?:\[redacted:[A-Za-z0-9_+-]+\]|[A-Za-z0-9_./+~@#$%^&*!?-][A-Za-z0-9_./+~@#$%^&*!?:=-]{5,}|[A-Za-z0-9_./+~@#$%^&*!?-][A-Za-z0-9_./+~@#$%^&*!?:=-]{0,4}\[redacted:[A-Za-z0-9_+-]+\]))"#, unicode: true, matcher: .None },
         RuleSpec { rule_id: "CN_ID", priority: 24u8, kind: .CnId, needs_digits: true, pattern: r"\b[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx]\b", unicode: false, matcher: .None },
         RuleSpec { rule_id: "PAYMENT_CARD", priority: 25u8, kind: .PaymentCard, needs_digits: true, pattern: r"\b(?:[0-9][ -]?){12,18}[0-9]\b", unicode: false, matcher: .None },
         RuleSpec { rule_id: "US_SSN", priority: 25u8, kind: .UsSsn, needs_digits: true, pattern: r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b", unicode: false, matcher: .None },
@@ -476,6 +511,45 @@ priv fn has_secret_mix(bs: [u8], lo: u64, hi: u64) -> bool {
     (d + u + l + s) >= 3u8 || (d == 1u8 && (u == 1u8 || l == 1u8))
 }
 
+priv fn is_standalone_auth_secret(bs: [u8], lo: u64, hi: u64) -> bool {
+    let has_tag = false
+    let p = lo
+    while p < hi {
+        if is_redacted_tag_at(bs, p) is .Some(next_p) && next_p <= hi {
+            has_tag = true
+            break
+        }
+        p += 1u64
+    }
+    if !has_tag {
+        return !is_placeholder(bs, lo, hi) && (has_secret_mix(bs, lo, hi) || shannon_entropy_bytes(bs, lo, hi) >= 3.5f64)
+    }
+    if is_redacted_tag_seq(bs, lo, hi) { return false }
+    let non_tag: Vec<u8> = Vec.with_capacity(hi - lo)
+    let cur = lo
+    while cur < hi {
+        if is_redacted_tag_at(bs, cur) is .Some(next_p) && next_p <= hi {
+            cur = next_p
+            continue
+        }
+        let seg_lo = cur
+        while cur < hi {
+            if is_redacted_tag_at(bs, cur) is .Some(next_p) && next_p <= hi { break }
+            non_tag.push(bs[cur])
+            cur += 1u64
+        }
+        let seg_hi = cur
+        if seg_hi - seg_lo >= 6u64 && !is_placeholder(bs, seg_lo, seg_hi)
+            && (has_secret_mix(bs, seg_lo, seg_hi) || shannon_entropy_bytes(bs, seg_lo, seg_hi) >= 3.5f64)
+        {
+            return true
+        }
+    }
+    let nt = non_tag.view_of()
+    nt.len() >= 6u64 && !is_placeholder(nt, 0u64, nt.len())
+        && (has_secret_mix(nt, 0u64, nt.len()) || shannon_entropy_bytes(nt, 0u64, nt.len()) >= 3.5f64)
+}
+
 priv fn collect_spans(mut r: Redactor, text: str) -> Vec<SpanMatch> {
     if is_safe_handle_token(text) { return [] }
     let bs = std.bytes.of_str(text)
@@ -533,12 +607,63 @@ priv fn collect_spans(mut r: Redactor, text: str) -> Vec<SpanMatch> {
                             target_hi = p
                             if p > next_pos { next_pos = p }
                         }
+                    } else if kind == .SecretKv && uni && target_hi < bs.len()
+                        && (bs[target_hi] == '[' || is_cn_kv_val_char(bs[target_hi]))
+                    {
+                        let p = target_lo
+                        while p < bs.len() {
+                            if is_redacted_tag_at(bs, p) is .Some(next_p) {
+                                p = next_p
+                            } else if is_cn_kv_val_char(bs[p]) {
+                                p += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        if p > target_hi {
+                            target_hi = p
+                            if p > next_pos { next_pos = p }
+                        }
+                    } else if kind == .Capture1 && rid == "AUTH_HEADER" && target_hi < bs.len()
+                        && (bs[target_hi] == '[' || is_auth_hdr_char(bs[target_hi]))
+                    {
+                        let p = target_hi
+                        while p < bs.len() {
+                            if is_redacted_tag_at(bs, p) is .Some(next_p) {
+                                p = next_p
+                            } else if is_auth_hdr_char(bs[p]) {
+                                p += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        if p > target_hi {
+                            target_hi = p
+                            if p > next_pos { next_pos = p }
+                        }
+                    } else if kind == .StandaloneAuth && target_hi < bs.len()
+                        && (bs[target_hi] == '[' || is_standalone_auth_char(bs[target_hi]))
+                    {
+                        let p = target_hi
+                        while p < bs.len() {
+                            if is_redacted_tag_at(bs, p) is .Some(next_p) {
+                                p = next_p
+                            } else if is_standalone_auth_char(bs[p]) {
+                                p += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        if p > target_hi {
+                            target_hi = p
+                            if p > next_pos { next_pos = p }
+                        }
                     }
                     let ok = match kind {
                         .Direct => true
                         .TrailingBoundary => target_hi >= bs.len() || !is_tok_char(bs[target_hi])
-                        .Capture1 => !is_full_redacted_placeholder(bs, target_lo, target_hi)
-                        .StandaloneAuth => !is_placeholder(bs, target_lo, target_hi) && (has_secret_mix(bs, target_lo, target_hi) || shannon_entropy_bytes(bs, target_lo, target_hi) >= 3.5f64)
+                        .Capture1 => if rid == "AUTH_HEADER" { !is_auth_capture_placeholder(bs, target_lo, target_hi) } else { !is_full_redacted_placeholder(bs, target_lo, target_hi) }
+                        .StandaloneAuth => is_standalone_auth_secret(bs, target_lo, target_hi)
                         .SecretKv => !is_secret_kv_placeholder(bs, target_lo, target_hi)
                         .CnId => is_valid_cn_id_bytes(bs, target_lo, target_hi)
                         .PaymentCard => is_valid_luhn_bytes(bs, target_lo, target_hi)
@@ -677,13 +802,51 @@ priv fn redact_slot_token(mut r: Redactor, slot: str, text: str, mode: RedactMod
     }
     if tok_bs.len() - off < 6u64 { return clean }
     let rem = if off == 0u64 { tok } else { tok[off..tok.len()].clone() }
-    let (_, kv_hits) = r.redact_text("${slot_tr.to_owned()}=$rem", mode)?
-    if kv_hits.is_empty() { return clean }
-    for h in kv_hits {
-        let prev = match acc.get_view_str(h.rule_id) { .Some(v) => v, .None => 0u64 }
-        acc.insert(h.rule_id.clone(), prev + h.count)
+    let slot_owned = slot_tr.to_owned()
+    let (_, kv_hits) = r.redact_text("$slot_owned=$rem", mode)?
+    if !kv_hits.is_empty() {
+        for h in kv_hits {
+            let prev = match acc.get_view_str(h.rule_id) { .Some(v) => v, .None => 0u64 }
+            acc.insert(h.rule_id.clone(), prev + h.count)
+        }
+        return "[REDACTED:${kv_hits[0].rule_id}]"
     }
-    "[REDACTED:${kv_hits[0].rule_id}]"
+    let rem_bs = std.bytes.of_str(rem)
+    if has_slot_split_delim(rem_bs) {
+        let (_, probe_hits) = r.redact_text("$slot_owned=Zx9Qp2Lm8Rv4", .Redact)?
+        if !probe_hits.is_empty() {
+            let p: u64 = 0u64
+            while p < rem_bs.len() {
+                if is_redacted_tag_at(rem_bs, p) is .Some(next_p) {
+                    p = next_p
+                    continue
+                }
+                if is_slot_split_delim(rem_bs[p]) {
+                    p += 1u64
+                    continue
+                }
+                let seg_lo = p
+                while p < rem_bs.len() {
+                    if is_redacted_tag_at(rem_bs, p).is_some() || is_slot_split_delim(rem_bs[p]) { break }
+                    p += 1u64
+                }
+                let seg_hi = p
+                while seg_lo < seg_hi && is_slot_lead_delim(rem_bs[seg_lo]) { seg_lo += 1u64 }
+                while seg_hi > seg_lo && is_slot_trail_delim(rem_bs[seg_hi - 1u64]) { seg_hi -= 1u64 }
+                if seg_hi - seg_lo < 6u64 || is_redacted_tag_seq(rem_bs, seg_lo, seg_hi) { continue }
+                let seg = rem[seg_lo..seg_hi].clone()
+                let (_, seg_hits) = r.redact_text("$slot_owned=$seg", mode)?
+                if !seg_hits.is_empty() {
+                    for h in seg_hits {
+                        let prev = match acc.get_view_str(h.rule_id) { .Some(v) => v, .None => 0u64 }
+                        acc.insert(h.rule_id.clone(), prev + h.count)
+                    }
+                    return "[REDACTED:${seg_hits[0].rule_id}]"
+                }
+            }
+        }
+    }
+    clean
 }
 
 // A field stored separately from its slot must be checked as a key/value
