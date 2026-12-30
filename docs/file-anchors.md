@@ -55,5 +55,9 @@ stat-cached across queries; regular files are limited to 4 MiB, with up to
 4,096 distinct paths per probe batch (capped probes emit an explicit coverage
 warning rather than fabricating drift). An explicit `--anchor-digest` accepts
 64 hexadecimal BLAKE3 digits in either case, optionally prefixed with `b3:`.
+An explicit `--anchor-digest` / `anchor_digest` still validates workspace
+confinement (rejecting `..`, symlinks, and external paths, with trailing slashes
+normalized), and `--region-start` / `region_start` must be non-empty when
+provided.
 
-读写两次调用应使用相同的 `--workspace-dir`，并提供工作区内不含 `..` 与符号链接的相对路径（中间目录符号链接、`..` 越界以及工作区外路径都会被逐段校验与 `lstat` + `stat_fd` 拒绝；MCP 文件/区间锚点强制要求 `workspace_dir` 约束）。若只想锁定文件中的特定片段（避免无关注释改动触发误漂移），可附加 `--region-start`（与可选 `--region-end`，支持 `re:` 正则前缀）创建 `RegionDigest` 区间锚点。活跃锚点在多次查询间使用 stat 缓存；单个普通文件上限为 4 MiB，每批最多检查 4,096 个不同路径（超限时显式告警而非误判漂移）。显式 `--anchor-digest` 支持大小写 64 位十六进制 BLAKE3 摘要及可选 `b3:` 前缀。
+读写两次调用应使用相同的 `--workspace-dir`，并提供工作区内不含 `..` 与符号链接的相对路径（中间目录符号链接、`..` 越界以及工作区外路径都会被逐段校验与 `lstat` + `stat_fd` 拒绝；MCP 文件/区间锚点强制要求 `workspace_dir` 约束）。若只想锁定文件中的特定片段（避免无关注释改动触发误漂移），可附加 `--region-start`（与可选 `--region-end`，支持 `re:` 正则前缀）创建 `RegionDigest` 区间锚点。活跃锚点在多次查询间使用 stat 缓存；单个普通文件上限为 4 MiB，每批最多检查 4,096 个不同路径（超限时显式告警而非误判漂移）。显式 `--anchor-digest` 支持大小写 64 位十六进制 BLAKE3 摘要及可选 `b3:` 前缀。显式 `--anchor-digest` / `anchor_digest` 仍会校验工作区边界（拒绝 `..`、符号链接与外部路径，并规范化末尾斜杠），且提供 `--region-start` / `region_start` 时必须非空。

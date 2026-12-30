@@ -84,16 +84,16 @@ Usage: norma claim --slot SLOT [options]
 Options:
   --slot SLOT             Logical slot key (required)
   --kind KIND             fact|rule|procedure|blob|retract (default: fact)
-  --value VAL             Fact value (or fallback rule/retract/blob text)
-  --value-type TYPE       text|int|bool|sym|blob_ref
+  --value VAL             Fact value, fallback for rule/retract, or literal UTF-8 for --kind blob
+  --value-type TYPE       text|int|bool|sym|blob_ref (metadata only)
   --cardinality MODE      single|set (default: single)
   --trust TIER            hypothesis|corroborated|verified|axiom (default: verified)
   --rule TEXT             Rule text; --forbid requires --redirect TEXT; --pin pins in prefix
   --triggers CSV          Procedure trigger keywords; --steps CSV (1..4); --expect TEXT
-  --blob-file PATH        Attach regular file as blob; or --blob-data STR; --blob-kind KIND; --hint STR
+  --blob-file PATH        Attach regular file (--kind blob only); pick one of --blob-file, --blob-data, --value; --blob-kind KIND; --hint STR
   --reason TEXT           Retraction reason
   --causes CSV            Parent claim IDs to supersede/merge; --read-cut-seq N; --override-stale
-  --anchor-file PATH      Anchor to file (--anchor-digest HEX, --region-start STR, --region-end STR, --workspace-dir DIR)
+  --anchor-file PATH      Anchor to file (--anchor-digest HEX still checks --workspace-dir; non-empty --region-start STR, --region-end STR, --workspace-dir DIR)
   --lease-seconds SECS    Time-bounded lease anchor
   --scope SPEC            Scope (workspace=W,repo=R,task=T,session=S) or --workspace/--repo/--task
   --session ID            Caller session ID (env: NORMA_SESSION)
