@@ -286,17 +286,6 @@ def check_repo(
         f"distinct macOS checksums={len(darwin_digests)}",
     )
 
-    if artifacts_dir is not None:
-        for target, expected in (("linux-x86_64", canonical_sha), ("darwin-arm64", darwin_sha)):
-            archive = artifacts_dir / f"norma-{version}-{target}.pyz"
-            try:
-                actual = hashlib.sha256(archive.read_bytes()).hexdigest()
-                sidecar = archive.with_suffix(".pyz.sha256").read_text(encoding="ascii")
-                valid = actual == expected and sidecar.split() == [actual, archive.name]
-                record(f"artifact:{target}", valid, f"{archive.name} sha256={actual}")
-            except (OSError, UnicodeError) as exc:
-                record(f"artifact:{target}", False, str(exc))
-
     linux_doc = contents["docs/linux-preview.md"]
     mac_name = f"norma-{version}-darwin-arm64.pyz"
     record(
@@ -307,7 +296,7 @@ def check_repo(
     )
     bundle_name = f"norma-{version}-linux-x64.mcpb"
     bundle_hashes = [
-        pkg["fileSha256"]
+        pkg.get("fileSha256")
         for pkg in registry.get("packages", [])
         if isinstance(pkg, dict)
         and pkg.get("registryType") == "mcpb"
@@ -321,6 +310,22 @@ def check_repo(
         and f"sha256sum -c {bundle_name}.sha256" in linux_doc,
         f"expected {bundle_name} and its registry digest on the site and checksum command in the guide",
     )
+
+    bundle_sha = bundle_hashes[0] if len(bundle_hashes) == 1 else None
+    if artifacts_dir is not None:
+        for target, name, expected in (
+            ("linux-x86_64", pyz_name, canonical_sha),
+            ("darwin-arm64", mac_name, darwin_sha),
+            ("linux-x64-mcpb", bundle_name, bundle_sha),
+        ):
+            archive = artifacts_dir / name
+            try:
+                actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+                sidecar = archive.with_name(name + ".sha256").read_text(encoding="ascii")
+                valid = actual == expected and sidecar.split() == [actual, name]
+                record(f"artifact:{target}", valid, f"{name} sha256={actual}")
+            except (OSError, UnicodeError) as exc:
+                record(f"artifact:{target}", False, str(exc))
 
     required_linux_cmds = [
         f"sha256sum -c {pyz_name}.sha256 && python3 {pyz_name}",
@@ -402,6 +407,7 @@ def check_repo(
         "workspace_version": workspace_version,
         "sha256": canonical_sha,
         "darwin_sha256": darwin_sha,
+        "mcpb_sha256": bundle_sha,
         "checks": checks,
         "errors": errors,
     }
@@ -413,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--repo", type=Path, default=Path("."), help="Path to the Norma repository root.")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
-    parser.add_argument("--artifacts-dir", type=Path, help="Check released zipapps and checksum files against docs.")
+    parser.add_argument("--artifacts-dir", type=Path, help="Check both released zipapps, the Linux MCPB and all three checksum files against docs and registry.")
     parser.add_argument(
         "--require-workspace-match",
         action="store_true",

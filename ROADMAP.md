@@ -1,20 +1,30 @@
-# Norma Roadmap
+# Norma roadmap
 
-Norma v2 (pure Blood `0.0.26`) collapses the engine into a 5-package **Causal Merkle-DAG** (`State = fold(Log)`) with zero `unsafe`, zero FFI, compiler-enforced capabilities, 4 flat-schema native MCP tools, 5 orthogonal CLI verbs, hybrid EN/ZH concept + trigram + graph retrieval, CRDT multi-agent log sync, and exhaustive `SimFs` `sim_fs_cut_sweep()` power-loss crash verification.
+[中文进度与验收记录](docs/development-plan.zh-CN.md) · [Source preview](docs/source-preview.md) · [Verification tiers](CONTRIBUTING.md#run-the-checks)
 
-## Post-2.0.0 Priorities
+## Where the project stands · 2026-12-29
 
-[中文开发计划与验收标准](docs/development-plan.zh-CN.md)
+**The workspace builds 2.0.0. The [published preview](docs/linux-preview.md) is 0.4.4.** They use different stores and MCP contracts. Keep the published checksums, registry and website tied to the downloadable bytes until a release is approved. Use a fresh data directory for v2. There is no automatic NMG1 conversion.
 
-1. **Multi-platform v2 binary previews & MCPB release.** Cut signed Linux x86-64 and macOS Apple Silicon `.pyz` archives and a 4-tool `.mcpb` native bundle for `v2.0.0`, verifying deterministic clean rebuilds and updating `packaging/mcp-registry/server.json`, `packaging/mcpb/manifest.json`, `site/public/index.html`, and release guides together.
-2. **Public QA & long-context re-benchmarking.** Re-run Phase 1 (`PrecisionMemBench`, `recall-eval`, `LegalBench-RAG`) and Phase 2 (`LongMemEval-S`, `PersonaMem 32k`) against Norma v2's `NORM/2` active truth table and concept/trigram/graph matcher while preserving the frozen `v0.4.3` scores as historical baseline.
-3. **Encrypted peer CRDT transport (opt-in tooling outside core).** Keep `norma_core` (`caps: []`) and `norma_store` (`[.Fs, .Clock]`) strictly network-free while enabling optional offline/file-sync workflows over `norma admin export` / `norma admin sync` across multi-agent sessions.
-4. **Expanded domain concept synsets & corpus stress testing.** Measure paraphrase and cross-lingual recall across additional engineering domains (observability, networking, frontend, data engineering) with zero external model dependencies and zero distractor false positives.
+| Workstream | What is working locally | Next acceptance step |
+| --- | --- | --- |
+| Causal updates and storage | Two clients can reject a stale replacement, preserve an independent fork, restart and arbitrate all tips. The [process suite](scripts/test_client_consistency.py) also checks read-only and interrupted stores, pagination, scoped transfer and simultaneous two-way sync. | Independent review of persistence, locking, filesystem guards and MCP boundaries under [SECURITY.md](SECURITY.md). |
+| Linux candidate | Build a frozen Blood executable, zipapp and four-tool native MCPB. Check the same binary and dependencies in both. [Test the installer](docs/source-preview.md#test-a-local-linux-candidate) in disposable homes alongside the old preview. | Repeat on a separate release host. Retain the build record, signatures and exact archive digests. |
+| macOS Apple Silicon | Pinned compiler bootstrap, staging, deterministic UUID and ad hoc signing checks are in the [manual workflow](.github/workflows/release-preview.yml). | Run two clean native builds on a matching runner image. Test install, restart, failed upgrade, rollback and uninstall. Verify signing identity separately. |
+| Retrieval | [Bilingual controls](docs/domain-recall.md) cover observability, networking, frontend and data engineering. The state suite checks rankings, rendered text and decisions after a restart across 20 spaces. | Evaluate independently authored queries, ambiguous and absent facts, and context cost. Keep the tuned synthetic sets separate from public benchmarks. |
+| Peer exchange | [Local JSONL and directory workflows](docs/offline-sync.md) preserve reachable blobs and conflicts. An opt-in GnuPG rehearsal checks sender identity, decryption and replay using disposable keys. | Review the trust model, key lifecycle, reconciliation and recovery before offering a production transport. Keep networking outside the engine. |
 
-## Completed in v2.0.0
+## Release sequence
 
-- **Causal Merkle-DAG kernel (`norma_core`, `caps: []`):** Replaced 0.4.4's mutable multi-tier state machine with content-addressed `Claim` nodes, pure `fold_space`, algebraic `Contested` forks, Git-merge arbitration, `Anc_E0` disjoint-session anti-laundering, stale-resurrection blocking, and CRDT `merge_claim_logs`.
-- **Self-healing reality anchors & minimal storage (`norma_store`, `[.Fs, .Clock]`):** Collapsed `norma-engine` + `norma-store` into 3 on-disk files (`norma.log`, zstd `norma.snap`, `norma.blobs`) with `ReadOnlyFs` zero-mutation enforcement, O(1) provenance deref, live `FileDigest` / `LeaseUntilMs` drift checks, and `SimFs` exhaustive crash-edge verification.
-- **Lean 4-tool MCP & 5-verb CLI (`norma_mcp`, `norma_cli`):** Replaced 17 CLI subcommands and 7–9 overlapping MCP tools with `claim`/`project`/`deref`/`inspect`/`admin` + `mcp` and 4 flat Draft 2020-12 JSON Schema MCP tools.
+1. **Review and reproduce.** Run L3 with performance gates on a quiet host. Retain individual G08 results, verify all crash cuts and address any independent audit findings. Repeat deterministic Linux and macOS builds. CI or a local test alone does not authorize publication.
+2. **Stage a reviewed release.** Follow the [release checklist](docs/preview-release.md). Verify downloads from a fresh host. Coordinate the four-tool manifest, [registry entry](packaging/mcp-registry/README.md), website, installation guides and checksums. Keep 0.4.4 recovery instructions available.
+3. **Re-benchmark v2.** Preserve [v0.4.3 scores](README.md#reproduce-the-results). Pin permitted data, versions, splits, budgets and baselines for PrecisionMemBench, recall-eval and LegalBench-RAG. Separate evidence retrieval, clipping and generated answers. The [session adapter](docs/session-eval.md) has synthetic coverage. LongMemEval-S and PersonaMem 32k need their own provenance checks. Obtain approval for any external model, data transfer or paid run.
 
-If you can reproduce an issue outside the current suites, open a minimal synthetic repro following [CONTRIBUTING.md](CONTRIBUTING.md#report-a-problem).
+## Architecture to preserve
+
+- Five pure Blood 0.0.26 packages and six locked dependencies. The capability checks prohibit network access, database access, FFI and unsafe code.
+- Immutable causal claims, deterministic folding, explicit conflict resolution, scope shadowing and live reality anchors. Protect the current claim ID format.
+- Local log, chunked snapshot, blob storage and lock file. Fail closed on incompatible formats and preserve the store on read-only paths.
+- Four native stdio MCP tools, five CLI verbs plus the MCP launcher, and a separate evaluation package. See the [product contract](docs/PRODUCT.md).
+
+Please report regressions with a [minimal synthetic reproduction](CONTRIBUTING.md#report-a-problem).

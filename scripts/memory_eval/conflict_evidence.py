@@ -9,8 +9,12 @@ import re
 import sqlite3
 import tempfile
 
-from retrieval import bm25, index, invoke
-from scoring import digest, require
+if __package__:
+    from .retrieval import V2Index, bm25, index, invoke, use_v2
+    from .scoring import digest, require
+else:
+    from retrieval import V2Index, bm25, index, invoke, use_v2
+    from scoring import digest, require
 
 CR_HASH = '24d5c3f09ce0ce15625cb9f8a98f44f0d864ca6c94d7b4ad04eb697ca3a5ff45'
 
@@ -51,15 +55,20 @@ def predict(job):
     db.executemany('INSERT INTO docs VALUES (?)', [(line,) for line in lines])
     rows = []
     with tempfile.TemporaryDirectory() as home:
-        for start in range(0, len(records), 512):
-            index(binary, home, records[start:start + 512])
+        v2 = V2Index(binary, home, records) if use_v2(binary, home) else None
+        if v2 is None:
+            for start in range(0, len(records), 512):
+                index(binary, home, records[start:start + 512])
         for query in questions:
-            hits = invoke(binary, home, 'recall', '--query', query, '--space', 'bench', '--limit', '10', '--json')['hits']
-            sources = []
-            for hit in hits:
-                subject = hit['atom']['kind'].get('state', {}).get('subject', '').split(':')
-                if len(subject) == 3 and subject[0] == 'session' and subject[1] in ids:
-                    sources.append(ids[subject[1]])
+            if v2 is not None:
+                sources, _, _ = v2.project(query, 512, 10)
+            else:
+                hits = invoke(binary, home, 'recall', '--query', query, '--space', 'bench', '--limit', '10', '--json')['hits']
+                sources = []
+                for hit in hits:
+                    subject = hit['atom']['kind'].get('state', {}).get('subject', '').split(':')
+                    if len(subject) == 3 and subject[0] == 'session' and subject[1] in ids:
+                        sources.append(ids[subject[1]])
             rows.append({'candidate': sources, 'fts': bm25(db, query), 'recent': list(range(len(lines)))[-10:][::-1]})
     db.close()
     return n, digest(lines), digest(questions), rows

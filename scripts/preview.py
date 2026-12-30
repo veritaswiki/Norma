@@ -11,6 +11,8 @@ import sys
 import tempfile
 import zipfile
 
+PREVIEW_NAME = 'norma-preview-v2'
+
 
 def demo(binary, store, step):
     def send(method, params, request_id=None):
@@ -49,8 +51,8 @@ def demo(binary, store, step):
                                     clientInfo=dict(name='norma-preview', version='2')), 1)
             send('notifications/initialized', {})
             tools = [t['name'] for t in send('tools/list', {}, 2)['tools']]
-            if not {'mem_claim', 'mem_project', 'mem_deref', 'mem_inspect'}.issubset(tools):
-                raise SystemExit('Missing MCP tools')
+            if sorted(tools) != ['mem_claim', 'mem_deref', 'mem_inspect', 'mem_project']:
+                raise SystemExit('Unexpected v2 MCP tool inventory')
             if restart:
                 print('Restart  |  MCP tools/list:', ', '.join(tools))
             else:
@@ -68,8 +70,21 @@ def demo(binary, store, step):
                 if write(6, '7070')['conflict_id'] is None:
                     raise SystemExit('Missing conflict_id')
             text = project_port(7)
-            if '!CONFLICT' not in text or 'ARBITRATION_REQUIRED' not in text:
+            if ('!CONFLICT' not in text or 'ARBITRATION_REQUIRED' not in text
+                    or any(f'"{v}"' in text for v in ('8080', '9090', '7070'))):
                 raise SystemExit('Missing conflict markers')
+            if restart:
+                status = call(8, 'mem_inspect', list_contested=True)
+                tips = status['contested'][0]['tip_ids']
+                merged = write(9, '9443', causes=tips)
+                if len(tips) != 2 or sorted(merged['superseded_ids']) != sorted(tips):
+                    raise SystemExit('Incomplete arbitration')
+                history = call(10, 'mem_deref', ids=[merged['claim']['id']], include_provenance=True)
+                if not set(tips).issubset(c['id'] for c in history['provenance']):
+                    raise SystemExit('Missing causal parents')
+                active = project_port(11)
+                if 'svc:api.port = "9443"' not in active or '!CONFLICT' in active:
+                    raise SystemExit('Unexpected context after arbitration')
         if server.returncode:
             raise SystemExit('MCP server exited abnormally')
         if not restart:
@@ -103,7 +118,8 @@ def main():
     if (platform.system(), platform.machine()) != (expected_system, expected_machine):
         raise SystemExit(f'Requires {expected_label}')
     os.umask(0o077)
-    root = Path.home()/'.local/opt/norma-preview'
+    # A registered 0.4.x client still points to its original executable and NMG1 store.
+    root = Path.home()/'.local/opt'/PREVIEW_NAME
     current = root/'norma'
     if args.install or args.codex_add or args.uninstall:
         if root.is_symlink() or (current.exists() and not current.is_symlink()):
@@ -120,15 +136,15 @@ def main():
         return
     if args.codex_add:
         servers = json.loads(subprocess.check_output(['codex', 'mcp', 'list', '--json']))
-        if any(s['name'] == 'norma-preview' for s in servers):
-            raise SystemExit('Codex already has norma-preview; leaving it unchanged')
+        if any(s['name'] == PREVIEW_NAME for s in servers):
+            raise SystemExit(f'Codex already has {PREVIEW_NAME}, leaving it unchanged')
         if not current.is_symlink() or not current.is_file():
             raise SystemExit('Run --install first')
         parent = Path.home()/'.local/share'
         parent.mkdir(parents=True, exist_ok=True)
-        store = tempfile.mkdtemp(prefix='norma-preview-', dir=parent)
+        store = tempfile.mkdtemp(prefix=PREVIEW_NAME + '-', dir=parent)
         print('New private store:', store, flush=True)
-        subprocess.run(['codex', 'mcp', 'add', 'norma-preview', '--', current,
+        subprocess.run(['codex', 'mcp', 'add', PREVIEW_NAME, '--', current,
                         '--data-dir', store, 'mcp'], check=True)
         return
     if args.install:

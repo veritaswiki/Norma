@@ -13,7 +13,23 @@ priv fn posting_len(p: Posting) -> u64 { match p { .One(_) => 1u64, .Many(r) => 
 priv fn posting_contains(p: Posting, id: u32) -> bool { match p { .One(x) => x == id, .Many(r) => r.contains(id) } }
 priv fn posting_union_into(p: Posting, mut dst: bitmap.Roaring) { match p { .One(x) => { let _ = dst.insert(x) }, .Many(r) => dst.union_with(r) } }
 
-priv fn posting_add<K: std.Eq + std.Hash>(mut m: Map<K, Posting>, move key: K, doc_id: u32) {
+priv fn without_doc(move p: Posting, doc_id: u32) -> Option<Posting> {
+    match move p {
+        .One(first) => if first == doc_id { .None } else { .Some(Posting.One(first)) }
+        .Many(r) => {
+            let _ = r.remove(doc_id)
+            if r.is_empty() { return .None }
+            if r.len() == 1u64 && r.min() is .Some(id) { return .Some(Posting.One(id)) }
+            .Some(Posting.Many(move r))
+        }
+    }
+}
+
+priv fn update_posting<K: std.Eq + std.Hash>(mut m: Map<K, Posting>, move key: K, doc_id: u32, add: bool) {
+    if !add {
+        if m.remove(key) is .Some(p) && without_doc(move p, doc_id) is .Some(kept) { m.insert(move key, move kept) }
+        return
+    }
     let _ = m.update_or_insert(move key, { => Posting.One(doc_id) }, { mut p =>
         let old = std.mem.replace(mut p, Posting.One(0u32))
         p = match move old {
@@ -23,10 +39,15 @@ priv fn posting_add<K: std.Eq + std.Hash>(mut m: Map<K, Posting>, move key: K, d
     })
 }
 
-priv fn trie_posting_add(mut tm: trie.RadixMap<Posting>, key: str, doc_id: u32) {
+priv fn update_trie_posting(mut tm: trie.RadixMap<Posting>, key: str, doc_id: u32, add: bool) {
+    if !add {
+        if tm.remove_str(key) is .Some(p) && without_doc(move p, doc_id) is .Some(kept) { tm.insert_str(key, move kept) }
+        return
+    }
     if !tm.contains_str(key) { tm.insert_str(key, Posting.One(doc_id)); return }
     let .Some(old) = tm.remove_str(key) else { return }
-    if posting_len(old) >= 64u64 { tm.insert_str(key, move old); return }
+    // Apply the 64-document prefix cap in query order. A later insertion
+    // may sort ahead of an existing set member.
     let next = match move old {
         .One(first) => if first == doc_id { Posting.One(first) } else { let r = bitmap.Roaring.new(); let _ = r.insert(first); let _ = r.insert(doc_id); Posting.Many(move r) }
         .Many(r) => { let _ = r.insert(doc_id); Posting.Many(move r) }
@@ -34,11 +55,19 @@ priv fn trie_posting_add(mut tm: trie.RadixMap<Posting>, key: str, doc_id: u32) 
     tm.insert_str(key, move next)
 }
 
-priv fn sym_vocab_add(mut vm: Map<u64, Vec<str>>, h: u64, term: str) {
+priv fn update_sym_vocab(mut vm: Map<u64, Vec<str>>, h: u64, term: str, add: bool) {
+    if !add {
+        let .Some(words) = vm.remove(h) else { return }
+        let kept: Vec<str> = []
+        for w in move words { if w != term { kept.push(move w) } }
+        if !kept.is_empty() { vm.insert(h, move kept) }
+        return
+    }
     let _ = vm.update_or_insert(h, { => [term.clone()] }, { mut vs =>
-        if vs.len() >= 16u64 { return }
+        // Keep a stable order and retain overflow terms so that retiring
+        // a word promotes the same next match as a fresh index.
         for x in vs { if x == term { return } }
-        vs.push(term.clone())
+        vs.push(term.clone()); vs.sort()
     })
 }
 
@@ -62,7 +91,8 @@ priv struct SpaceIndex {
     pub term_postings: Map<str, Posting>, pub concept_postings: Map<u16, Posting>, pub trigram_postings: Map<u32, Posting>,
     pub entity_postings: Map<str, Posting>, pub anchor_postings: Map<str, Posting>,
     pub slot_trie: trie.RadixMap<Posting>, pub sym_vocab: Map<u64, Vec<str>>,
-    pub graph_built: bool, pub graph: graph.CsrUnGraph<(), u16>, pub delta_edges: Map<u32, Vec<(u32, u16)>>,
+    pub graph_built: bool, pub graph: graph.CsrUnGraph<(), u16>,
+    pub graph_entities: Set<str>, pub graph_anchors: Set<str>, pub graph_sources: Set<u32>,
     pub truth_doc_ids: Vec<u32>, pub pending_truth_ids: Vec<u32>, pub tentative_doc_ids: Vec<u32>,
 }
 
@@ -206,35 +236,73 @@ priv fn lookup_claim_idx_raw(claims: [norma_core.Claim], id_first: Map<u64, u64>
     .None
 }
 
-priv fn index_single_doc(mut idx: SpaceIndex, c: norma_core.Claim, cidx: u32, is_tent: bool, corroborated: bool) -> u32 {
-    let did = idx.docs.len().to_u32(); idx.doc_by_cidx.insert(cidx, did)
+// A group's degree controls the weight of every edge. Adding one document
+// can even push the group over the degree limit and remove all of its edges.
+// Track just the participating keys so an affected query can rebuild the
+// graph from live inputs without iterating over all singleton postings.
+priv fn update_graph_posting(mut postings: Map<str, Posting>, mut keys: Set<str>, key: str, did: u32, add: bool, max_deg: u64) -> bool {
+    update_posting(mut postings, key.clone(), did, add)
+    if key.len() < 2u64 { return false }
+    let count = match postings.get_view_str(key) { .Some(p) => posting_len(p), .None => 0u64 }
+    if count >= 2u64 && count <= max_deg {
+        if !keys.contains_str(key) { let _ = keys.insert(key.clone()) }
+        return true
+    }
+    if keys.contains_str(key) { let _ = keys.remove(key); return true }
+    false
+}
+
+priv fn update_entity(mut idx: SpaceIndex, key: str, did: u32, add: bool) {
+    if update_graph_posting(mut idx.entity_postings, mut idx.graph_entities, key, did, add, 64u64) { idx.graph_built = false }
+}
+
+priv fn update_anchor(mut idx: SpaceIndex, key: str, did: u32, add: bool) {
+    if update_graph_posting(mut idx.anchor_postings, mut idx.graph_anchors, key, did, add, 32u64) { idx.graph_built = false }
+}
+
+// Tombstones keep document IDs stable. Remove the old postings as well:
+// candidate caps, inverse document frequency and edit-distance vocabulary
+// all depend on the live set, even when a dead document is never returned.
+priv fn update_doc_postings(mut idx: SpaceIndex, c: norma_core.Claim, did: u32, add: bool) -> norma_core.TextAnalysis {
+    // A parent can arrive after its child or become historical. Resolve
+    // all live causal sources again on the next graph query in either case.
+    if !idx.graph_sources.is_empty() || !c.causes.is_empty() { idx.graph_built = false }
+    if !c.causes.is_empty() {
+        if add { let _ = idx.graph_sources.insert(did) } else { let _ = idx.graph_sources.remove(did) }
+    }
     let sl = std.text.ascii_lower_str(c.slot); let (subj, key) = split_slot_parts(sl)
-    if !sl.is_empty() { trie_posting_add(mut idx.slot_trie, sl, did); posting_add(mut idx.entity_postings, sl.clone(), did) }
-    if !subj.is_empty() && subj != sl { posting_add(mut idx.entity_postings, subj.clone(), did) }
-    if !key.is_empty() { posting_add(mut idx.entity_postings, key.clone(), did) }
+    if !sl.is_empty() { update_trie_posting(mut idx.slot_trie, sl, did, add); update_entity(mut idx, sl, did, add) }
+    if !subj.is_empty() && subj != sl { update_entity(mut idx, subj, did, add) }
+    if !key.is_empty() { update_entity(mut idx, key, did, add) }
     let ta = norma_core.analyze_text(claim_core_text(c, false))
     for t in ta.terms {
         if t.is_empty() { continue }
-        let is_new = !idx.term_postings.contains_str(t)
-        posting_add(mut idx.term_postings, t.clone(), did)
-        if is_new && is_pure_ascii_alpha(t) {
-            sym_vocab_add(mut idx.sym_vocab, std.hash.xxh64(std.bytes.of_str(t), 0u64), t)
-            for dh in norma_core.delete1_hashes(t) { sym_vocab_add(mut idx.sym_vocab, dh, t) }
+        let is_new = add && !idx.term_postings.contains_str(t)
+        update_posting(mut idx.term_postings, t.clone(), did, add)
+        if (is_new || (!add && !idx.term_postings.contains_str(t))) && is_pure_ascii_alpha(t) {
+            update_sym_vocab(mut idx.sym_vocab, std.hash.xxh64(std.bytes.of_str(t), 0u64), t, add)
+            for dh in norma_core.delete1_hashes(t) { update_sym_vocab(mut idx.sym_vocab, dh, t, add) }
         }
     }
-    for cid in ta.concepts { posting_add(mut idx.concept_postings, cid, did) }
-    for g in ta.trigrams { posting_add(mut idx.trigram_postings, g, did) }
+    for cid in ta.concepts { update_posting(mut idx.concept_postings, cid, did, add) }
+    for g in ta.trigrams { update_posting(mut idx.trigram_postings, g, did, add) }
     for e in norma_core.extract_entities(c.slot, c.payload) {
         let el = std.text.ascii_lower_str(e)
-        if !el.is_empty() && el != sl && el != subj && el != key { posting_add(mut idx.entity_postings, el, did) }
+        if !el.is_empty() && el != sl && el != subj && el != key { update_entity(mut idx, el, did, add) }
     }
     for a in c.anchors {
         if norma_core.anchor_path(a) is .Some(path) {
             let pl = std.text.ascii_lower_str(path)
-            if !pl.is_empty() { posting_add(mut idx.anchor_postings, pl.clone(), did) }
-            if std.path.file_name_view(pl) is .Some(bn) && bn != pl { posting_add(mut idx.anchor_postings, bn.to_owned(), did) }
+            if !pl.is_empty() { update_anchor(mut idx, pl, did, add) }
+            if std.path.file_name_view(pl) is .Some(bn) && bn != pl { update_anchor(mut idx, bn.to_owned(), did, add) }
         }
     }
+    ta
+}
+
+priv fn index_single_doc(mut idx: SpaceIndex, c: norma_core.Claim, cidx: u32, is_tent: bool, corroborated: bool) -> u32 {
+    let did = idx.docs.len().to_u32(); idx.doc_by_cidx.insert(cidx, did)
+    let ta = update_doc_postings(mut idx, c, did, true)
     let eff_t = norma_core.effective_trust(c, corroborated)
     idx.docs.push(DocEntry {
         doc_id: did, claim_idx: cidx, term_count: ta.terms.len().to_u32(), concept_count: ta.concepts.len().to_u32(),
@@ -271,12 +339,20 @@ priv fn shadowed_scope_entries(idx: SpaceIndex) -> Vec<norma_core.SlotScopeEntry
     out
 }
 
+priv fn sort_contested(mut entries: Vec<ContestedEntry>) {
+    entries.sort_by { a, b =>
+        let order = std.text.cmp(a.slot, b.slot)
+        if order != .Equal { order } else { std.text.cmp(a.conflict_id, b.conflict_id) }
+    }
+}
+
 priv fn build_space_index_from_items(
     move raw_items: Vec<(u32, bool)>, move contested: Vec<ContestedEntry>, move drifted_indices: Vec<u32>,
     move slot_scopes: Map<str, Vec<(norma_core.Scope, norma_core.ScopeSlotKind)>>,
     move corroborated_ids: Set<str>, claims: [norma_core.Claim],
 ) -> SpaceIndex {
     raw_items.sort_by { a, b => cmp_truth_order(claims[a.0.to_u64()], claims[b.0.to_u64()]) }
+    sort_contested(mut contested)
     let n_docs = raw_items.len()
     let gx: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
     for ce in contested { if ce.scope.specificity() == 0u8 { xor_frontier_item(mut gx, "C", ce.slot, ce.scope, ce.conflict_id) } }
@@ -287,7 +363,8 @@ priv fn build_space_index_from_items(
         contested: move contested, drifted_indices: move drifted_indices, corroborated_ids: move corroborated_ids,
         term_postings: Map.new(), concept_postings: Map.new(), trigram_postings: Map.new(),
         entity_postings: Map.new(), anchor_postings: Map.new(), slot_trie: trie.RadixMap.new(), sym_vocab: Map.new(),
-        graph_built: false, graph: graph.UnGraph.new<(), u16>().to_csr(), delta_edges: Map.new(),
+        graph_built: false, graph: graph.UnGraph.new<(), u16>().to_csr(),
+        graph_entities: Set.new(), graph_anchors: Set.new(), graph_sources: Set.new(),
         truth_doc_ids: Vec.with_capacity(n_docs), pending_truth_ids: [], tentative_doc_ids: [],
     }
     for i in 0u64..n_docs {
@@ -298,21 +375,27 @@ priv fn build_space_index_from_items(
     idx
 }
 
-priv fn add_weighted_posting_edges(postings: Map<str, Posting>, docs: [DocEntry], max_deg: u64, is_anchor: bool, mut edges: Vec<(graph.NodeId, graph.NodeId, u16)>) {
-    postings.for_each { k, p =>
-        if k.len() < 2u64 { return }
-        if p is .Many(r) {
-            let cnt = r.len(); if cnt < 2u64 || cnt > max_deg { return }
-            let raw_ids = r.to_vec(); let ids: Vec<u32> = Vec.with_capacity(raw_ids.len())
-            for id in raw_ids { if id.to_u64() < docs.len() && docs[id.to_u64()].alive { ids.push(id) } }
-            let acnt = ids.len(); if acnt < 2u64 { return }
-            let wf = if is_anchor { 800.0 / std.f64.sqrt(acnt.to_f64()) } else { 700.0 / std.f64.ln(1.0 + acnt.to_f64()) }
-            let wu = wf.to_u64(); let w: u16 = if wu < 10u64 { 10u16 } else if wu > 800u64 { 800u16 } else { wu.to_u16() }
-            let n0 = graph.NodeId.from_u32(ids[0])
-            for i in 1u64..acnt {
-                let ni = graph.NodeId.from_u32(ids[i]); edges.push((n0, ni, w))
-                if i > 1u64 { edges.push((graph.NodeId.from_u32(ids[i - 1u64]), ni, w)) }
-            }
+priv fn cmp_doc_order(docs: [DocEntry], claims: [norma_core.Claim], a: u32, b: u32) -> Ordering {
+    cmp_truth_order(claims[docs[a.to_u64()].claim_idx.to_u64()], claims[docs[b.to_u64()].claim_idx.to_u64()])
+}
+
+priv fn add_weighted_posting_edges(
+    postings: Map<str, Posting>, keys: Set<str>, docs: [DocEntry], claims: [norma_core.Claim],
+    is_anchor: bool, mut edges: Vec<(graph.NodeId, graph.NodeId, u16)>,
+) {
+    let sorted_keys = keys.items(); sorted_keys.sort()
+    for k in sorted_keys {
+        let .Some(.Many(r)) = postings.get_view_str(k) else { continue }
+        // The hub and its neighbours must use the same order as a cold
+        // index, even when documents were appended or replaced out of order.
+        let ids = r.to_vec(); ids.sort_by { a, b => cmp_doc_order(docs, claims, a, b) }
+        let n = ids.len()
+        let wf = if is_anchor { 800.0 / std.f64.sqrt(n.to_f64()) } else { 700.0 / std.f64.ln(1.0 + n.to_f64()) }
+        let wu = wf.to_u64(); let w: u16 = if wu < 10u64 { 10u16 } else if wu > 800u64 { 800u16 } else { wu.to_u16() }
+        let n0 = graph.NodeId.from_u32(ids[0])
+        for i in 1u64..n {
+            let ni = graph.NodeId.from_u32(ids[i]); edges.push((n0, ni, w))
+            if i > 1u64 { edges.push((graph.NodeId.from_u32(ids[i - 1u64]), ni, w)) }
         }
     }
 }
@@ -340,43 +423,22 @@ priv fn collect_causal_targets(idx: SpaceIndex, did: u32, c: norma_core.Claim, c
 priv fn ensure_graph_built(mut idx: SpaceIndex, claims: [norma_core.Claim], id_first: Map<u64, u64>, id_dups: Map<u64, Vec<u64>>) {
     if idx.graph_built { return }
     let edges: Vec<(graph.NodeId, graph.NodeId, u16)> = []
-    add_weighted_posting_edges(idx.entity_postings, idx.docs.view_of(), 64u64, false, mut edges)
-    add_weighted_posting_edges(idx.anchor_postings, idx.docs.view_of(), 32u64, true, mut edges)
-    for i in 0u64..idx.docs.len() {
-        let d = idx.docs[i]; if !d.alive { continue }
+    add_weighted_posting_edges(idx.entity_postings, idx.graph_entities, idx.docs.view_of(), claims, false, mut edges)
+    add_weighted_posting_edges(idx.anchor_postings, idx.graph_anchors, idx.docs.view_of(), claims, true, mut edges)
+    // CSR preserves edge insertion order. A high fan-out traversal may
+    // stop at 256 neighbours, so never rely on hash or insertion order.
+    let sources = idx.graph_sources.items()
+    sources.sort_by { a, b => cmp_doc_order(idx.docs.view_of(), claims, a, b) }
+    for did in sources {
+        let d = idx.docs[did.to_u64()]
         let u = graph.NodeId.from_u32(d.doc_id)
         for pair in collect_causal_targets(idx, d.doc_id, claims[d.claim_idx.to_u64()], claims, id_first, id_dups) {
             edges.push((u, graph.NodeId.from_u32(pair.0), pair.1))
         }
     }
-    idx.graph = match try graph.CsrUnGraph.from_weighted_edges(idx.docs.len(), edges.view_of()) { .Ok(cg) => move cg, .Err(_) => graph.UnGraph.new<(), u16>().to_csr() }
-    idx.delta_edges.clear(); idx.graph_built = true
-}
-
-priv fn add_delta_edge_pair(mut de: Map<u32, Vec<(u32, u16)>>, u: u32, v: u32, w: u16) {
-    if u != v { de.push_entry(u, (v, w)); de.push_entry(v, (u, w)) }
-}
-
-priv fn add_incremental_edges_for_doc(mut idx: SpaceIndex, did: u32, c: norma_core.Claim, claims: [norma_core.Claim], id_first: Map<u64, u64>, id_dups: Map<u64, Vec<u64>>) {
-    if !idx.graph_built { return }
-    for pair in collect_causal_targets(idx, did, c, claims, id_first, id_dups) { add_delta_edge_pair(mut idx.delta_edges, did, pair.0, pair.1) }
-    let sl = std.text.ascii_lower_str(c.slot); let (subj, key) = split_slot_parts(sl)
-    for ek in [sl, subj, key] {
-        if ek.len() < 2u64 { continue }
-        if idx.entity_postings.get_view_str(ek) is .Some(p) && p is .Many(r) {
-            let cnt = r.len()
-            if cnt >= 2u64 && cnt <= 64u64 {
-                let wf = 700.0 / std.f64.ln(1.0 + cnt.to_f64())
-                let w = if wf < 10.0 { 10u16 } else if wf > 700.0 { 700u16 } else { wf.to_u16() }
-                let added: u64 = 0u64
-                for v in r.to_vec() {
-                    if v != did && v.to_u64() < idx.docs.len() && idx.docs[v.to_u64()].alive {
-                        add_delta_edge_pair(mut idx.delta_edges, did, v, w); added += 1u64; if added >= 8u64 { break }
-                    }
-                }
-            }
-        }
-    }
+    let nodes = if edges.is_empty() { 0u64 } else { idx.docs.len() }
+    idx.graph = match try graph.CsrUnGraph.from_weighted_edges(nodes, edges.view_of()) { .Ok(cg) => move cg, .Err(_) => graph.UnGraph.new<(), u16>().to_csr() }
+    idx.graph_built = true
 }
 
 priv fn consider_graph_neighbor(v: u32, w: u16, cur_score: u64, cur_causal: bool, hop: u8, docs: [DocEntry], seed_set: Set<u32>, mut best: Map<u32, (u8, u64, bool)>, mut next_f: Vec<(u32, u64, bool)>) {
@@ -390,14 +452,14 @@ priv fn consider_graph_neighbor(v: u32, w: u16, cur_score: u64, cur_causal: bool
     if keep { best.insert(v, (hop, nscore, via_causal)); next_f.push((v, nscore, via_causal)) }
 }
 
-priv fn graph_expand_hops(idx: SpaceIndex, seeds: [(u32, u64)], max_hops: u8) -> Map<u32, (u8, u64, bool)> {
+priv fn graph_expand_hops(idx: SpaceIndex, claims: [norma_core.Claim], seeds: [(u32, u64)], max_hops: u8) -> Map<u32, (u8, u64, bool)> {
     let best: Map<u32, (u8, u64, bool)> = Map.new()
-    if seeds.len() == 0u64 || (idx.graph.node_count() == 0u64 && idx.delta_edges.is_empty()) { return best }
+    if seeds.len() == 0u64 || idx.graph.node_count() == 0u64 { return best }
     let seed_set: Set<u32> = Set.new(); let frontier: Vec<(u32, u64, bool)> = []
     for s in seeds { let _ = seed_set.insert(s.0); frontier.push((s.0, s.1, false)) }
     let g_nodes = idx.graph.node_count()
     for hop in 1u8..=max_hops {
-        frontier.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        frontier.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { cmp_doc_order(idx.docs.view_of(), claims, a.0, b.0) } }
         let fcap = if frontier.len() < 32u64 { frontier.len() } else { 32u64 }; let next_f: Vec<(u32, u64, bool)> = []
         for fi in 0u64..fcap {
             let (u, cur_sc, cur_c) = frontier[fi]
@@ -407,9 +469,6 @@ priv fn graph_expand_hops(idx: SpaceIndex, seeds: [(u32, u64)], max_hops: u8) ->
                 let wts = match try idx.graph.edge_weights_of(nid) { .Ok(ws) => ws, .Err(_) => [] }
                 let nlen = if nbrs.len() < wts.len() { nbrs.len() } else { wts.len() }
                 for j in 0u64..nlen { consider_graph_neighbor(nbrs[j], wts[j], cur_sc, cur_c, hop, idx.docs.view_of(), seed_set, mut best, mut next_f) }
-            }
-            if idx.delta_edges.get_view(u) is .Some(des) {
-                for pair in des { consider_graph_neighbor(pair.0, pair.1, cur_sc, cur_c, hop, idx.docs.view_of(), seed_set, mut best, mut next_f) }
             }
         }
         frontier = move next_f; if frontier.is_empty() { break }

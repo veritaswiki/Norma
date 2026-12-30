@@ -12,7 +12,7 @@ import tempfile
 import unittest
 import zipfile
 
-from scripts.package_preview import package_preview
+from scripts.package_preview import package_preview, write_archive
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check-mcp-registry.py"
@@ -93,7 +93,7 @@ class McpRegistryTests(unittest.TestCase):
         m_path.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
 
         binary = tmp / "norma"
-        binary.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00" + bytes(44))
+        binary.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00\x3e\x00" + bytes(44))
         bundle = tmp / "target" / f"norma-{version}-linux-x64.mcpb"
         return tmp, binary, bundle
 
@@ -101,6 +101,67 @@ class McpRegistryTests(unittest.TestCase):
         package_preview(
             tmp, "linux-x86_64", binary, dependencies_path=tmp / "dependencies.txt", include_mcpb=True,
         )
+
+    def test_candidate_pair_is_independent_of_the_published_digest(self) -> None:
+        tmp, binary, bundle = self._bundle_fixture()
+        registry = Path("packaging/mcp-registry/server.json")
+        shutil.copy2(REPO_ROOT / registry, tmp / registry)
+        _, pyz, checksum = package_preview(tmp, "linux-x86_64", binary, include_mcpb=True)
+        result = MOD.check_repo(tmp, candidate_bundle=bundle)
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertFalse(MOD.check_repo(tmp, bundle)["ok"])
+        self.assertEqual((tmp / registry).read_bytes(), (REPO_ROOT / registry).read_bytes())
+
+        def rejected(message):
+            result = MOD.check_repo(tmp, candidate_bundle=bundle)
+            self.assertTrue(any("candidate-artifacts" in e and message in e for e in result["errors"]), result)
+
+        with zipfile.ZipFile(pyz) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        self.assertIn(b"refs/tags/v0.0.26", entries["dependencies.txt"])
+        checksum.write_text("bad checksum\n")
+        rejected("checksum")
+        for name, data, message in (
+            ("target.json", b'{"version":"0.4.4"}', "target metadata"),
+            ("__main__.py", b"pass", "installer"),
+            ("norma", b"different binary", "disagree"),
+            ("NOTICE", b"different license", "disagree"),
+            ("unexpected", b"extra file", "unexpected file"),
+        ):
+            with self.subTest(name=name):
+                write_archive(pyz, {**entries, name: data})
+                rejected(message)
+        self._build_bundle(tmp, binary)
+        rejected("dependencies differ")
+
+    def test_malformed_native_tools_fail(self) -> None:
+        tmp = self._copy_fixture()
+        path = tmp / "packaging/mcpb/manifest.json"
+        original = json.loads(path.read_text())
+        tools = original["tools"]
+        for invalid in (None, [*tools[1:], tools[1]], [*tools[1:], None],
+                        [*tools[1:], {**tools[0], "description": "  "}]):
+            with self.subTest(tools=invalid):
+                path.write_text(json.dumps({**original, "tools": invalid}))
+                self.assertTrue(any("mcpb-v2-tools" in e for e in MOD.check_repo(tmp)["errors"]))
+
+    def test_darwin_prebuilt_architecture_and_inventory(self) -> None:
+        tmp, binary, _ = self._bundle_fixture()
+        with self.assertRaisesRegex(ValueError, "arm64 Mach-O"):
+            package_preview(tmp, "darwin-arm64", binary)
+        magic = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+        for invalid in (magic, magic + bytes(24)):
+            binary.write_bytes(invalid)
+            with self.assertRaisesRegex(ValueError, "arm64 Mach-O"):
+                package_preview(tmp, "darwin-arm64", binary)
+        binary.write_bytes(magic + bytes(4) + b"\x02" + bytes(19))
+        digest, pyz, _ = package_preview(tmp, "darwin-arm64", binary)
+        self.assertEqual(digest, package_preview(tmp, "darwin-arm64", binary)[0])
+        with zipfile.ZipFile(pyz) as archive:
+            self.assertEqual(json.loads(archive.read("target.json"))["machine"], "arm64")
+            self.assertIn(b"norma_cli 2.0.0", archive.read("dependencies.txt"))
+        with self.assertRaisesRegex(ValueError, "x86-64 ELF"):
+            package_preview(tmp, "linux-x86_64", binary)
 
     def test_bundle_rejects_modified_license_and_extra_file(self) -> None:
         for change in ("modified license", "extra file"):

@@ -135,6 +135,14 @@ pub fn check_dir_security(data_dir: str) needs { std.sys.Fs } fails { StoreError
     if st.kind == .Symlink { fail StoreError.PermissionDenied { reason: "store directory symlink not permitted" } }
     if st.kind != .Dir { fail StoreError.PermissionDenied { reason: "store path is not a directory" } }
     if (st.mode & 0o077u16) != 0u16 { fail StoreError.PermissionDenied { reason: "directory permissions too permissive (require 0700)" } }
+    // Check before acquiring/creating norma.lock. Never initialize a parallel empty
+    // v2 store in a 0.4.x directory, even when only part of the old store remains.
+    for name in ["nmg1.seg", "nmg1.meta", "nmg1.lock", "nmg1.blobs", "global_seq.wal", "wal_shards"] {
+        match try std.sys.Fs.stat(std.path.join(clean, name)) {
+            .Ok(_) => fail StoreError.RebuildRequired { reason: "legacy 0.4.x store detected, preserve it and use a new empty --data-dir for v2" }
+            .Err(e) => if e.kind != .NotFound { fail io_err(e, "stat-legacy-store") }
+        }
+    }
     for name in ["norma.log", "norma.snap", "norma.blobs", "norma.lock"] { check_file_security(std.path.join(clean, name))? }
 }
 

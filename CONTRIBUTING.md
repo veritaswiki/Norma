@@ -10,9 +10,11 @@ Never post a real store, personal data, private prompts, credentials, or raw log
 
 ## Propose a change
 
+Use synthetic data in disposable stores. Keep private values and paths out of diagnostics. Package capabilities and locked dependencies define the trust boundary. If either changes, review the [product contract](docs/PRODUCT.md) and [security requirements](SECURITY.md).
+
 1. Fork the repository and branch from `main`. Discuss storage formats, public interfaces, capability changes, or new dependencies in an issue before writing a large patch.
 2. Keep each pull request focused. For a bug, add a regression test that fails before the fix and passes afterwards. For documentation, run the examples you touch and keep [README.md](README.md) and [README.zh-CN.md](README.zh-CN.md) in sync.
-3. Run the relevant checks below and report exact exit codes and any skipped checks.
+3. [Choose checks by impact](#run-the-checks) and report exit codes and any skipped checks. For publication, follow the [release checklist](docs/preview-release.md).
 
 Keep pure Causal Merkle-DAG, redaction, concept/trigram, and `NORM/2` projection in `packages/norma_core` (`caps: []`); local 3-file persistence, `ReadOnlyFs`/`FaultFs`, and hybrid recall in `packages/norma_store` (`[.Fs, .Clock]`); 4-tool stdio MCP in `packages/norma_mcp` (`[.Fs, .Clock, .Stdio]`); 5-verb CLI in `packages/norma_cli` (`[.Fs, .Clock, .Env, .Stdio]`, independent of `norma_eval`); and benchmarks/gates in `packages/norma_eval`.
 
@@ -20,26 +22,23 @@ Keep pure Causal Merkle-DAG, redaction, concept/trigram, and `NORM/2` projection
 
 From the repository root, install Blood `0.0.26` (`blood --version`), Clang 16+, Python 3.11+ (with SQLite FTS5 for `verify-memory-value.py`), `jq`, and Bash.
 
-Use `scripts/verify-norma.py` as the single deterministic verification entrypoint and choose the highest applicable tier:
+After cloning, run `bash scripts/fetch-blood-deps.sh` once to populate the dependency cache and workspace receipt. Keep the cache outside the repository. The script checks that the fetch preserved `package.lock`. Run the same command in each clean checkout.
+
+Choose a tier in [the verifier](scripts/verify-norma.py) that covers the change. Each tier includes all lower tiers.
+
+| Tier | Coverage |
+| --- | --- |
+| `l0` | Architecture, frozen dependency check, lint, release and MCP parity, MCP documentation |
+| `l1` | Package tests and seeded property tests |
+| `l2` | Frozen release builds, multi-client CLI/MCP tests, Truth-Decay, G01–G10, memory value, [bilingual domain recall](docs/domain-recall.md), state replay, [transcript retrieval](docs/session-eval.md) and MCP tool calling |
+| `l3` | Release property and evaluation package tests, G11–G21 and the simulated power-loss sweep |
 
 ```bash
-# l0: arch-check, blood check --frozen, blood lint (0 findings), release/MCP parity, MCP docs
-python3 -B scripts/verify-norma.py --tier l0 --json
-
-# l1: l0 + production package tests + seeded std.Tape property tests (0:8)
 python3 -B scripts/verify-norma.py --tier l1 --json
-
-# l2: l1 + release builds (norma, norma-eval), Truth-Decay, G01-G10, memory-value & MCP tool-calling tests
-python3 -B scripts/verify-norma.py --tier l2 --json
-
-# l3: l2 + release property tests (--seeds 0:32), G11-G17, and SimFs sim_fs_cut_sweep() crash proof
-python3 -B scripts/verify-norma.py --tier l3 --json
 ```
 
-Pass `--include-perf` with `--tier l3` on an idle host to also run the combined `--ultra-strict` (`G01`–`G17`) gate pass:
+For a combined performance run on an idle machine, use `--tier l3 --include-perf` to run all 21 gates together.
 
-```bash
-python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
-```
+For end-to-end checks, use the [CLI walkthrough](README.md#try-the-cli) for conflict handling, the [MCP examples](docs/mcp.md) for stdio, or the [v2 candidate instructions](docs/source-preview.md#test-a-local-linux-candidate) for packaging. The preview scripts are [package-linux.sh](scripts/package-linux.sh) and [test-preview.sh](scripts/test-preview.sh). Check release assets and the static site with `python3 -B scripts/check-release-parity.py --repo . --json`.
 
-When running multiple `blood` invocations in parallel, pass `--db /tmp/blood-db-<worker>` (or `--blood-db` to `verify-norma.py`) so compiler databases do not contend. Never relax gates in `arch-check.sh`, `verify-norma.py`, `check-release-parity.py`, `check-mcp-registry.py`, or `norma_eval`; fix the root cause instead.
+Use `--keep-going` for independent checks. A failed release build blocks tests that would use a stale binary. For parallel runs, give each worker its own database path with `blood --db` or `verify-norma.py --blood-db`. Investigate failures before changing acceptance criteria.

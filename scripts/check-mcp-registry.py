@@ -18,6 +18,11 @@ import stat
 import sys
 import zipfile
 
+if __name__ == "__main__" and not __package__:
+    from package_preview import TARGETS, check_executable_header, locked_dependencies
+else:
+    from scripts.package_preview import TARGETS, check_executable_header, locked_dependencies
+
 EXPECTED_NAME = "io.github.veritaswiki/norma"
 EXPECTED_REPO_URL = "https://github.com/veritaswiki/Norma"
 V2_MCP_TOOLS = frozenset({"mem_claim", "mem_project", "mem_deref", "mem_inspect"})
@@ -109,15 +114,49 @@ def check_bundle_contents(bundle: Path, repo_root: Path, digest: str) -> None:
         if executable.external_attr >> 16 != 0o100755:
             raise ValueError("server/norma must be a regular executable with mode 0755")
         with archive.open(executable) as stream:
-            header = stream.read(20)
-        if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-            raise ValueError("expected a little-endian x86-64 ELF executable")
+            check_executable_header("linux-x86_64", stream.read(64))
+
+
+def check_candidate_pair(bundle: Path, repo_root: Path, version: str) -> str:
+    """Validate local Linux artifacts before a release URL or public digest exists."""
+    if bundle.name != f"norma-{version}-linux-x64.mcpb":
+        raise ValueError("candidate filename must match the workspace version and platform")
+    digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    check_bundle_contents(bundle, repo_root, digest)
+    pyz = bundle.with_name(f"norma-{version}-linux-x86_64.pyz")
+    pyz_digest = hashlib.sha256(pyz.read_bytes()).hexdigest()
+    if pyz.with_suffix(".pyz.sha256").read_text(encoding="ascii").split() != [pyz_digest, pyz.name]:
+        raise ValueError("zipapp checksum file does not match its bytes and filename")
+    with zipfile.ZipFile(bundle) as native, zipfile.ZipFile(pyz) as preview:
+        common = set(native.namelist()) - {"manifest.json", "server/norma"}
+        expected = common | {"target.json", "__main__.py", "norma"}
+        if sorted(preview.namelist()) != sorted(expected):
+            raise ValueError("missing, duplicate or unexpected file in zipapp")
+        if any(stat.S_ISLNK(entry.external_attr >> 16) for entry in preview.infolist()):
+            raise ValueError("zipapp contains a symlink")
+        metadata = json.loads(preview.read("target.json"))
+        target = {"target": "linux-x86_64", "version": version, **TARGETS["linux-x86_64"]}
+        if metadata != target:
+            raise ValueError("zipapp target metadata differs from the workspace or platform")
+        if native.read("dependencies.txt") != locked_dependencies(repo_root, version):
+            raise ValueError("candidate dependencies differ from package.lock")
+        if preview.read("__main__.py") != (repo_root / "scripts/preview.py").read_bytes():
+            raise ValueError("zipapp installer differs from the release source")
+        if preview.getinfo("norma").external_attr >> 16 != 0o100755:
+            raise ValueError("zipapp norma must be a regular executable with mode 0755")
+        for dst in sorted(common | {"norma"}):
+            src = "server/norma" if dst == "norma" else dst
+            if native.getinfo(src).file_size != preview.getinfo(dst).file_size or native.read(src) != preview.read(dst):
+                raise ValueError(f"candidate archives disagree on {dst}")
+    return f"{bundle.name} sha256={digest}, {pyz.name} sha256={pyz_digest}"
 
 
 def check_repo(
     repo_root: Path,
     bundle: Path | None = None,
     require_workspace_match: bool = False,
+    *,
+    candidate_bundle: Path | None = None,
 ) -> dict[str, object]:
     errors: list[str] = []
     checks: list[dict[str, object]] = []
@@ -281,15 +320,25 @@ def check_repo(
         )
         record("mcpb-launch", launch_ok, "expected native stdio server and required private directory")
         if semver_tuple(mcpb_version) >= (2, 0, 0):
-            declared_tools = {
-                t.get("name") for t in manifest.get("tools", []) if isinstance(t, dict)
-            }
-            tools_ok = declared_tools == V2_MCP_TOOLS
+            declared = manifest.get("tools")
+            tools_ok = (
+                isinstance(declared, list) and len(declared) == len(V2_MCP_TOOLS)
+                and all(isinstance(t, dict) and isinstance(t.get("name"), str)
+                        and isinstance(t.get("description"), str) and t["description"].strip() for t in declared)
+                and {t["name"] for t in declared} == V2_MCP_TOOLS
+            )
             record(
                 "mcpb-v2-tools",
                 tools_ok,
-                f"tools={sorted(declared_tools)}" if tools_ok else f"expected {sorted(V2_MCP_TOOLS)}, got {sorted(declared_tools)}",
+                f"expected exactly one description for each of {sorted(V2_MCP_TOOLS)}",
             )
+
+    if candidate_bundle is not None:
+        try:
+            detail = check_candidate_pair(candidate_bundle, repo_root, workspace_version)
+            record("candidate-artifacts", True, detail)
+        except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
+            record("candidate-artifacts", False, str(exc))
 
     if bundle is not None:
         try:
@@ -344,7 +393,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--repo", type=Path, default=Path("."), help="Path to the Norma repository root.")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
-    parser.add_argument("--bundle", type=Path, help="Verify the exact native .mcpb name and digest.")
+    artifact = parser.add_mutually_exclusive_group()
+    artifact.add_argument("--bundle", type=Path, help="Verify a published MCPB against server.json.")
+    artifact.add_argument("--candidate-bundle", type=Path,
+                          help="Check a workspace MCPB, sibling Linux zipapp and both .sha256 files before publication.")
     parser.add_argument(
         "--require-workspace-match",
         action="store_true",
@@ -352,7 +404,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    result = check_repo(args.repo.resolve(), args.bundle, args.require_workspace_match)
+    result = check_repo(args.repo.resolve(), args.bundle, args.require_workspace_match,
+                        candidate_bundle=args.candidate_bundle)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=False))
     else:

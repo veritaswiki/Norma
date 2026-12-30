@@ -1,0 +1,597 @@
+"""Exercise real CLI and stdio processes sharing only a private, synthetic store."""
+
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from scripts.memory_eval.eval_mcp_tool_calling import McpStdioClient, sanitized_env
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = str(Path(os.environ.get("NORMA_BIN", ROOT / "target/release/norma")).resolve())
+LEGACY = ROOT / "scripts/fixtures/legacy"
+SLOT = "svc:api.port"
+QUERY = "svc:api port"
+
+
+def fingerprint(directory):
+    """Include the directory itself so even creating then removing a file is visible."""
+    return {
+        p.name: (p.stat().st_mode, p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+        for p in [directory, *directory.iterdir()]
+    }
+
+
+class ClientConsistency(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = Path(tmp.name) / "store"
+        self.store.mkdir(mode=0o700)
+        self.env = sanitized_env(tmp.name)
+
+    def mcp(self, *, read_only=False):
+        return McpStdioClient(BIN, str(self.store), self.env, 10, read_only=read_only)
+
+    def cli(self, *args, store=None, error=None):
+        proc = subprocess.run(
+            [BIN, "--data-dir", store or self.store, *args, "--json"], env=self.env, input="",
+            capture_output=True, text=True, timeout=10,
+        )
+        if error is not None:
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(error, proc.stderr)
+            return
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def call(self, client, name, *, error=None, **args):
+        ok, payload, message = client.call_tool(name, {"space": "default", **args})
+        if error is not None:
+            self.assertFalse(ok)
+            self.assertIn(error, message)
+            return
+        self.assertTrue(ok, message)
+        return payload
+
+    def claim(self, value, *extra, **kwargs):
+        return self.cli("claim", "--slot", SLOT, "--value", value, *extra, **kwargs)
+
+    def project(self, client):
+        return self.call(client, "mem_project", query=QUERY, max_tokens=256)
+
+    def test_stale_writers_restart_and_arbitration(self):
+        first = self.claim("8080")["claim"]
+        self.claim("5555", "--space", "other")
+        with self.mcp() as client:
+            read = self.project(client)
+            self.assertEqual(read["head_seq"], self.cli("project", "--query", QUERY)["head_seq"])
+            self.assertIn('"8080"', read["full_text"])
+            update = self.claim("9090", "--causes", first["id"])
+            self.assertEqual(update["superseded_ids"], [first["id"]])
+            current = self.project(client)
+            self.assertIn('"9090"', current["full_text"])
+            self.assertNotIn('"8080"', current["full_text"])
+            for arguments in ({"causes": [first["id"]]}, {"read_cut_seq": read["head_seq"]}):
+                self.call(client, "mem_claim", slot=SLOT, value="7070",
+                          error="stale resurrection blocked", **arguments)
+            self.assertEqual(self.project(client)["head_seq"], current["head_seq"])
+            # A fresh read of the same slot can replace it even after a write elsewhere.
+            self.claim("6666", "--space", "another")
+            newer = self.call(client, "mem_claim", slot=SLOT, value="9091", read_cut_seq=current["head_seq"])
+            self.assertEqual(newer["superseded_ids"], [update["claim"]["id"]])
+            self.claim("7070", "--read-cut-seq", str(current["head_seq"]), error="stale resurrection blocked")
+            self.claim("7070", "--causes", update["claim"]["id"], error="stale resurrection blocked")
+            fork = self.claim("7070", "--read-cut-seq", "0")
+            self.assertEqual(fork["status"], "contested")
+            for resp in (self.project(client), self.cli("project", "--query", QUERY)):
+                self.assertIn("!CONFLICT", resp["full_text"])
+                self.assertIn("ARBITRATION_REQUIRED", resp["full_text"])
+                for value in ("8080", "9090", "9091", "7070"):
+                    self.assertNotIn(f'"{value}"', resp["full_text"])
+            self.cli("admin", "compact")
+            self.assertIn("!CONFLICT", self.project(client)["full_text"])
+
+        with self.mcp() as restarted:
+            self.call(restarted, "mem_claim", frame_id="old-frame", slot=SLOT, value="7070", error="frame_id")
+            status = self.call(restarted, "mem_inspect", list_contested=True)
+            conflict, = status["contested"]
+            self.assertEqual(conflict["conflict_id"], fork["conflict_id"])
+            self.assertCountEqual(conflict["tip_ids"], [fork["claim"]["id"], newer["claim"]["id"]])
+            # Replacing only one of two live tips leaves the other intact.
+            partial = self.call(restarted, "mem_claim", slot=SLOT, value="7071", causes=[fork["claim"]["id"]])
+            self.assertEqual(partial["status"], "contested")
+            live, = self.cli("inspect", "--contested")["contested"]
+            self.assertCountEqual(live["tip_ids"], [partial["claim"]["id"], newer["claim"]["id"]])
+            merged = self.claim("9443", "--causes", ",".join(live["tip_ids"]))
+            self.assertCountEqual(merged["superseded_ids"], live["tip_ids"])
+            self.assertIn('"9443"', self.project(restarted)["full_text"])
+            self.assertNotIn("!CONFLICT", self.project(restarted)["full_text"])
+            self.assertIn('"5555"', self.call(restarted, "mem_project", space="other", query=QUERY)["full_text"])
+        self.assertEqual(self.cli("inspect", "--space", "default")["counts"]["active"], 1)
+        self.assertIn('"9443"', self.cli("project", "--query", QUERY)["full_text"])
+
+    def test_future_cut_cannot_supersede_unobserved_claims(self):
+        self.claim("8080")
+        with self.mcp() as client:
+            self.call(client, "mem_claim", slot=SLOT, value="9090", read_cut_seq=2, error="read_cut_seq")
+            self.claim("9090", "--read-cut-seq", "2", error="read_cut_seq")
+            self.assertEqual(self.project(client)["head_seq"], 1)
+
+    def test_idempotency_keys_are_local_to_each_space(self):
+        with self.mcp() as client:
+            for i, space in enumerate(("red", "blue"), 1):
+                args = dict(space=space, slot=SLOT, value=f"entry-{i}", idempotency_key="retry")
+                result = self.call(client, "mem_claim", **args)
+                self.assertEqual(result["claim"]["space"], space)
+                self.assertEqual(result["claim"]["seq"], i)
+                self.assertEqual(self.call(client, "mem_claim", **args), result)
+            self.assertEqual(self.project(client)["head_seq"], 2)
+
+    def test_projection_keys_preserve_space_and_scope_boundaries(self):
+        with self.mcp() as client:
+            for delimiter in ("|default|global|", "\0default\0"):
+                space = f"red{delimiter}topic"
+                self.call(client, "mem_claim", space=space, slot="topic.port", value="private")
+                source = self.call(client, "mem_project", space=space, query="port")
+                self.assertIn("private", source["full_text"])
+                other = self.call(client, "mem_project", space="red", query=f"topic{delimiter}port")
+                self.assertEqual(other["space"], "red")
+                self.assertNotIn("private", other["full_text"])
+                self.assertEqual(other["hits"], [])
+
+            scopes = [{"workspace": "work/r:api"}, {"workspace": "work", "repo": "api"}]
+            for i, scope in enumerate(scopes):
+                self.call(client, "mem_claim", slot=SLOT, value=f"value-{i}", **scope)
+            hashes = set()
+            for i, scope in enumerate(scopes):
+                # Reuse both the full frame and prefix caches.
+                for query in (QUERY, "port"):
+                    frame = self.call(client, "mem_project", query=query, **scope)
+                    self.assertIn(f"value-{i}", frame["full_text"])
+                    self.assertNotIn(f"value-{1-i}", frame["full_text"])
+                    hashes.add(frame["frontier_hash"])
+            self.assertEqual(len(hashes), 2)
+
+    def test_ambiguous_names_acronyms_negation_and_preference_reversal(self):
+        with self.mcp() as writer:
+            for slot, value in [
+                ("springfield.illinois", "central"), ("springfield.massachusetts", "eastern"),
+                ("大同.山西", "北方"), ("大同.台北", "南方"),
+                ("build.cdn", "cache"), ("sales.cdn", "contacts"),
+            ]:
+                self.call(writer, "mem_claim", slot=slot, value=value)
+            self.call(writer, "mem_claim", slot="mail.marketing", kind="rule", forbid=True,
+                      rule="不要发送营销邮件", redirect="只发交易回执")
+            first = self.call(writer, "mem_claim", slot="profile.language", session="first", value="English")
+            self.call(writer, "mem_claim", slot="profile.language", session="second", value="简体中文",
+                      causes=[first["claim"]["id"]])
+        with self.mcp(read_only=True) as reader:
+            for query, expected in [("Springfield Illinois", "springfield.illinois"),
+                                    ("山西大同", "大同.山西"), ("sales CDN", "sales.cdn"),
+                                    ("营销邮件", "mail.marketing"), ("profile language", "profile.language")]:
+                frame = self.call(reader, "mem_project", query=query, max_tokens=256)
+                self.assertEqual(frame["hits"][0]["slot"], expected)
+                if query == "营销邮件":
+                    self.assertIn("!FORBID", frame["full_text"])
+                    self.assertIn('=> USE "只发交易回执"', frame["full_text"])
+                if query == "profile language":
+                    self.assertIn("简体中文", frame["full_text"])
+                    self.assertNotIn("English", frame["full_text"])
+
+    def test_related_hits_match_a_fresh_reader_after_updates(self):
+        names = "violet lavender magnolia verbena hibiscus narcissus chamomile camellia".split()
+
+        def projections(client):
+            return [self.call(client, "mem_project", query=q, max_tokens=512, limit=16) for q in names]
+
+        with self.mcp() as writer:
+            ids = []
+            for i, name in enumerate(names):
+                claim = self.call(writer, "mem_claim", slot=f"orchard.{name}", value=f"garden{i}")
+                ids.append(claim["claim"]["id"])
+                if i == 1:
+                    hits = self.call(writer, "mem_project", query=names[0])["hits"]
+                    self.assertIn("graph", hits[1]["channels"])
+            for step in ("append", "replace", "fork"):
+                if step != "append":
+                    causes = [ids[3]] if step == "replace" else []
+                    self.call(writer, "mem_claim", slot="orchard.verbena", value=step, causes=causes)
+                warm = projections(writer)
+                with self.mcp(read_only=True) as reader:
+                    cold = projections(reader)
+                for name, first, second in zip(names, warm, cold, strict=True):
+                    with self.subTest(step=step, name=name):
+                        self.assertEqual(first["hits"], second["hits"])
+                        self.assertEqual(first["full_text"], second["full_text"])
+
+    def test_candidate_limits_use_the_same_order_after_restart(self):
+        # Exercise the empty-query cap, the edit-distance vocabulary cap and
+        # the fallback for a term shared by more than 512 live documents.
+        cases = [
+            ("empty", "", [(f"case{i:04d}", "plain") for i in range(80)]),
+            ("typo", "bryntx", [(f"case{i:04d}", "brynt" + chr(97 + i)) for i in reversed(range(22))]),
+            ("common", "zz", [(f"case{i:04d}", "zz") for i in reversed(range(527))]),
+        ]
+        for space, query, facts in cases:
+            with self.subTest(space=space), self.mcp() as writer:
+                args = dict(space=space, query=query, max_tokens=512, limit=16)
+                for i, (slot, value) in enumerate(facts):
+                    result = self.call(writer, "mem_claim", space=space, slot=slot, value=value)
+                    if i == 0:
+                        first = result["claim"]["id"]
+                    if i == 1:
+                        self.call(writer, "mem_project", **args)
+                if space == "typo":
+                    self.call(writer, "mem_claim", space=space, slot=facts[0][0], value="unrelated", causes=[first])
+                warm = self.call(writer, "mem_project", **args)
+                self.assertTrue(warm["hits"])
+                with self.mcp(read_only=True) as reader:
+                    cold = self.call(reader, "mem_project", **args)
+                self.assertEqual(warm["hits"], cold["hits"])
+                self.assertEqual(warm["full_text"], cold["full_text"])
+
+    def test_graph_prefix_and_explanation_cutoffs_survive_restart(self):
+        def project(client, space, query, **extra):
+            return self.call(client, "mem_project", space=space, query=query, max_tokens=512, **extra)
+
+        def compare(writer, space, query, **extra):
+            warm = project(writer, space, query, **extra)
+            with self.mcp(read_only=True) as reader:
+                self.assertEqual(warm, project(reader, space, query, **extra))
+            return warm
+
+        with self.mcp() as writer:
+            parent = self.call(writer, "mem_claim", space="graph", slot="birthplace", value="hydrology")
+            project(writer, "graph", "birthplace")
+            for i in reversed(range(290)):
+                self.call(writer, "mem_claim", space="graph", slot=f"planet{i:04d}", value="none",
+                          causes=[parent["claim"]["id"]])
+            with self.subTest(space="graph"):
+                frame = compare(writer, "graph", "birthplace", limit=16)
+                self.assertIn("graph", frame["hits"][1]["channels"])
+
+            for i in range(72):
+                self.call(writer, "mem_claim", space="set", slot="roster", value=f"child{i}", cardinality="set")
+                if i == 65:
+                    project(writer, "set", "ros")
+            with self.subTest(space="set"):
+                frame = compare(writer, "set", "ros", limit=100)
+                self.assertEqual(len(frame["hits"]), 64)
+
+            for i in reversed(range(40)):
+                self.call(writer, "mem_claim", space="ideas", slot=f"acorn{i:03d}.port", value="client",
+                          trust="hypothesis")
+                if i == 38:
+                    project(writer, "ideas", "port")
+            with self.subTest(space="ideas"):
+                frame = compare(writer, "ideas", "port", explain=True, verbose=True)
+                self.assertEqual(len(frame["explanation"]["excluded"]), 32)
+
+    def test_conflicts_and_inspect_lists_are_stable_before_applying_limits(self):
+        def read(client):
+            frame = self.call(client, "mem_project", query="", include_evidence=True)
+            status = self.call(client, "mem_inspect", list_contested=True, list_tentative=True,
+                               list_drifted=True, limit=2)
+            return frame, status
+
+        with self.mcp() as writer:
+            names = ("violet", "orange", "green", "blue")
+            # Expiration invalidates a cached space. Warm it after the
+            # leases so that adding the conflicts really is incremental.
+            for name in names:
+                self.call(writer, "mem_claim", slot=f"lease.{name}", value=name, lease_seconds=0)
+            read(writer)
+            for name in names:
+                for color in ("light", "dark"):
+                    self.call(writer, "mem_claim", slot=f"theme.{name}", value=color)
+                self.call(writer, "mem_claim", slot=f"idea.{name}", value=name, trust="hypothesis")
+            frame, status = read(writer)
+            with self.mcp(read_only=True) as reader:
+                cold, reopened = read(reader)
+        self.assertEqual(len(frame["conflicts"]), 4)
+        for key, prefix in (("contested", "theme"), ("tentative", "idea"), ("drifted", "lease")):
+            with self.subTest(key=key):
+                self.assertEqual([x["slot"] for x in status[key]], [f"{prefix}.blue", f"{prefix}.green"])
+                self.assertEqual(status[key], reopened[key])
+        self.assertEqual(frame, cold)
+
+    def test_provenance_stays_in_space(self):
+        parent = self.claim("8080")["claim"]["id"]
+        child = self.claim("8443", "--causes", parent, "--space", "other")["claim"]["id"]
+        with self.mcp() as client:
+            resp = self.call(client, "mem_deref", space="other", ids=[parent, child], include_provenance=True)
+            self.assertEqual(resp["not_found"], [parent])
+            self.assertEqual([c["id"] for c in resp["claims"]], [child])
+            self.assertEqual(resp["provenance"], [])
+
+    def test_deref_bounds_provenance_and_keeps_most_recent_ancestors(self):
+        with self.mcp() as client:
+            chain = []
+            for i in range(48):
+                result = self.call(client, "mem_claim", slot=SLOT, value=f"port-{i}", causes=chain[-1:])
+                chain.append(result["claim"]["id"])
+            result = self.call(client, "mem_deref", ids=chain[-1:], include_provenance=True)
+            self.assertTrue(result["truncated"])
+            self.assertEqual(result["claims"][0]["id"], chain[-1])
+            ancestors = [c["id"] for c in result["provenance"]]
+            self.assertTrue(ancestors)
+            self.assertEqual(ancestors, chain[-2::-1][:len(ancestors)])
+            size = sum(len(json.dumps(c, separators=(",", ":")).encode())
+                       for c in result["claims"] + result["provenance"])
+            self.assertEqual(result["total_bytes"], size)
+            self.assertLessEqual(size, 16384)
+
+    def test_small_blob_limit_does_not_discard_explicit_claims(self):
+        with self.mcp() as client:
+            claim = self.call(client, "mem_claim", kind="blob", slot="test.data", hint="check", blob_data="synthetic")["claim"]
+            blob_id, = claim["blobs"]
+            for ids in ([claim["id"], blob_id], [blob_id, claim["id"]]):
+                result = self.call(client, "mem_deref", ids=ids, byte_limit=3)
+                self.assertEqual(result["claims"][0]["id"], claim["id"])
+                self.assertEqual(result["blobs"][0]["text_utf8"], "syn")
+                self.assertTrue(result["truncated"])
+
+    def test_rejected_claims_do_not_persist_blob_data(self):
+        first = self.claim("8080")["claim"]["id"]
+        self.claim("9090", "--causes", first)
+        before = fingerprint(self.store)
+        with self.mcp() as client:
+            args = dict(slot=SLOT, kind="blob", blob_data="uncommitted payload")
+            self.call(client, "mem_claim", **args, error="hint")
+            self.call(client, "mem_claim", **args, hint="test", read_cut_seq=3, error="read_cut_seq")
+            self.call(client, "mem_claim", **args, hint="test", causes=[first], error="stale resurrection blocked")
+            self.call(client, "mem_claim", slot=SLOT, value="long note " * 600, causes=[first],
+                      error="stale resurrection blocked")
+            self.assertEqual(self.call(client, "mem_inspect")["total_blobs"], 0)
+        self.cli("claim", "--slot", SLOT, "--kind", "blob", "--hint", "test", "--blob-data", "uncommitted",
+                 "--causes", first, error="stale resurrection blocked")
+        self.assertEqual(fingerprint(self.store), before)
+
+    def test_utf8_blob_pages_are_bounded_and_lossless(self):
+        data = '中文🙂"\n' * 2600
+        with self.mcp() as client:
+            claim = self.call(client, "mem_claim", slot="run.log", kind="blob", hint="test", blob_data=data)["claim"]
+            blob_id, = claim["blobs"]
+            short = self.call(client, "mem_deref", ids=[blob_id], byte_limit=8)["blobs"][0]
+            self.assertEqual(short["text_utf8"], "中文")
+            self.assertEqual(short["byte_len"], 6)
+            offset, chunks = 0, []
+            while offset < len(data.encode()):
+                result = self.call(client, "mem_deref", ids=[blob_id], byte_offset=offset)
+                self.assertLessEqual(len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()), 16384)
+                page, = result["blobs"]
+                self.assertEqual(page["byte_offset"], offset)
+                chunks.append(page["text_utf8"])
+                self.assertEqual(page["byte_len"], len(chunks[-1].encode()))
+                self.assertGreater(page["byte_len"], 0)
+                offset += page["byte_len"]
+                self.assertEqual(page["truncated"], offset < len(data.encode()))
+            self.assertEqual("".join(chunks), data)
+
+    def test_mixed_binary_deref_charges_both_claim_and_slice(self):
+        path = self.store.parent / "sample.bin"
+        path.write_bytes(b"\xff" * 20_000)
+        claim = self.cli("claim", "--kind", "blob", "--slot", "run.binary", "--hint", "test",
+                         "--blob-file", path)["claim"]
+        with self.mcp(read_only=True) as client:
+            result = self.call(client, "mem_deref", ids=[claim["id"], *claim["blobs"]])
+            self.assertLessEqual(result["total_bytes"], 16384)
+            self.assertTrue(result["truncated"])
+            self.assertEqual(len(result["claims"]), 1)
+            page, = result["blobs"]
+            self.assertFalse(page.get("text_utf8"))
+            self.assertGreater(page["byte_len"], 0)
+            self.assertLess(page["byte_len"], 16384)
+
+    def test_oversized_mcp_hit_lists_keep_top_results_and_report_clipping(self):
+        with self.mcp() as client:
+            for i in range(256):
+                self.call(client, "mem_claim", slot=f"session.document{i}.longitudinal_observation",
+                          value=f"hydrology sample {i}")
+            args = dict(query="hydrology", max_tokens=256)
+            expected = self.call(client, "mem_project", limit=8, **args)
+            clipped = self.call(client, "mem_project", limit=256, **args)
+            self.assertEqual(len(expected["hits"]), 8)
+            self.assertEqual(clipped["hits"][:8], expected["hits"])
+            self.assertLess(len(clipped["hits"]), 256)
+            self.assertTrue(clipped["truncated"])
+            self.assertEqual(clipped["full_text"], expected["full_text"])
+            self.assertLessEqual(len(json.dumps(clipped, ensure_ascii=False, separators=(",", ":")).encode()), 32768)
+
+    def test_two_writers_can_append_without_reading_after_open_or_compaction(self):
+        with self.mcp() as first, self.mcp() as second:
+            initial = self.call(first, "mem_claim", slot=SLOT, value="8080")
+            observed = self.call(second, "mem_claim", slot="peer.host", value="edge")
+            self.assertEqual(observed["claim"]["seq"], 2)
+            self.cli("admin", "compact")
+            updated = self.call(first, "mem_claim", slot=SLOT, value="9090", causes=[initial["claim"]["id"]])
+            self.assertEqual(updated["claim"]["seq"], 3)
+            self.assertIn('"9090"', self.project(second)["full_text"])
+
+            def append(client, prefix):
+                return [self.call(client, "mem_claim", slot=f"{prefix}.key{i}", value=str(i))["claim"]["seq"]
+                        for i in range(12)]
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a = pool.submit(append, first, "first")
+                b = pool.submit(append, second, "second")
+                self.assertCountEqual(a.result() + b.result(), range(4, 28))
+            for client in (first, second):
+                self.assertEqual(self.call(client, "mem_inspect")["counts"]["active"], 26)
+        self.assertEqual(self.cli("inspect", "--doctor")["head_seq"], 27)
+
+    def test_duplicate_blob_does_not_hold_the_writer_lock(self):
+        with self.mcp() as writer:
+            for i in range(2):
+                self.call(writer, "mem_claim", slot=f"build.log{i}", kind="blob", hint="build", blob_data="same")
+            status = self.cli("inspect")
+            self.assertEqual(status["total_blobs"], 1)
+            self.assertEqual(status["total_claims"], 2)
+
+    def test_directory_sync_is_idempotent_and_concurrent_in_both_directions(self):
+        peer = self.store.parent / "peer"
+        peer.mkdir(mode=0o700)
+        self.claim("8080")
+        self.assertEqual(self.cli("admin", "sync", self.store)["merged_added"], 0)
+        self.claim("7070", store=peer)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(self.cli, "admin", "sync", peer)
+            b = pool.submit(self.cli, "admin", "sync", self.store, store=peer)
+            self.assertEqual(a.result()["merged_added"], 1)
+            self.assertEqual(b.result()["merged_added"], 1)
+        self.assertEqual(self.cli("admin", "sync", peer)["merged_added"], 0)
+        left, = self.cli("inspect", "--contested")["contested"]
+        right, = self.cli("inspect", "--contested", store=peer)["contested"]
+        self.assertEqual(left["conflict_id"], right["conflict_id"])
+
+    def test_jsonl_round_trip_scopes_claims_and_their_referenced_blobs(self):
+        peer = self.store.parent / "receiver"
+        peer.mkdir(mode=0o700)
+        exported = self.store.parent / "all.jsonl"
+        blobs = {}
+        for space in ("blue", "red"):
+            result = self.cli("claim", "--kind", "blob", "--space", space, "--slot", "build.log",
+                              "--hint", "build", "--blob-data", f"payload {space}")
+            blobs[space], = result["claim"]["blobs"]
+        self.claim("_norma_blob", "--space", "blue")
+        report = self.cli("admin", "export", "--out", exported)
+        self.assertEqual((report["claims_exported"], report["blobs_exported"]), (3, 2))
+        stream = subprocess.check_output(
+            [BIN, "--data-dir", self.store, "admin", "export", "--out", "-"],
+            env=self.env, stdin=subprocess.DEVNULL, timeout=10,
+        )
+        self.assertEqual(stream, exported.read_bytes())
+        self.assertEqual(exported.stat().st_mode & 0o777, 0o600)
+        subset = self.store.parent / "blue.jsonl"
+        self.cli("admin", "export", "--space", "blue", "--out", subset)
+        self.assertEqual(len(subset.read_text().splitlines()), 3)
+        self.assertNotIn(blobs["red"], subset.read_text())
+
+        before = fingerprint(peer)
+        for mode in ("--verify-only", "--dry-run"):
+            preview = self.cli("admin", "import", exported, "--space", "blue", mode, store=peer)
+            self.assertEqual(preview["claims_imported"], 2)
+            self.assertEqual(fingerprint(peer), before)
+        for expected in ((2, 1), (0, 0)):
+            synced = self.cli("admin", "sync", exported, "--space", "blue", store=peer)
+            self.assertEqual((synced["merged_added"], synced["blobs_synced"]), expected)
+        status = self.cli("inspect", store=peer)
+        self.assertEqual((status["total_claims"], status["total_blobs"]), (2, 1))
+        found = self.cli("deref", blobs["red"], blobs["blue"], store=peer)
+        self.assertEqual(found["not_found"], [blobs["red"]])
+        self.assertEqual(found["blobs"][0]["text_utf8"], "payload blue")
+        self.assertIn('"_norma_blob"', self.cli("project", "--space", "blue", "--query", QUERY, store=peer)["full_text"])
+        self.assertEqual(self.cli("admin", "import", exported, "--space", "red", store=peer)["claims_imported"], 1)
+        self.assertEqual(self.cli("inspect", store=peer)["total_blobs"], 2)
+
+    def test_incomplete_transfers_fail_before_appending_any_claim_or_blob(self):
+        peer = self.store.parent / "receiver"
+        self.claim("8080", store=peer)
+        for value in ("one", "two"):
+            self.cli("claim", "--kind", "blob", "--slot", f"demo.{value}",
+                     "--hint", "demo", "--blob-data", value)
+        exported = self.store.parent / "all.jsonl"
+        self.cli("admin", "export", "--out", exported)
+        lines = exported.read_bytes().splitlines(keepends=True)
+        self.assertEqual(len(lines), 4)
+        # A transfer can end on a valid record boundary, leaving valid JSON.
+        exported.write_bytes(b"".join(lines[:-1]))
+        before = fingerprint(peer)
+        for command in (("import", exported, "--verify-only"), ("import", exported, "--dry-run"),
+                        ("import", exported), ("sync", exported)):
+            self.cli("admin", *command, store=peer, error="missing referenced blob")
+            self.assertEqual(fingerprint(peer), before)
+        (self.store / "norma.blobs").unlink()
+        self.cli("admin", "sync", self.store, store=peer, error="missing referenced blob")
+        self.assertEqual(fingerprint(peer), before)
+
+    def test_invalid_transfer_or_backup_preserves_existing_data(self):
+        self.cli("claim", "--kind", "blob", "--slot", "demo.log", "--hint", "demo", "--blob-data", "sample")
+        exported = self.store.parent / "good.jsonl"
+        self.cli("admin", "export", "--out", exported)
+        backup = self.store.parent / "backup"
+        self.cli("admin", "export", "--format", "backup", "--out", backup)
+        before = fingerprint(backup)
+        self.cli("admin", "export", "--format", "backup", "--out", backup, error="contains a store")
+        self.assertEqual(fingerprint(backup), before)
+        self.assertEqual(self.cli("inspect", store=backup)["total_blobs"], 1)
+        new_path = self.store.parent / "subset"
+        self.cli("admin", "export", "--format", "backup", "--space", "default", "--out", new_path,
+                 error="covers all spaces")
+        self.assertFalse(new_path.exists())
+        before = fingerprint(self.store)
+        self.cli("admin", "export", "--out", self.store / "norma.log", error="reserved store filename")
+        lines = exported.read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for reason in ("marker", "length"):
+            blob = json.loads(lines[-1])
+            if reason == "marker":
+                blob["_norma_blob"] = False
+            else:
+                blob["meta"]["byte_len"] += 1
+            exported.write_text(lines[0] + "\n" + json.dumps(blob) + "\n")
+            self.cli("admin", "sync", exported, error=f"invalid blob {reason}")
+        self.assertEqual(fingerprint(self.store), before)
+
+    def test_read_only_clients_preserve_files_and_recover_torn_tail(self):
+        first = self.claim("8080")["claim"]["id"]
+        log = self.store / "norma.log"
+        with log.open("ab") as stream:
+            stream.write(b"NLOG\x02")
+        for f in self.store.iterdir():
+            f.chmod(0o400)
+        self.store.chmod(0o500)
+        try:
+            before = fingerprint(self.store)
+            self.assertTrue(self.cli("inspect", "--doctor")["had_torn_tail"])
+            self.assertIn('"8080"', self.cli("project", "--query", QUERY)["full_text"])
+            with self.mcp(read_only=True) as reader:
+                self.assertTrue(self.call(reader, "mem_inspect", include_doctor=True)["doctor"]["had_torn_tail"])
+                self.assertIn('"8080"', self.project(reader)["full_text"])
+                self.call(reader, "mem_claim", slot=SLOT, value="9090", error="read-only")
+            self.assertEqual(before, fingerprint(self.store))
+        finally:
+            self.store.chmod(0o700)
+            for f in self.store.iterdir():
+                f.chmod(0o600)
+        with self.mcp() as writer:
+            self.call(writer, "mem_claim", slot=SLOT, value="9090", causes=[first])
+        self.assertFalse(self.cli("inspect", "--doctor")["had_torn_tail"])
+        self.assertIn('"9090"', self.cli("project", "--query", QUERY)["full_text"])
+
+    def test_legacy_stores_are_rejected_before_any_write(self):
+        digests = {name: sha for sha, name in (
+            line.split() for line in (LEGACY / "SHA256SUMS").read_text().splitlines()
+        )}
+        for version in ("v0.4.2", "v0.4.4"):
+            for name in ("nmg1.seg", "nmg1.meta"):
+                data = (LEGACY / version / name).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digests[f"{version}/{name}"])
+                (self.store / name).write_bytes(data)
+            for args in (("inspect",), ("claim", "--slot", SLOT, "--value", "7070"), ("mcp",), ("mcp", "--read-only")):
+                with self.subTest(version=version, command=args):
+                    before = fingerprint(self.store)
+                    self.cli(*args, error="rebuild required")
+                    self.assertEqual(before, fingerprint(self.store))
+
+    def test_corrupt_snapshot_is_not_replaced(self):
+        self.claim("8080")
+        self.cli("admin", "compact")
+        snap = self.store / "norma.snap"
+        valid = snap.read_bytes()
+        for invalid in (b"", valid[:-1], valid[:-1] + bytes([valid[-1] ^ 1])):
+            with self.subTest(length=len(invalid)):
+                snap.write_bytes(invalid)
+                before = fingerprint(self.store)
+                self.cli("inspect", error="rebuild required")
+                self.claim("9090", error="rebuild required")
+                self.assertEqual(before, fingerprint(self.store))
+
+
+if __name__ == "__main__":
+    unittest.main()

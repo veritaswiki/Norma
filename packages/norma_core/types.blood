@@ -130,6 +130,11 @@ pub fn Scope.specificity(s: Scope) -> u8 {
     if s.task.is_some() { n += 1u8 }; if s.session.is_some() { n += 1u8 }
     n
 }
+// Derived caches and fold groups need a distinct key even when a path
+// contains /r:, /t: or /s:. Preserve the v2 serialization used in claim IDs.
+pub fn Scope.group_key(s: Scope) -> str {
+    if s.specificity() == 0u8 { "global" } else { std.json.encode(s) }
+}
 pub fn Scope.canonical_str(s: Scope) -> str {
     let out = ""
     if s.workspace is .Some(v) { out.push("w:$v/") }; if s.repo is .Some(v) { out.push("r:$v/") }

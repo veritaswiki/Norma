@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       run_perf_gates:
-        description: "Run the full release --ultra-strict suite (G01-G17) in addition to l3"
+        description: "Run the full release --ultra-strict suite (G01-G21) in addition to l3"
         required: false
         type: boolean
         default: false
@@ -22,7 +22,6 @@ concurrency:
 
 env:
   BLOOD_VERSION: "v0.0.26"
-  BLOOD_LINUX_X64_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
   NORMA_BLOOD_DB: "/tmp/blood-db-ci"
 
 jobs:
@@ -55,11 +54,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --proto-redir '=https' -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="$BLOOD_VERSION" sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+        run: bash scripts/ci-setup-blood.sh
 
       - name: Run l0 verification (arch-check, blood check --frozen, blood lint = 0 findings, parity, MCP docs)
         run: python3 -B scripts/verify-norma.py --tier l0 --json
@@ -75,11 +70,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --proto-redir '=https' -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="$BLOOD_VERSION" sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+        run: bash scripts/ci-setup-blood.sh
 
       - name: Run unified verification (l2 on pull requests)
         if: ${{ github.event_name == 'pull_request' }}
@@ -89,7 +80,7 @@ jobs:
         if: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true) }}
         run: python3 -B scripts/verify-norma.py --tier l3 --json
 
-      - name: Run unified verification (l3 + full G01-G17 ultra-strict)
+      - name: Run unified verification (l3 + full G01-G21 ultra-strict)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_perf_gates == true }}
         run: |
           echo "Host vCPUs: $(nproc)"

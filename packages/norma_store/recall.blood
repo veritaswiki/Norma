@@ -94,14 +94,21 @@ priv fn collect_claim_blobs(c: norma_core.Claim, cat: BlobCatalog) -> Vec<norma_
     out
 }
 
-priv fn score_contested_match(claims: [norma_core.Claim], ce: ContestedEntry, ql: str, raw_toks: [str], q_terms: [str], q_concepts: [u16]) -> bool {
+priv fn score_contested_match(claims: [norma_core.Claim], ce: ContestedEntry, ql: str, raw_toks: [str], q_terms: [str], q_concepts: [u16], weak: Vec<u16>) -> bool {
     if ql == ce.slot_lower { return true }
     for tok in raw_toks {
         if tok == ce.slot_lower || tok == ce.subj_lower || (!ce.key_lower.is_empty() && tok == ce.key_lower)
             || (tok.len() >= 3u64 && std.text.starts_with(ce.slot_lower, tok)) { return true }
     }
     for st in ce.slot_terms { for qt in q_terms { if st == qt { return true } } }
-    for sc in ce.slot_concepts { for qc in q_concepts { if sc == qc { return true } } }
+    let overlap: u64 = 0u64
+    for sc in ce.slot_concepts {
+        for qc in q_concepts {
+            if sc != qc { continue }
+            overlap += 1u64
+            if overlap >= 2u64 || ce.slot_concepts.len() == 1u64 || !weak.contains(sc) { return true }
+        }
+    }
     for ti in ce.tip_indices {
         for a in claims[ti.to_u64()].anchors {
             if norma_core.anchor_path(a) is .Some(path) {
@@ -146,21 +153,43 @@ priv fn claim_matches_anchor(c: norma_core.Claim, raw_toks: [str]) -> bool {
     false
 }
 
+// The base list is already in canonical order. Only its first eligible
+// window and the pending tail (at most 255 entries) can win a bounded query.
+// Apply the cap after combining the two, as a fresh index would.
+priv fn ordered_candidates(
+    idx: SpaceIndex, claims: [norma_core.Claim], req: ProjectRequest, winners: Map<str, Vec<norma_core.Scope>>,
+    cap: u64, keep_pinned: bool, matches: Option<bitmap.Roaring>,
+) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(cap)
+    for did in idx.truth_doc_ids {
+        let d = idx.docs[did.to_u64()]
+        if ids.len() >= cap && !(keep_pinned && d.is_pinned_rule) { break }
+        if !d.alive || (matches is .Some(set) && !set.contains(did)) { continue }
+        let c = claims[d.claim_idx.to_u64()]
+        if doc_eligible(d, c, req) && doc_scope_ok(c, winners) { ids.push(did) }
+    }
+    let prefix_len = ids.len()
+    for did in idx.pending_truth_ids {
+        let d = idx.docs[did.to_u64()]
+        if !d.alive || (matches is .Some(set) && !set.contains(did)) { continue }
+        let c = claims[d.claim_idx.to_u64()]
+        if doc_eligible(d, c, req) && doc_scope_ok(c, winners) { ids.push(did) }
+    }
+    if ids.len() > prefix_len {
+        ids.sort_by { a, b => cmp_doc_order(idx.docs.view_of(), claims, a, b) }
+        let end = cap
+        if keep_pinned { while end < ids.len() && idx.docs[ids[end].to_u64()].is_pinned_rule { end += 1u64 } }
+        if ids.len() > end { ids.truncate(end) }
+    }
+    ids
+}
+
 priv fn collect_truth_table_fast(idx: SpaceIndex, claims: [norma_core.Claim], req: ProjectRequest, winners: Map<str, Vec<norma_core.Scope>>) -> Vec<norma_core.Claim> {
     let raw_cap = (req.max_tokens.to_u64() / 10u64) + 32u64
     let truth_cap = if raw_cap > 512u64 { 512u64 } else { raw_cap }
-    let out: Vec<norma_core.Claim> = Vec.with_capacity(truth_cap)
-    for did in idx.truth_doc_ids {
-        let d = idx.docs[did.to_u64()]; if !d.alive { continue }
-        if out.len() >= truth_cap && !d.is_pinned_rule { break }
-        let c = claims[d.claim_idx.to_u64()]
-        if doc_eligible(d, c, req) && doc_scope_ok(c, winners) { out.push(c.clone()) }
-    }
-    for did in idx.pending_truth_ids {
-        let d = idx.docs[did.to_u64()]; if !d.alive { continue }
-        let c = claims[d.claim_idx.to_u64()]
-        if doc_eligible(d, c, req) && doc_scope_ok(c, winners) { out.push(c.clone()) }
-    }
+    let ids = ordered_candidates(idx, claims, req, winners, truth_cap, true, .None)
+    let out: Vec<norma_core.Claim> = Vec.with_capacity(ids.len())
+    for did in ids { out.push(claims[idx.docs[did.to_u64()].claim_idx.to_u64()].clone()) }
     out
 }
 
@@ -182,17 +211,24 @@ priv fn compute_frontier_hash_for(idx: SpaceIndex, claims: [norma_core.Claim], t
     finish_frontier_hash(acc)
 }
 
-priv fn probe_symspell_terms(idx: SpaceIndex, q_terms: [str], mut cands: bitmap.Roaring) -> Vec<str> {
+priv fn probe_symspell_terms(idx: SpaceIndex, q_terms: [str], raw_toks: [str], mut cands: bitmap.Roaring) -> Vec<str> {
     let matched: Vec<str> = []; let seen: Set<str> = Set.new()
     for qt in q_terms {
         if qt.len() < 4u64 || qt.len() > 24u64 || idx.term_postings.get_view_str(qt) is .Some(_) { continue }
+        // Avoid a second lossy transform on a short derived stem (failed -> fail -> mail).
+        if qt.len() == 4u64 {
+            let typed = for tok in raw_toks { if tok == qt { break true } } else { false }
+            if !typed { continue }
+        }
         let per_qt: u64 = 0u64; let hashes: Vec<u64> = [std.hash.xxh64(std.bytes.of_str(qt), 0u64)]
         for dh in norma_core.delete1_hashes(qt) { hashes.push(dh) }
         for h in hashes {
             if per_qt >= 6u64 { break }
             if idx.sym_vocab.get_view(h) is .Some(vs) {
-                for cand in vs {
+                let scan = if vs.len() < 16u64 { vs.len() } else { 16u64 }
+                for i in 0u64..scan {
                     if per_qt >= 6u64 { break }
+                    let cand = vs[i]
                     if cand != qt && norma_core.is_edit1(qt, cand) && seen.insert(cand.clone()) {
                         if idx.term_postings.get_view_str(cand) is .Some(p) && posting_len(p) <= 512u64 {
                             posting_union_into(p, mut cands); matched.push(cand.clone()); per_qt += 1u64
@@ -215,13 +251,14 @@ priv fn run_recall(
     let has_query = !std.text.trim_view(req.query).is_empty() || !req.active_entities.is_empty()
     let ql = std.text.ascii_lower_str(req.query); let raw_toks = extract_query_tokens_raw(req.query, req.active_entities.view_of())
     let combined_q = req.query.clone(); for e in req.active_entities { combined_q.push(" "); combined_q.push(e) }
-    let qa = if has_query { norma_core.analyze_text(combined_q) } else { norma_core.TextAnalysis { terms: [], concepts: [], trigrams: [] } }
+    let qa = if has_query { norma_core.analyze_query(combined_q) } else { norma_core.TextAnalysis { terms: [], concepts: [], trigrams: [] } }
+    let weak = norma_core.weak_query_concepts(qa)
     let q_terms = qa.terms; let q_concepts = qa.concepts; let q_tris = qa.trigrams
 
     let shadowed = shadowed_scope_entries(cs.index)
     let winners = if shadowed.is_empty() { Map.new() } else { norma_core.resolve_winning_scopes(shadowed.view_of(), req.target_scope) }
 
-    let scope_key = req.target_scope.canonical_str()
+    let scope_key = req.target_scope.group_key()
     let fhash = match cs.frontier_hash_cache.get_cloned_str(scope_key) {
         .Some(fh) => fh
         .None => {
@@ -244,7 +281,7 @@ priv fn run_recall(
     let conflicts: Vec<ConflictSummary> = []; let notices: Vec<norma_core.ContestedNotice> = []; let drifted_count: u64 = 0u64
     for ce in cs.index.contested {
         if ce.tip_indices.is_empty() || !ce.scope.subsumes(req.target_scope) || !slot_scope_wins(winners, ce.slot, ce.scope) { continue }
-        if !has_query || score_contested_match(claims, ce, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of()) {
+        if !has_query || score_contested_match(claims, ce, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of(), weak) {
             let tids: Vec<str> = []; let tips: Vec<norma_core.Claim> = []
             for ti in ce.tip_indices { let tc = claims[ti.to_u64()]; tids.push(tc.id.clone()); tips.push(tc.clone()) }
             conflicts.push(ConflictSummary { slot: ce.slot.clone(), conflict_id: ce.conflict_id.clone(), tip_count: tips.len(), tip_ids: move tids })
@@ -258,18 +295,9 @@ priv fn run_recall(
 
     let scored: Vec<ScoredDoc> = []; let excl_exp: Vec<ExplainCandidate> = []; let total_cands: u64 = 0u64
     if !has_query {
-        let cap_nq = if lim * 4u64 > 64u64 { lim * 4u64 } else { 64u64 }
-        for did in cs.index.truth_doc_ids {
+        let cap_nq = if lim <= 16u64 { 64u64 } else if lim > alive_docs / 4u64 { alive_docs } else { lim * 4u64 }
+        for did in ordered_candidates(cs.index, claims, req, winners, cap_nq, false, .None) {
             let d = cs.index.docs[did.to_u64()]; let c = claims[d.claim_idx.to_u64()]
-            if !doc_eligible(d, c, req) || !doc_scope_ok(c, winners) { continue }
-            total_cands += 1u64; let tr = trust_rank(d.eff_trust)
-            let sc = 1000u64 + (if d.is_pinned_rule { 2000u64 } else { 0u64 }) + c.scope.specificity().to_u64() * 150u64 + tr.to_u64() * 100u64
-            scored.push(ScoredDoc { doc_id: d.doc_id, score_milli: sc, channels: ["truth_table"], trust_r: tr, created_ms: c.created_ms, claim_id: c.id.clone(), exact_or_slot: false })
-            if scored.len() >= cap_nq { break }
-        }
-        for did in cs.index.pending_truth_ids {
-            let d = cs.index.docs[did.to_u64()]; let c = claims[d.claim_idx.to_u64()]
-            if !doc_eligible(d, c, req) || !doc_scope_ok(c, winners) { continue }
             total_cands += 1u64; let tr = trust_rank(d.eff_trust)
             let sc = 1000u64 + (if d.is_pinned_rule { 2000u64 } else { 0u64 }) + c.scope.specificity().to_u64() * 150u64 + tr.to_u64() * 100u64
             scored.push(ScoredDoc { doc_id: d.doc_id, score_milli: sc, channels: ["truth_table"], trust_r: tr, created_ms: c.created_ms, claim_id: c.id.clone(), exact_or_slot: false })
@@ -280,14 +308,25 @@ priv fn run_recall(
             let matched_tok = false
             if cs.index.entity_postings.get_view_str(tok) is .Some(p) { matched_tok = true; if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { broad_keys.push(tok.clone()) } }
             if cs.index.anchor_postings.get_view_str(tok) is .Some(p) { matched_tok = true; if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } }
-            if tok.len() >= 3u64 { cs.index.slot_trie.for_each_prefix(std.bytes.of_str(tok), { _k, p => matched_tok = true; posting_union_into(p, mut cands); posting_union_into(p, mut pfx_hits) }) }
+            if tok.len() >= 3u64 {
+                cs.index.slot_trie.for_each_prefix(std.bytes.of_str(tok), { _k, p =>
+                    matched_tok = true
+                    if p is .Many(r) && r.len() > 64u64 {
+                        let ids = r.to_vec()
+                        ids.sort_by { a, b => cmp_doc_order(cs.index.docs.view_of(), claims, a, b) }
+                        for i in 0u64..64u64 { let _ = cands.insert(ids[i]); let _ = pfx_hits.insert(ids[i]) }
+                    } else {
+                        posting_union_into(p, mut cands); posting_union_into(p, mut pfx_hits)
+                    }
+                })
+            }
             if !matched_tok && cs.index.term_postings.get_view_str(tok) is .None && tok.len() >= 3u64 { has_unknown_tok = true }
         }
         for qt in q_terms {
             if cs.index.term_postings.get_view_str(qt) is .Some(p) { if posting_len(p) <= 512u64 { posting_union_into(p, mut cands) } else { broad_keys.push(qt.clone()) } }
             else if qt.len() >= 4u64 { has_unknown_tok = true }
         }
-        let fuzzy_terms = if has_unknown_tok && cands.len() < lim { probe_symspell_terms(cs.index, q_terms.view_of(), mut cands) } else { [] }
+        let fuzzy_terms = if has_unknown_tok && cands.len() < lim { probe_symspell_terms(cs.index, q_terms.view_of(), raw_toks.view_of(), mut cands) } else { [] }
         for qc in q_concepts { if cs.index.concept_postings.get_view(qc) is .Some(p) && posting_len(p) <= 1024u64 { posting_union_into(p, mut cands) } }
         let tri_cnt: Map<u32, u32> = Map.new(); let min_tri = if q_tris.len() <= 2u64 { 1u32 } else { 2u32 }
         if cands.is_empty() || (has_unknown_tok && cands.len() < lim && fuzzy_terms.is_empty()) {
@@ -310,11 +349,16 @@ priv fn run_recall(
                     else if p is .One(x) { let kept = bset.contains(x); bset.clear(); if kept { let _ = bset.insert(x) } }
                 }
             }
-            let added: u64 = 0u64; bset.for_each { did => if added < 128u64 { let _ = cands.insert(did); added += 1u64 } }
+            if !bset.is_empty() {
+                for did in ordered_candidates(cs.index, claims, req, winners, 128u64, false, .Some(move bset)) {
+                    let _ = cands.insert(did)
+                }
+            }
         }
         let date_ms = detect_query_date_ms(raw_toks.view_of()); let recency = has_recency_cue(ql)
         let base_map: Map<u32, ScoredDoc> = Map.new(); let seeds: Vec<(u32, u64)> = []
         let cand_ids = cands.to_vec(); total_cands = cand_ids.len()
+        if req.explain { cand_ids.sort_by { a, b => cmp_doc_order(cs.index.docs.view_of(), claims, a, b) } }
         for did in cand_ids {
             if did.to_u64() >= cs.index.docs.len() { continue }
             let d = cs.index.docs[did.to_u64()]; if !d.alive { continue }
@@ -368,7 +412,14 @@ priv fn run_recall(
                 if sim >= 250u64 { s2_tri = if sim > 3_500u64 { 3_500u64 } else { sim }; chans.push("trigram") }
             }
             let s3: u64 = 0u64; let c_hits: u64 = 0u64
-            for qc in q_concepts { if cs.index.concept_postings.get_view(qc) is .Some(cp) && posting_contains(cp, did) { c_hits += 1u64; s3 += idf_milli(alive_docs, posting_len(cp)) } }
+            let specific = false
+            for qc in q_concepts {
+                if cs.index.concept_postings.get_view(qc) is .Some(cp) && posting_contains(cp, did) {
+                    c_hits += 1u64; s3 += idf_milli(alive_docs, posting_len(cp))
+                    if !weak.contains(qc) { specific = true }
+                }
+            }
+            if c_hits == 1u64 && !specific && d.concept_count > 1u32 && chans.is_empty() { c_hits = 0u64; s3 = 0u64 }
             if c_hits > 0u64 && !q_concepts.is_empty() {
                 let cov = (c_hits * 3_500u64) / q_concepts.len()
                 let prec = (c_hits * 2_000u64) / (if d.concept_count == 0u32 { 1u64 } else { d.concept_count.to_u64() })
@@ -390,12 +441,12 @@ priv fn run_recall(
             if s1 + s2_lex + s2_fuz + s3 + s4 >= 1_200u64 { seeds.push((did, total)) }
             base_map.insert(did, ScoredDoc { doc_id: did, score_milli: total, channels: move chans, trust_r: tr, created_ms: c.created_ms, claim_id: c.id.clone(), exact_or_slot: exact_h || slot_h })
         }
-        seeds.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        seeds.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { cmp_doc_order(cs.index.docs.view_of(), claims, a.0, b.0) } }
         let top_seeds: Vec<(u32, u64)> = []; let scap = if seeds.len() < 12u64 { seeds.len() } else { 12u64 }
         for i in 0u64..scap { top_seeds.push(seeds[i]) }
         if !top_seeds.is_empty() {
             ensure_graph_built(mut cs.index, claims, id_first, id_dups)
-            graph_expand_hops(cs.index, top_seeds.view_of(), 3u8).for_each { did, info =>
+            graph_expand_hops(cs.index, claims, top_seeds.view_of(), 3u8).for_each { did, info =>
                 let d = cs.index.docs[did.to_u64()]; let c = claims[d.claim_idx.to_u64()]
                 if !doc_eligible(d, c, req) || !doc_scope_ok(c, winners) { return }
                 let gscore = info.1; let via_causal = info.2; if gscore < 300u64 { return }

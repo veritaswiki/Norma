@@ -1,0 +1,5 @@
+# Only these synthetic, frozen compatibility fixtures belong in source control.
+!v0.4.2/nmg1.meta
+!v0.4.2/nmg1.seg
+!v0.4.4/nmg1.meta
+!v0.4.4/nmg1.seg

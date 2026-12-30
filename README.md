@@ -9,11 +9,11 @@ Your API moves from port `8080` to `9090`. Later, another tool reports `7070`. W
 - Link `9090` to the claim it replaces (`--causes`). The next projection returns `svc:api.port = "9090"` and excludes `8080`.
 - Write `7070` without naming the state you observed. Norma's DAG fold automatically flags `Contested` (`|F(slot)| > 1`) and emits a value-free `!CONFLICT ... => ARBITRATION_REQUIRED` marker until resolved by a merge claim covering both tips.
 
-[Try the CLI](#try-the-cli) · [Connect over MCP](#connect-over-mcp) · [Architecture](#architecture) · [Reproduce the results](#reproduce-the-results) · [Roadmap](ROADMAP.md)
+[Try the CLI](#try-the-cli) · [Connect over MCP](#connect-over-mcp) · [Architecture](#architecture) · [Reproduce the results](#reproduce-the-results) · [Roadmap](ROADMAP.md) · [Offline sync](docs/offline-sync.md)
 
 **[Source preview](docs/source-preview.md).** Use synthetic data in a disposable store on a trusted, single-user machine. Read [Security and privacy](SECURITY.md) before importing anything.
 
-## Latest development update · December 29, 2026
+## Source preview · December 29, 2026
 
 The [v2.1 engineering update](https://github.com/veritaswiki/Norma/commit/693dbd9c0e5ddc4beaf8e870fcb9aecb74f297b5) advances the Blood-based v2 source preview (workspace version `2.0.0`); it is not a new published release.
 
@@ -22,6 +22,8 @@ The [v2.1 engineering update](https://github.com/veritaswiki/Norma/commit/693dbd
 - **Native MCP:** four flat-schema tools for claims, projection, provenance and inspection; the default read path remains local and model-free.
 
 **Release status:** source preview only. The project reports 21/21 local gates and 720 simulated crash-recovery checks in the results below. The [clean GitHub Actions run](https://github.com/veritaswiki/Norma/actions/runs/52507852019) stopped at frozen dependency verification before downstream tests; these local results have not yet been independently reproduced in that run. Historical Rust benchmark scores and the downloadable v0.4.4 preview are not v2 results. Use a fresh store; legacy stores are not migration-compatible.
+
+**Choose the matching client.** The download below is the published 0.4.4 preview with seven tools and NMG1 storage. The CLI, four-tool MCP and evaluation examples use the 2.0.0 source tree. Start with a new directory and follow the [compatibility notes](docs/source-preview.md#compatibility-limits) for an existing store.
 
 ### Published Binary Preview (v0.4.4)
 
@@ -37,30 +39,45 @@ Run in Bash with Python 3.9+, glibc 2.39+, libgcc_s, curl, and sha256sum to veri
 
 **[Native Linux MCP bundle](docs/linux-preview.md#native-mcp-bundle--原生-mcp-包)** · Choose the `.mcpb` file for clients with native bundle support.
 
-## Try the CLI (Norma v2.0.0 from source)
+## Try the CLI
 
-You need Git, Blood `0.0.26`, Clang 16+, Bash, and `jq`.
+To build Norma v2.0.0 from source, you need Git, Blood `0.0.26`, Clang 16+, Bash, and `jq`. The first fetch needs network access to the locked dependencies.
 
 ```bash
 git clone https://github.com/veritaswiki/Norma.git
 cd Norma
-blood build --release norma_cli.main -o target/release/norma
+bash scripts/fetch-blood-deps.sh
+mkdir -p target/release
+blood build --frozen --release norma_cli.main -o target/release/norma
 ```
 
-Record the first claim, supersede it causally, then simulate an uncoordinated conflicting write:
+The following example replaces a port, creates a conflict, then merges both tips using a verified value. Each call starts a new process. The subshell removes the temporary store on exit.
 
 ```bash
-DATA_DIR=$(mktemp -d)
-norma() { ./target/release/norma --data-dir "$DATA_DIR" "$@"; }
+(
+  set -euo pipefail
+  store=$(mktemp -d)
+  trap 'rm -rf -- "$store"' EXIT
+  demo_norma() { ./target/release/norma --data-dir "$store" "$@" --json; }
+  demo_port() { demo_norma claim --space default --slot svc:api.port --value "$1" --trust verified --evidence "demo:$1" "${@:2}"; }
+  demo_context() { demo_norma project --space default --query 'svc:api port' --max-tokens 256 | jq -r .full_text; }
 
-old=$(norma claim --space default --slot svc:api.port --value 8080 --trust verified --evidence demo:8080 --json | jq -er .claim.id)
-norma claim --space default --slot svc:api.port --value 9090 --trust verified --evidence demo:9090 --causes "$old" --json | jq .superseded_ids
-norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
+  old=$(demo_port 8080 | jq -er .claim.id)
+  demo_port 9090 --causes "$old" | jq .superseded_ids
+  demo_context
 
-# Independent writer with no causal parent -> Contested fork
-norma claim --space default --slot svc:api.port --value 7070 --trust verified --evidence demo:7070 --json | jq .conflict_id
-norma project --space default --query 'svc:api port' --max-tokens 256 --json | jq -r .full_text
+  demo_port 7070 | jq -er .conflict_id
+  demo_context
+
+  tips=$(demo_norma inspect --space default --contested |
+    jq -er '.contested[] | select(.slot == "svc:api.port") | .tip_ids | join(",")')
+  merged=$(demo_port 9443 --causes "$tips" | jq -er .claim.id)
+  demo_context
+  demo_norma deref "$merged" --provenance | jq -r '.provenance[].id'
+)
 ```
+
+The three projections show `9090`, a value-free `!CONFLICT … ARBITRATION_REQUIRED` marker, then `9443`. The example assumes an independent check confirmed `9443`. Verify the actual value before merging all current tips. On `stale resurrection blocked`, project again and review the latest value and `head_seq`. See [two clients and a restart](docs/mcp.md#two-clients-and-a-restart).
 
 Other native v2 verbs: `norma deref <id> --provenance --json`, `norma inspect --doctor --json`, `norma project --since-seq <seq>` (causal delta projection), `norma project --as-of-ms <ms|ISO>` (point-in-time replay), `norma admin sync <other-dir-or.jsonl>` (blob-aware CRDT multi-agent convergence), `norma admin compact`, `norma admin export --format jsonl|backup|markdown --out <path>`, and `./scripts/package-linux.sh` (deterministic Linux `.pyz` + `.mcpb` packaging).
 
@@ -86,26 +103,29 @@ Norma v2 collapses the engine into **5 Blood packages** with compiler-enforced c
 
 ```bash
 python3 -B scripts/verify-norma.py --tier l3 --include-perf --json
+python3 -B -m scripts.memory_eval.domain_recall --check
 ```
 
 Or run `norma-eval` directly after building in `--release` mode:
 
 ```bash
-blood build --release norma_eval.main -o target/release/norma-eval
+blood build --frozen --release norma_eval.main -o target/release/norma-eval
 ./target/release/norma-eval --truth-decay-bench --json
 ./target/release/norma-eval --ultra-strict --json
 ./target/release/norma-eval --crash-sweep --json
 ```
 
-| Norma v2.0.0 (Blood `0.0.26`) verified gate | Measured result (`--release`) |
+These local checks use a Linux release build with Blood `0.0.26` and synthetic data. See the [verification record](docs/development-plan.zh-CN.md) for conditions and outstanding work.
+
+| Check | Result |
 | --- | --- |
-| Workspace production SLOC (zero `unsafe`, zero FFI) | **8,214 SLOC** across 5 packages (`6,489` excl. `norma_eval`, `0` lint findings) |
-| Release binary (`norma`, `libc.so.6` only) | **3.23 MiB** (`3,389,856 B`), deterministic `.pyz` & `.mcpb` via `scripts/package-linux.sh` |
-| `verify-memory-value.py` (`exact` / `anchor` / `paraphrase` / `translated` ZH→EN) | **12/12** · **12/12** · **12/12** · **12/12** (`6/6` hard checks) |
-| Truth-Decay + CRDT benchmark (`500` updates, `20` forks, `25` echo, `10+10` drift) | **PASS** (`0` stale hits, `20/20` forks+merges, `0` drift mutations) |
-| Adversarial, OOD, Perf & Security gates (`G01`–`G21`) | **21/21 PASS** (`G08` 10k `proj p99=345us`, `22 MiB RSS`; `G18` 10k mixed R/W `proj p99=510us`, `inspect p99=4us`, `50` stat-cached anchors `p99=1.42ms`, `RegionDigest` 0% false drift; `G19` OOD/3-hop/`as_of_ms`/scope-lattice/CRDT blobs; `G20` `since_seq` delta + 100% KV prefix + 16K MCP JSON; `G21` chunked v3 snap + fail-closed 0-byte + orphan sweep + `lazy_lock` RO + oracle rejection) |
-| `SimFs` `sim_fs_cut_sweep()` power-loss crash matrix + `FaultFs` | **PASS** (`22` I/O edges, `720` crash-recovery checks, `0` failures) |
-| MCP native 4-tool eval (`mem_claim`, `mem_project`, `mem_deref`, `mem_inspect`) | **12/12** replay steps + mock OpenAI live pass, `0` schema union/ref nodes |
+| CLI and stdio MCP processes | 21 tests covering concurrent updates, arbitration, read-only access, restarts, legacy rejection, paged reads and offline sync |
+| Memory value | 12/12 each for exact, anchor, paraphrase and translated queries. 6/6 hard checks |
+| [Domain retrieval](docs/domain-recall.md) | 48/48 first and visible. 0/16 false matches on negative queries. Fixed 256-token budget |
+| [State replay](docs/domain-recall.md) | 360/360 decisions in both projection modes. No ranking or context changes after restart. Separate phrasing controls scored 38/40 first and 40/40 in the top five |
+| Truth-Decay and CRDT | Zero stale hits after 500 updates. All 20 forks and merges passed |
+| G01–G21 and simulated power loss | 21/21 gates passed. 22 I/O edges and 720 recovery checks |
+| [Local Linux candidate](docs/source-preview.md#test-a-local-linux-candidate) | Clean rebuilds on the same toolchain. Binary and dependency inventory checked across `.pyz` and `.mcpb` |
 
 ### Historical v0.4.3 Strict Fair Benchmarks (Rust baseline vs BM25)
 
@@ -121,4 +141,4 @@ Kept intact for historical reference (fixed public datasets, zero LLM / zero emb
 
 ## Contributing and license
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and [ROADMAP.md](ROADMAP.md). Licensed under [Apache-2.0](LICENSE); see [THIRD_PARTY.md](THIRD_PARTY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [ROADMAP.md](ROADMAP.md). Licensed under [Apache-2.0](LICENSE); see [THIRD_PARTY.md](THIRD_PARTY.md).

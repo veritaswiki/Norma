@@ -315,7 +315,10 @@ test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadO
         let c_other_req = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"other\",\"slot\":\"svc:api.port\",\"value\":\"7070\",\"idempotency_key\":\"k1\"}}}"
         let .Some(c_other_b) = sess.handle_line_bytes(c_other_req) else { assert false; return }
         let c_other_p = assert_tool_ok_payload(assert_valid_json(c_other_b)?)?
-        assert c_other_p != c1_p
+        let .Some(other_claim) = c_other_p.get_view("claim") else { assert false; return }
+        let .Some(other_space) = other_claim.get_view("space") else { assert false; return }
+        let .Some(other_id) = other_claim.get_view("id") else { assert false; return }
+        assert other_space.as_str() == .Some("other") && other_id != c1_id_v
 
         // 2. Supersede 8080 -> 9090 via causes
         let sup_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"app\",\"slot\":\"svc:api.port\",\"value\":\"9090\",\"causes\":[\"$c1_id\"]}}}"
@@ -663,3 +666,25 @@ test "v2.1 MCP audit P1-1 split-secret clean_ids bypass and P1-2 metadata egress
 }
 
 
+
+test "MCP cached projection expires exactly at a lease boundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = norma_store.Store.open("/mcp-lease", norma_store.StoreConfig {})?
+        let sess = McpSession.new(move store, McpConfig {})
+        defer McpSession.close(move sess)
+        let write = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"api.lease\",\"value\":\"temporary-value\",\"lease_seconds\":1}}}"
+        let project = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"query\":\"api lease\"}}}"
+        let .Some(w) = sess.handle_line_bytes(write) else { assert false; return }
+        let _ = assert_tool_ok_payload(assert_valid_json(w)?)?
+        std.sys.Clock.TestControl.advance(std.time.millis(999i64))
+        let .Some(before) = sess.handle_line_bytes(project) else { assert false; return }
+        assert std.text.contains(std.text.from_utf8_slice(before)?, "temporary-value")
+        std.sys.Clock.TestControl.advance(std.time.millis(1i64))
+        let .Some(after) = sess.handle_line_bytes(project) else { assert false; return }
+        let _ = assert_tool_ok_payload(assert_valid_json(after)?)?
+        assert !std.text.contains(std.text.from_utf8_slice(after)?, "temporary-value")
+        std.sys.Clock.TestControl.reset()
+        let .Some(rewound) = sess.handle_line_bytes(project) else { assert false; return }
+        assert std.text.contains(std.text.from_utf8_slice(rewound)?, "temporary-value")
+    }
+}
