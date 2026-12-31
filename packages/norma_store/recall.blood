@@ -134,30 +134,36 @@ priv fn collect_claim_blobs(c: norma_core.Claim, cat: BlobCatalog) -> Vec<norma_
     out
 }
 
-priv fn score_contested_match(claims: [norma_core.Claim], ce: ContestedEntry, ql: str, raw_toks: [str], q_terms: [str], q_concepts: [u16], weak: Vec<u16>) -> bool {
-    if ql == ce.slot_lower { return true }
+// A notice has no eligible value to score. Reuse the exact, slot and
+// prefix channel weights and the lexical floor. Never rank a withdrawn body.
+priv fn notice_score(claims: [norma_core.Claim], ce: ContestedEntry, ql: str, raw_toks: [str], q_terms: [str], q_concepts: [u16], weak: Vec<u16>) -> u64 {
+    if ql == ce.slot_lower { return 12_000u64 }
+    let score: u64 = 0u64
     for tok in raw_toks {
-        if tok == ce.slot_lower || tok == ce.subj_lower || (!ce.key_lower.is_empty() && tok == ce.key_lower)
-            || (tok.len() >= 3u64 && std.text.starts_with(ce.slot_lower, tok)) { return true }
+        if tok == ce.slot_lower { return 12_000u64 }
+        if tok == ce.subj_lower || (!ce.key_lower.is_empty() && tok == ce.key_lower) { score = 4_500u64 }
+        if score < 2_500u64 && tok.len() >= 3u64 && std.text.starts_with(ce.slot_lower, tok) { score = 2_500u64 }
     }
-    for st in ce.slot_terms { for qt in q_terms { if st == qt { return true } } }
+    if score >= 4_500u64 { return score }
+    for ti in ce.tip_indices {
+        for a in claims[ti.to_u64()].anchors {
+            if norma_core.anchor_path(a) is .Some(path) {
+                let pl = std.text.ascii_lower_str(path)
+                for tok in raw_toks { if tok == pl || (tok.len() >= 4u64 && std.text.ends_with(pl, tok)) { return 4_500u64 } }
+            }
+        }
+    }
+    if score > 0u64 { return score }
+    for st in ce.slot_terms { for qt in q_terms { if st == qt { return MIN_RELEVANCE } } }
     let overlap: u64 = 0u64
     for sc in ce.slot_concepts {
         for qc in q_concepts {
             if sc != qc { continue }
             overlap += 1u64
-            if overlap >= 2u64 || ce.slot_concepts.len() == 1u64 || !weak.contains(sc) { return true }
+            if overlap >= 2u64 || ce.slot_concepts.len() == 1u64 || !weak.contains(sc) { return MIN_RELEVANCE }
         }
     }
-    for ti in ce.tip_indices {
-        for a in claims[ti.to_u64()].anchors {
-            if norma_core.anchor_path(a) is .Some(path) {
-                let pl = std.text.ascii_lower_str(path)
-                for tok in raw_toks { if tok == pl || (tok.len() >= 4u64 && std.text.ends_with(pl, tok)) { return true } }
-            }
-        }
-    }
-    false
+    0u64
 }
 
 priv fn cmp_scored_doc(a: ScoredDoc, b: ScoredDoc) -> Ordering {
@@ -343,7 +349,7 @@ priv fn run_recall(
     let conflicts: Vec<ConflictSummary> = []; let notices: Vec<norma_core.ContestedNotice> = []; let drifted_count: u64 = 0u64
     for ce in cs.index.contested {
         if ce.tip_indices.is_empty() || !ce.scope.subsumes(req.target_scope) || !slot_scope_wins(winners, ce.slot, ce.scope) { continue }
-        if (!has_query && !req.relevant_only) || (has_query && score_contested_match(claims, ce, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of(), weak)) {
+        if (!has_query && !req.relevant_only) || (has_query && notice_score(claims, ce, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of(), weak) >= req.min_score_milli) {
             let tids: Vec<str> = []; let tips: Vec<norma_core.Claim> = []
             for ti in ce.tip_indices { let tc = claims[ti.to_u64()]; tids.push(tc.id.clone()); tips.push(tc.clone()) }
             conflicts.push(ConflictSummary { slot: ce.slot.clone(), conflict_id: ce.conflict_id.clone(), tip_count: tips.len(), tip_ids: move tids })
@@ -352,7 +358,12 @@ priv fn run_recall(
     }
     for di in cs.index.drifted_indices {
         let dc = claims[di.to_u64()]
-        if dc.scope.subsumes(req.target_scope) && slot_scope_wins(winners, dc.slot, dc.scope) && drift_visible(dc, req) { drifted_count += 1u64 }
+        if !dc.scope.subsumes(req.target_scope) || !slot_scope_wins(winners, dc.slot, dc.scope) || !drift_visible(dc, req) { continue }
+        if req.relevant_only {
+            let entry = make_contested_entry("", dc.slot.clone(), dc.scope, [di])
+            if !has_query || notice_score(claims, entry, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of(), weak) < req.min_score_milli { continue }
+        }
+        drifted_count += 1u64
     }
 
     let scored: Vec<ScoredDoc> = []; let excl_exp: Vec<ExplainCandidate> = []; let total_cands: u64 = 0u64

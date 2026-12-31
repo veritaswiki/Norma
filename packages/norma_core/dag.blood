@@ -278,6 +278,47 @@ priv fn dominated_in_slot(actors: Set<str>, slot_set: Set<str>, claims_by_id: Ma
 
 priv fn is_retract(c: Claim) -> bool { c.payload is .Retract { .. } }
 
+// A same-slot cause records replacement. A cross-slot cause is supporting
+// evidence. Withdrawing that evidence invalidates the dependent branch,
+// without erasing its history or withdrawing a later independent correction.
+// The caller has already applied the space and as-of cuts.
+priv fn unavailable_support(
+    by_id: Map<str, Claim>, anc_e0: Map<str, Vec<str>>, reality: RealityCheck,
+) -> Set<str> {
+    let unavailable: Set<str> = Set.new()
+    let children: Map<str, Vec<str>> = Map.new()
+    by_id.for_each { id, c =>
+        if is_retract(c) {
+            if c.trust == .Hypothesis { return }
+            if c.trust == .Corroborated && anc_e0.get_view_str(id) is .Some(a) && !a.is_empty() { return }
+            for pid in c.causes {
+                if by_id.get_view_str(pid) is .Some(p) && p.slot == c.slot && p.scope == c.scope {
+                    let _ = unavailable.insert(pid.clone())
+                }
+            }
+            return
+        }
+        if is_claim_drifted(c, reality) { let _ = unavailable.insert(id.clone()) }
+        for pid in c.causes {
+            let .Some(p) = by_id.get_view_str(pid) else { continue }
+            if p.slot == c.slot && p.scope == c.scope { continue }
+            // A narrower source must not be promoted by an out-of-order
+            // transfer. Re-evaluate on arrival of a missing ancestor.
+            if !p.scope.subsumes(c.scope) || is_retract(p) { let _ = unavailable.insert(id.clone()) }
+            children.push_entry(pid.clone(), id.clone())
+        }
+    }
+    if unavailable.is_empty() || children.is_empty() { return unavailable }
+    let work: Vec<str> = unavailable.items()
+    while !work.is_empty() {
+        let cur = try { work.pop()? } catch { std.NotFound => break }
+        if children.get_view_str(cur) is .Some(next) {
+            for id in next { if unavailable.insert(id.clone()) { work.push(id.clone()) } }
+        }
+    }
+    unavailable
+}
+
 pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedSpace {
     let claims_by_id: Map<str, Claim> = Map.with_capacity(claims.len())
     let head_seq: u64 = 0u64
@@ -290,6 +331,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
     let slot_groups: Map<str, Vec<Claim>> = Map.new()
     for c in move claims_by_id.values() { slot_groups.push_entry(slot_key(c.scope, c.slot), move c) }
     let anc_e0 = compute_all_anc_e0(claims_by_id)
+    let unavailable = unavailable_support(claims_by_id, anc_e0, reality)
     let frontiers: Map<str, SlotFrontier> = Map.new()
     let history_by_slot: Map<str, Vec<str>> = Map.new()
     let status_by_id: Map<str, DerivedStatus> = Map.new()
@@ -308,7 +350,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
         let raw_slot_name = raw_list[0].slot.clone()
         for c in raw_list {
             hist.push(c.id.clone()); let _ = slot_set.insert(c.id.clone())
-            if eligible_witness(c) && !is_claim_drifted(c, reality) { by_hash.push_entry(corroboration_hash(c), c.id.clone()) }
+            if eligible_witness(c) && !unavailable.contains_str(c.id) { by_hash.push_entry(corroboration_hash(c), c.id.clone()) }
         }
         history_by_slot.insert(sk.clone(), move hist)
 
@@ -345,7 +387,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
             let expired: Vec<Claim> = []
             for c in raw_list {
                 if dom_e0.contains_str(c.id) { status_by_id.insert(c.id.clone(), .Historical) }
-                else if is_claim_drifted(c, reality) {
+                else if unavailable.contains_str(c.id) {
                     status_by_id.insert(c.id.clone(), .Drifted); let _ = drifted_ids.insert(c.id.clone()); expired.push(c.clone())
                 }
                 else { status_by_id.insert(c.id.clone(), .Tentative); tent_tips.push(c.clone()) }
@@ -356,7 +398,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
         }
         for c in raw_list {
             if tent_set.contains_str(c.id) && !dom_t.contains_str(c.id) {
-                if is_claim_drifted(c, reality) { status_by_id.insert(c.id.clone(), .Drifted); let _ = drifted_ids.insert(c.id.clone()) }
+                if unavailable.contains_str(c.id) { status_by_id.insert(c.id.clone(), .Drifted); let _ = drifted_ids.insert(c.id.clone()) }
                 else { status_by_id.insert(c.id.clone(), .Tentative) }
             }
         }
@@ -370,7 +412,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
         let live_tips: Vec<Claim> = []
         let drifted_tips: Vec<Claim> = []
         for t in trusted_tips {
-            if !is_retract(t) && is_claim_drifted(t, reality) {
+            if !is_retract(t) && unavailable.contains_str(t.id) {
                 status_by_id.insert(t.id.clone(), .Drifted); let _ = drifted_ids.insert(t.id.clone()); drifted_tips.push(t.clone())
             } else { live_tips.push(t.clone()) }
         }

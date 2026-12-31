@@ -185,6 +185,12 @@ class MemoryPolicy(unittest.TestCase):
             query = dict(query=slot, include_evidence=True)
             result = self.call(c, "mem_project", **query)
             cid, = result["emitted_conflict_ids"]
+            self.assertEqual([], result["emitted_claim_ids"])
+            for opts in ({}, dict(since_seq=0)):
+                shown = self.call(c, "mem_project", **query, reveal_contested=True, **opts)
+                self.assertEqual(set(tips), set(shown["emitted_claim_ids"]))
+                self.assertIn("east", shown["full_text"])
+                self.silent(self.call(c, "mem_project", **query, min_score_milli=999999, **opts))
             self.assertTrue(result["arbitration_required"])
             self.assertFalse(result["retryable"])
             self.assertEqual(1, result["full_text"].count("ARBITRATION_REQUIRED"))
@@ -212,6 +218,134 @@ class MemoryPolicy(unittest.TestCase):
             self.assertFalse(clear.get("arbitration_required"))
             self.assertEqual([merged["id"]], clear["emitted_claim_ids"])
             self.assertTrue(clear["evidence"]["sufficient"])
+
+    def retract(self, c, slot, *ids, **scope):
+        return self.call(c, "mem_claim", slot=slot, kind="retract", causes=list(ids),
+                         source_role="user_instruction", trust="verified",
+                         evidence="synthetic:withdraw", reason="fixture withdrawal", **scope)["claim"]
+
+    def test_cascade_retraction_delta_reopen_and_restore(self):
+        with self.server() as c:
+            root = self.observed(c, "ingredient", "apples")
+            child = self.observed(c, "menu", "tart", causes=[root["id"]])
+            tail = self.observed(c, "dessert", "caramel", causes=[child["id"]])
+            before = self.call(c, "mem_project", snapshot=True)
+            self.assertEqual({x["id"] for x in (root, child, tail)}, set(before["emitted_claim_ids"]))
+            live = self.call(c, "mem_project", query="dessert")
+            self.assertEqual([tail["id"]], live["emitted_claim_ids"])
+            event = self.retract(c, root["slot"], root["id"])
+            after = self.call(c, "mem_project", query="dessert")
+            self.silent(after)
+            self.assertNotEqual(before["frontier_hash"], after["frontier_hash"])
+            for since in (before["head_seq"], event["seq"]):
+                delta = self.call(c, "mem_project", query="dessert", since_seq=since)
+                self.assertIn("^ DRIFTED", delta["full_text"])
+                self.assertIn(tail["id"][:11], delta["full_text"])
+                self.silent(self.call(c, "mem_project", query="dessert", min_score_milli=999999, since_seq=since))
+                for txt in ("apples", "caramel", "tart", "ingredient", child["id"][:11]):
+                    self.assertNotIn(txt, delta["full_text"])
+            stats = self.call(c, "mem_inspect", list_drifted=True)
+            self.assertEqual(0, stats["counts"]["active"])
+            self.assertEqual(2, stats["counts"]["drifted"])
+            self.assertEqual({child["id"], tail["id"]}, {x["id"] for x in stats["drifted"]})
+            history = self.call(c, "mem_deref", ids=[tail["id"]], include_provenance=True)
+            self.assertIn("caramel", json.dumps(history))
+            late = self.call(c, "mem_claim", slot="catering", value="sweet", causes=[tail["id"]],
+                             trust="verified", source_role="observation", evidence="fixture:late")
+            self.assertEqual("drifted", late["status"])
+            self.silent(self.call(c, "mem_project", query="catering"))
+            self.cli("admin", "compact")
+            self.silent(self.call(c, "mem_project", query="dessert"))
+            bundle = self.root / "reverse.jsonl"
+            self.cli("admin", "export", "--out", str(bundle))
+        old = self.store
+        for mode in ("same", "sync", "import"):
+            with self.subTest(mode=mode):
+                if mode == "sync":
+                    self.store = self.root / mode
+                    self.cli("admin", "sync", str(old))
+                if mode == "import":
+                    rows = bundle.read_text().splitlines()
+                    self.assertEqual(5, len(rows))
+                    # This is a log of immutable records. Deliver the withdrawal
+                    # last and ensure a reader with a hot cache observes it.
+                    rows = [row for row in rows if event["id"] not in row]
+                    early = self.root / "subset.jsonl"
+                    early.write_text("\n".join(reversed(rows)) + "\n")
+                    self.store = self.root / mode
+                    self.cli("admin", "import", str(early))
+                    with self.server(read_only=True) as reader:
+                        self.assertIn("caramel", self.call(reader, "mem_project", query="dessert")["full_text"])
+                        self.cli("admin", "import", str(bundle))
+                        self.silent(self.call(reader, "mem_project", query="dessert"))
+                with self.server(read_only=True) as reader:
+                    self.silent(self.call(reader, "mem_project", query="dessert"))
+                    snapshot = self.call(reader, "mem_project", snapshot=True)
+                    self.assertFalse(snapshot["emitted_claim_ids"])
+                    self.assertEqual(3, self.call(reader, "mem_inspect")["counts"]["drifted"])
+
+    def test_cascade_preserves_independent_fork_and_same_slot_correction(self):
+        with self.server() as c:
+            base = self.observed(c, "origin", "opus")
+            derived = self.observed(c, "measure", "litres", causes=[base["id"]])
+            intact = self.observed(c, "measure", "gallons")
+            old = self.observed(c, "price", "four", causes=[base["id"]])
+            replacement = self.observed(c, "price", "five", causes=[old["id"]])
+            unrelated = self.observed(c, "units", "yard")
+            conflict = self.call(c, "mem_project", query="measure")
+            self.assertTrue(conflict["arbitration_required"])
+            self.retract(c, "origin", base["id"])
+            delta = self.call(c, "mem_project", since_seq=conflict["head_seq"], query="measure")
+            self.assertIn("^ DRIFTED", delta["full_text"])
+            self.assertIn(derived["id"][:11], delta["full_text"])
+            self.assertIn("gallons", delta["full_text"])
+            self.assertNotIn("litres", delta["full_text"])
+            self.assertFalse(delta.get("arbitration_required"))
+            snap = self.call(c, "mem_project", snapshot=True)
+            self.assertEqual({x["id"] for x in (replacement, intact, unrelated)}, set(snap["emitted_claim_ids"]))
+            self.assertNotIn("four", snap["full_text"])
+            fixed = self.observed(c, "origin", "refreshed", read_cut_seq=snap["head_seq"])
+            self.assertNotEqual(fixed["id"], base["id"])
+            self.assertNotIn(derived["id"], self.call(c, "mem_project", snapshot=True)["emitted_claim_ids"])
+
+    def test_derived_region_changes_on_unchanged_store_head(self):
+        path = self.root / "config"
+        path.write_text("before\n# BEGIN\nmode=day\n# END\n")
+        with self.server() as c:
+            root = self.observed(c, "config.day", "day", anchor_file=path.name, region_start="# BEGIN",
+                                 region_end="# END", workspace_dir=str(self.root))
+            leaf = self.observed(c, "brightness", "sunny", causes=[root["id"]])
+            args = dict(query="brightness", workspace_dir=str(self.root))
+            warm = self.call(c, "mem_project", **args)
+            self.assertEqual([leaf["id"]], warm["emitted_claim_ids"])
+            path.write_text("outside the region\n# BEGIN\nmode=day\n# END\n")
+            self.assertEqual(warm, self.call(c, "mem_project", **args))
+            path.write_text("outside the region\n# BEGIN\nmode=night\n# END\n")
+            self.silent(self.call(c, "mem_project", **args))
+            delta = self.call(c, "mem_project", since_seq=warm["head_seq"], **args)
+            self.assertIn("^ DRIFTED", delta["full_text"])
+            self.assertNotIn("sunny", delta["full_text"])
+            self.assertEqual(warm["head_seq"], delta["head_seq"])
+            late = self.observed(c, "palette", "solar", causes=[leaf["id"]])
+            self.silent(self.call(c, "mem_project", query="palette", workspace_dir=str(self.root)))
+            path.write_text("before\n# BEGIN\nmode=day\n# END\n")
+            restored = self.call(c, "mem_project", query="palette", workspace_dir=str(self.root))
+            self.assertEqual([late["id"]], restored["emitted_claim_ids"])
+
+    def test_scoped_and_expiring_parent_does_not_authorize_global_child(self):
+        with self.server() as c:
+            temporary = self.call(c, "mem_claim", slot="once", value="preview", task="draft",
+                                  source_role="user_instruction", trust="verified", evidence="synthetic:once")["claim"]
+            for scope in ({}, dict(task="other")):
+                self.call(c, "mem_claim", slot="shortcut", value="global", causes=[temporary["id"]],
+                          source_role="observation", trust="verified", evidence="fixture:mistake",
+                          error="scope", **scope)
+            ok = self.observed(c, "shortcut", "preview", causes=[temporary["id"]], task="draft")
+            cutoff = temporary["anchors"][0]["lease_until_ms"]["unix_ms"]
+            before = self.call(c, "mem_project", task="draft", query="shortcut", as_of_ms=cutoff-1)
+            self.assertEqual([ok["id"]], before["emitted_claim_ids"])
+            self.silent(self.call(c, "mem_project", task="draft", query="shortcut", as_of_ms=cutoff))
+            self.silent(self.call(c, "mem_project", task="other", query="shortcut"))
 
     def test_default_knowledge_and_evidence_barrier(self):
         with self.server() as c:

@@ -345,6 +345,9 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
                     if d.kind == .Contested && d.conflict is .Some(cn) {
                         let _ = seen_conflicts.insert(cn.conflict_id.clone())
                         emitted_conflict_ids.push(cn.conflict_id.clone())
+                        if input.reveal_contested {
+                            for t in cn.tips { if emitted_set.insert(t.id.clone()) { emitted_claim_ids.push(t.id.clone()) } }
+                        }
                     }
                 } else { incomplete = true; if d.claim is .Some(c) { push_overflow(mut overflow_handles, "@claim:${c.short_id()}") } }
             }
@@ -366,6 +369,9 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
         if tok <= budget && before_bytes + delta_open.len() + db_bytes + line.len() + 1u64 + delta_close.len() <= MAX_COMPILE_BYTES {
             delta_b.push_str(line); delta_b.push_byte('\n'); tc_db = next_db; db_bytes += line.len() + 1u64
             emitted_conflict_ids.push(n.conflict_id.clone())
+            if input.reveal_contested {
+                for t in n.tips { if emitted_set.insert(t.id.clone()) { emitted_claim_ids.push(t.id.clone()) } }
+            }
         } else { incomplete = true }
     }
     let blob_map: Map<str, BlobMeta> = Map.new()

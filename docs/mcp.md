@@ -94,6 +94,18 @@ The CLI accepts `--user`, `--branch`, `--dir` and comma-delimited `--scope repo=
 
 On a conflict, stop automatic retries when `arbitration_required` is true and `retryable` is false. Show the user the affected slot once. On subsequent calls in that task, pass the exact IDs from `emitted_conflict_ids` in `ack_conflicts` (up to 64, CLI `--ack-conflict ID`). This suppresses duplicate notices including cursor updates. The conflict stays in `conflicts`, acknowledged IDs appear in `acknowledged_conflict_ids`, and evidence stays insufficient. A new set of tips generates a new ID. Clear the conflict by submitting a supported resolution with all current tips as causes.
 
+## Withdrawing an injected fact
+
+Use the full ID in `emitted_claim_ids` to inspect the claim with `mem_deref`. Bind the withdrawal to that claim's space, scope, slot and exact ID. After a user confirms withdrawal, one call suffices. For example, with the client helper below, a global claim can be withdrawn with
+
+```python
+call(reader, "mem_claim", slot=slot, kind="retract", causes=[claim_id],
+     reason="User withdrew this observation", source_role="user_instruction",
+     evidence="synthetic:confirmed-withdrawal", trust="verified")
+```
+
+In the same space, a cause from another scoped slot declares a dependency. Withdrawal, lease expiry or a failed anchor check hides the dependent branch recursively. The next cursor update reports `^ DRIFTED` with no stale value. Use `mem_inspect` with `list_drifted: true` for review. A later correction of the same scoped slot is an independent replacement. Include any still-required external evidence IDs on the correction. A source must cover the derived scope. Unlinked text, external copies and memory already sent to a host cannot be recalled. This operation preserves audit history. Direct dereference and historical reads remain available.
+
 ## Configure a client
 
 For clients that use `mcpServers`, replace both absolute paths below. Create an empty `0700` directory accessible only to your account and use a separate store per trust boundary. See [Security and privacy](../SECURITY.md).

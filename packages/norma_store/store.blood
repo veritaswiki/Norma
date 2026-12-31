@@ -431,6 +431,20 @@ priv fn collect_causal_slice(s: Store, space: str, scope: norma_core.Scope, slot
     for cid in extra { if claim_idx_of(s, cid) is .Some(iv) && seen.insert(iv) { q.push(iv) } }
     let qi: u64 = 0u64
     while qi < q.len() { let cur = s.claims[q[qi]]; qi += 1u64; for pid in cur.causes { if claim_idx_of(s, pid) is .Some(piv) && seen.insert(piv) { q.push(piv) } } }
+    // Retractions are siblings of a derived claim, not ancestors. Inspect
+    // each referenced slot once via the history index. Keep its withdrawal
+    // records with their real sequence and date for read cuts and time travel.
+    let checked: Set<str> = Set.new()
+    let n = q.len()
+    for i in 0u64..n {
+        let c = s.claims[q[i]]
+        if c.space != space || (c.slot == slot && c.scope == scope) { continue }
+        if !s.slot_hist_rest.contains(slot_hash64(space, c.scope, c.slot)) { continue }
+        if !checked.insert(norma_core.slot_key(c.scope, c.slot)) { continue }
+        for index in slot_hist_indices(s, space, c.scope, c.slot) {
+            if s.claims[index].payload is .Retract { .. } && seen.insert(index) { q.push(index) }
+        }
+    }
     q.sort_u64(); let out: Vec<norma_core.Claim> = Vec.with_capacity(q.len()); for idx in q { out.push(s.claims[idx].clone()) }; out
 }
 
@@ -501,6 +515,9 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
         }
     } else {
         let post_slice = collect_causal_slice(s, claim.space, claim.scope, claim.slot, [])
+        if cs.check_files {
+            for c in post_slice { if has_file_or_region_anchor(c) { return false } }
+        }
         let pre_slice: Vec<norma_core.Claim> = Vec.with_capacity(post_slice.len())
         for c in post_slice { if c.id != claim.id { pre_slice.push(c.clone()) } }
         let rc = norma_core.RealityCheck { now_ms: cs.built_now_ms }
@@ -659,6 +676,10 @@ priv fn ingest_claim_in_mem(mut s: Store, move claim: norma_core.Claim) {
             // edges into other cached spaces as well as its own space.
             c.active_anchors.clear()
             c.spaces.clear()
+        } else if claim.payload is .Retract { .. } && !claim.causes.is_empty() {
+            // A withdrawal changes derived frontiers in other slots.
+            let _ = c.active_anchors.remove(sp.clone())
+            let _ = c.spaces.remove(sp.clone())
         } else {
             if touches_any_anc { let _ = c.active_anchors.remove(sp.clone()) }
             if c.spaces.remove(sp.clone()) is .Some(cs) {

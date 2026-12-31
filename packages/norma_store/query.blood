@@ -579,9 +579,9 @@ priv fn relevant_deltas(req: ProjectRequest, ro: RecallOutput, move all: Vec<nor
         let keep = match d.kind {
             .Contested => d.conflict is .Some(cn) && ids.contains_str(cn.conflict_id)
             .Added | .Superseded => d.claim is .Some(c) && ids.contains_str(c.id)
-            .Drifted | .Retracted => slots.contains_str(d.slot) || score_contested_match(
+            .Drifted | .Retracted => slots.contains_str(d.slot) || notice_score(
                 [], make_contested_entry("", d.slot.clone(), req.target_scope, []),
-                ql, raw.view_of(), qa.terms.view_of(), qa.concepts.view_of(), weak)
+                ql, raw.view_of(), qa.terms.view_of(), qa.concepts.view_of(), weak) >= req.min_score_milli
         }
         if keep { out.push(move d) }
     }
@@ -690,7 +690,7 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
     let evidence: Option<EvidenceReport> = if req.include_evidence {
         let gaps: Vec<str> = []; let has_q = req.relevant_only || !std.text.trim_view(req.query).is_empty() || !req.active_entities.is_empty()
         if has_q && rec_out.hits.is_empty() { gaps.push("no active match for query") }; if !rec_out.conflicts.is_empty() { gaps.push("contested slots require arbitration") }
-        if rec_out.drifted_count > 0u64 { gaps.push("drifted anchors detected") }; if anc_capped { gaps.push("anchor verification capped ($anc_skipped files skipped)") }
+        if rec_out.drifted_count > 0u64 { gaps.push("drifted anchors or unavailable sources") }; if anc_capped { gaps.push("anchor verification capped ($anc_skipped files skipped)") }
         if !has_q && proj.incomplete {
             gaps.push("truth table truncated by token budget")
         } else if has_q && !rec_out.hits.is_empty() {

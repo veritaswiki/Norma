@@ -273,6 +273,14 @@ priv fn claim_one(mut s: Store, req: ClaimRequest, sync_now: bool) -> ClaimRespo
     let cset: Set<str> = Set.new(); let causes: Vec<str> = []
     for c_id in causes_raw { if !c_id.is_empty() && cset.insert(c_id.clone()) { causes.push(c_id.clone()) } }
     causes.sort()
+    for pid in causes {
+        if claim_idx_of(s, pid) is .Some(parent) {
+            let p = s.claims[parent]
+            if p.space == clean_space && !p.scope.subsumes(clean_scope) {
+                fail StoreError.InvalidInput { field: "scope", reason: "derived claim cannot widen its source scope" }
+            }
+        }
+    }
     let phash = norma_core.compute_payload_hash(payload)
     let base_id = norma_core.compute_claim_id(clean_space, clean_scope, clean_slot, phash, req.trust, clean_sess, causes.view_of(), clean_anchors.view_of(), now_ms)
     let cid = norma_core.attributed_id(base_id, ing.source, clean_ev)

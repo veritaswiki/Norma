@@ -1235,6 +1235,33 @@ priv fn mk_retract_claim(
     }
 }
 
+test "retraction support closure respects cuts, concurrent sources and merge order" {
+    let root = mk_fact_claim(1u64, "origin", "pear", .Verified, "alice", [], [], 100i64)
+    let left = mk_fact_claim(2u64, "menu", "pie", .Verified, "bob", [root.id.clone()], [], 200i64)
+    let right = mk_fact_claim(3u64, "kitchen", "oven", .Verified, "cam", [root.id.clone()], [], 300i64)
+    let leaf = mk_fact_claim(4u64, "work", "bake", .Verified, "dan", [left.id.clone(), right.id.clone()], [], 400i64)
+    let revoke = mk_retract_claim(5u64, "origin", "gone", .Verified, "alice", [root.id.clone()], 500i64)
+    let a: Vec<Claim> = [root.clone(), left.clone(), revoke.clone()]
+    let b: Vec<Claim> = [leaf.clone(), right.clone(), root.clone()]
+    let merged = merge_claim_logs(a.view_of(), b.view_of())
+    let other = merge_claim_logs(b.view_of(), a.view_of())
+    let rc = RealityCheck { now_ms: 500i64 }
+    let post = fold_space("default", merged.view_of(), rc)
+    let reversed = fold_space("default", other.view_of(), rc)
+    let before = fold_space("default", merged.view_of(), RealityCheck { now_ms: 499i64, as_of_ms: .Some(499i64) })
+    assert before.drifted_ids.is_empty() && post.drifted_ids.len() == 3u64
+    assert post.frontiers == reversed.frontiers
+    for id in [left.id.clone(), right.id.clone(), leaf.id.clone()] {
+        assert before.status_by_id.get_view_str(id) is .Some(.Active)
+        assert post.drifted_ids.contains_str(id) && post.status_by_id.get_view_str(id) is .Some(.Drifted)
+    }
+    let unauth = mk_retract_claim(6u64, "origin", "unconfirmed", .Hypothesis, "eve", [root.id.clone()], 600i64)
+    let other_slot = mk_retract_claim(7u64, "different", "unrelated", .Verified, "eve", [root.id.clone()], 700i64)
+    let intact = fold_space("default", [root.clone(), left.clone(), unauth, other_slot], RealityCheck { now_ms: 800i64 })
+    assert intact.drifted_ids.is_empty()
+    assert intact.status_by_id.get_view_str(left.id) is .Some(.Active)
+}
+
 test "NEW-P2-1 frontier_cause_ids Retracted excludes Hypothesis, Drifted, and transitively dominated nodes" {
     let rc = RealityCheck { now_ms: 1_000i64 }
 
