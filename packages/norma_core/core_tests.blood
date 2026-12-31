@@ -1262,6 +1262,58 @@ test "retraction support closure respects cuts, concurrent sources and merge ord
     assert intact.status_by_id.get_view_str(left.id) is .Some(.Active)
 }
 
+test "only an authoritative change retires explicit support across same-value confirmations" {
+    let a = mk_fact_claim(1u64, "source", "green", .Verified, "a", [], [], 100i64)
+    let independent = mk_fact_claim(2u64, "source", "green", .Verified, "b", [], [], 200i64)
+    let leaf = mk_fact_claim(3u64, "derived", "jade", .Verified, "c", [a.id.clone()], [], 300i64)
+    let other = mk_fact_claim(4u64, "parallel", "emerald", .Verified, "d", [independent.id.clone()], [], 400i64)
+    let echo = mk_fact_claim(5u64, "source", " green ", .Verified, "a", [a.id.clone()], [], 500i64)
+    let note = mk_fact_claim(6u64, "source", "yellow", .Hypothesis, "e", [echo.id.clone()], [], 600i64)
+    let weak = mk_fact_claim(7u64, "source", "scarlet", .Corroborated, "f", [echo.id.clone(), note.id.clone()], [], 700i64)
+    let correction = mk_fact_claim(8u64, "source", "red", .Verified, "a", [echo.id.clone()], [], 800i64)
+    let withdrawal = mk_retract_claim(9u64, "source", "obsolete", .Verified, "a", [echo.id.clone()], 900i64)
+    for event in [correction, withdrawal] {
+        let log: Vec<Claim> = [event.clone(), leaf.clone(), other.clone(), weak.clone(), note.clone(), echo.clone(), independent.clone(), a.clone()]
+        let before = fold_space("default", log.view_of(), RealityCheck { now_ms: 1_000i64, as_of_ms: .Some(700i64) })
+        assert before.status_by_id.get_view_str(leaf.id) is .Some(.Active)
+        let after = fold_space("default", log.view_of(), RealityCheck { now_ms: 1_000i64 })
+        assert after.status_by_id.get_view_str(a.id) is .Some(.Historical)
+        assert after.status_by_id.get_view_str(leaf.id) is .Some(.Drifted)
+        assert after.status_by_id.get_view_str(other.id) is .Some(.Active)
+    }
+}
+
+test "property: only descendants of explicitly retired support drift after merging two writers" (seed: u64, mut random: std.Tape) {
+    let root = mk_fact_claim(1u64, "source", "blue", .Verified, "a", [], [], 1i64)
+    let other = mk_fact_claim(2u64, "unrelated", "blue", .Verified, "b", [], [], 2i64)
+    let nodes: Vec<Claim> = [root.clone(), other.clone()]
+    let depends: Vec<bool> = [true, false]
+    let n = random.uint_span(6u64, 20u64)
+    // Only backward edges, so the independent oracle is a single forward pass.
+    for i in 2u64..n {
+        let a = if i < 4u64 { i - 2u64 } else { random.pick(i) }
+        let b = if i < 4u64 || random.bool() { a } else { random.pick(i) }
+        let refs: Vec<str> = [nodes[a].id.clone()]
+        if a != b { refs.push(nodes[b].id.clone()) }
+        let affected = depends[a] || depends[b]
+        depends.push(affected)
+        nodes.push(mk_fact_claim(i + 1u64, "computed.$i", "item", .Verified, "b", refs, [], (10u64 + i).to_i64()))
+    }
+    let event = if seed % 2u64 == 0u64 {
+        mk_fact_claim(99u64, "source", "red", .Verified, "a", [root.id.clone()], [], 900i64)
+    } else { mk_retract_claim(99u64, "source", "removed", .Verified, "a", [root.id.clone()], 900i64) }
+    let peer: Vec<Claim> = [event, root.clone()]
+    let log = merge_claim_logs(peer.view_of(), nodes.view_of())
+    let before = fold_space("default", log.view_of(), RealityCheck { now_ms: 1_000i64, as_of_ms: .Some(800i64) })
+    let after = fold_space("default", log.view_of(), RealityCheck { now_ms: 1_000i64 })
+    for i in 1u64..nodes.len() {
+        let id = nodes[i].id
+        assert before.status_by_id.get_view_str(id) is .Some(.Active)
+        let expected = if depends[i] { DerivedStatus.Drifted } else { DerivedStatus.Active }
+        assert after.status_by_id.get_view_str(id) is .Some(status) && status == expected
+    }
+}
+
 test "NEW-P2-1 frontier_cause_ids Retracted excludes Hypothesis, Drifted, and transitively dominated nodes" {
     let rc = RealityCheck { now_ms: 1_000i64 }
 

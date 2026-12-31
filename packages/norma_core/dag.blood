@@ -279,21 +279,24 @@ priv fn dominated_in_slot(actors: Set<str>, slot_set: Set<str>, claims_by_id: Ma
 priv fn is_retract(c: Claim) -> bool { c.payload is .Retract { .. } }
 
 // A same-slot cause records replacement. A cross-slot cause is supporting
-// evidence. Withdrawing that evidence invalidates the dependent branch,
-// without erasing its history or withdrawing a later independent correction.
+// evidence. Retiring evidence invalidates the dependent branch, without
+// erasing history or withdrawing a later independently supported correction.
 // The caller has already applied the space and as-of cuts.
 priv fn unavailable_support(
     by_id: Map<str, Claim>, anc_e0: Map<str, Vec<str>>, reality: RealityCheck,
 ) -> Set<str> {
     let unavailable: Set<str> = Set.new()
+    let retired: Set<str> = Set.new()
     let children: Map<str, Vec<str>> = Map.new()
     by_id.for_each { id, c =>
+        let authoritative = c.trust != .Hypothesis
+            && !(c.trust == .Corroborated && anc_e0.get_view_str(id) is .Some(a) && !a.is_empty())
         if is_retract(c) {
-            if c.trust == .Hypothesis { return }
-            if c.trust == .Corroborated && anc_e0.get_view_str(id) is .Some(a) && !a.is_empty() { return }
+            if !authoritative { return }
             for pid in c.causes {
                 if by_id.get_view_str(pid) is .Some(p) && p.slot == c.slot && p.scope == c.scope {
                     let _ = unavailable.insert(pid.clone())
+                    let _ = retired.insert(pid.clone())
                 }
             }
             return
@@ -301,15 +304,37 @@ priv fn unavailable_support(
         if is_claim_drifted(c, reality) { let _ = unavailable.insert(id.clone()) }
         for pid in c.causes {
             let .Some(p) = by_id.get_view_str(pid) else { continue }
-            if p.slot == c.slot && p.scope == c.scope { continue }
+            if p.slot == c.slot && p.scope == c.scope {
+                if authoritative && !is_retract(p) && c.payload_hash != p.payload_hash && corroboration_hash(c) != corroboration_hash(p) {
+                    let _ = retired.insert(pid.clone())
+                }
+                continue
+            }
             // A narrower source must not be promoted by an out-of-order
             // transfer. Re-evaluate on arrival of a missing ancestor.
             if !p.scope.subsumes(c.scope) || is_retract(p) { let _ = unavailable.insert(id.clone()) }
             children.push_entry(pid.clone(), id.clone())
         }
     }
-    if unavailable.is_empty() || children.is_empty() { return unavailable }
+    if children.is_empty() { return unavailable }
+    // A confirmation of the same value is not a correction. If that
+    // confirmation is later changed or withdrawn, follow its explicit
+    // same-value chain backwards. Never retire an independent equal tip.
+    let prior = retired.items()
+    while !prior.is_empty() {
+        let cur = try { prior.pop()? } catch { std.NotFound => break }
+        let .Some(c) = by_id.get_view_str(cur) else { continue }
+        for pid in c.causes {
+            if retired.contains_str(pid) { continue }
+            if by_id.get_view_str(pid) is .Some(p) && p.slot == c.slot && p.scope == c.scope && corroboration_hash(p) == corroboration_hash(c) {
+                let _ = retired.insert(pid.clone()); prior.push(pid.clone())
+            }
+        }
+    }
+    // A replaced claim keeps its normal Historical status in its own slot.
+    // Only its dependents inherit drift from the replacement.
     let work: Vec<str> = unavailable.items()
+    for id in retired.items() { if !unavailable.contains_str(id) { work.push(id.clone()) } }
     while !work.is_empty() {
         let cur = try { work.pop()? } catch { std.NotFound => break }
         if children.get_view_str(cur) is .Some(next) {

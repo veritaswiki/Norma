@@ -1,5 +1,7 @@
 """Policy regressions at the public process boundary, using disposable synthetic stores."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -113,6 +115,25 @@ class MemoryPolicy(unittest.TestCase):
             self.assertNotIn("cloudy", conflict["full_text"])
 
 
+    def test_body_clipping_never_attests_to_unsent_claims(self):
+        with self.server() as c:
+            ids = {self.observed(c, f"catalog.item{i}", f"hydrology {i} " + "river " * 58)["id"]
+                   for i in range(96)}
+            for verbose in (False, True):
+                small = self.call(c, "mem_project", query="hydrology", limit=96, max_tokens=256,
+                                  verbose=verbose)
+                sent = set(small["emitted_claim_ids"])
+                self.assertTrue(sent)
+                self.assertEqual({k for k in ids if k[:11] in small["full_text"]}, sent)
+                clipped = self.call(c, "mem_project", query="hydrology", limit=96,
+                                    max_tokens=16384, verbose=verbose)
+                self.assertTrue(clipped["truncated"])
+                self.assertIs(clipped["audit_complete"], False)
+                self.assertNotIn("emitted_claim_ids", clipped)
+                self.assertNotIn("emitted_conflict_ids", clipped)
+                self.assertIn("hydrology", clipped["full_text"])
+                self.assertLessEqual(len(json.dumps(clipped, separators=(",", ":")).encode()), 32768)
+
     def test_user_branch_directory_isolation_idempotency_and_explain(self):
         base = dict(workspace="ws", repo="demo", user="alice", branch="feature/one", dir="src/app")
         slot = "lint.formatter"
@@ -162,6 +183,45 @@ class MemoryPolicy(unittest.TestCase):
         via_scope = self.cli("project", "--query", slot, "--scope",
                              "workspace=ws,repo=demo,user=alice,branch=feature/one,dir=src/app/home")
         self.assertEqual(cli, via_scope)
+
+    def test_concurrent_scoped_writes_and_a_single_withdrawal_survive_compaction(self):
+        base = dict(user="first", repo="sample", branch="feature", dir="src/ui", task="preview")
+        scopes = [base, dict(base, user="second"), dict(base, branch="release"), dict(base, dir="src/ux")]
+        with ExitStack() as stack:
+            clients = [stack.enter_context(self.server()) for _ in scopes]
+
+            def append(i):
+                c, scope = clients[i], scopes[i]
+                parent = self.observed(c, "origin", f"batch{i}", session="shared", idempotency_key="root", **scope)
+                leaf = self.observed(c, "menu", f"dessert{i}", session="shared", idempotency_key="leaf",
+                                     causes=[parent["id"]], **scope)
+                return parent, leaf
+
+            with ThreadPoolExecutor(max_workers=len(clients)) as pool:
+                pairs = list(pool.map(append, range(len(clients))))
+            self.assertCountEqual([r["seq"] for pair in pairs for r in pair], range(1, 9))
+            for c, scope, (_, leaf) in zip(clients, scopes, pairs, strict=True):
+                frame = self.call(c, "mem_project", query="menu", **scope)
+                self.assertEqual(8, frame["head_seq"])
+                self.assertEqual([leaf["id"]], frame["emitted_claim_ids"])
+            self.retract(clients[-1], "origin", pairs[0][0]["id"], **base)
+            self.cli("admin", "compact")
+            cold = stack.enter_context(self.server(read_only=True))
+            for i, (scope, (_, leaf)) in enumerate(zip(scopes, pairs, strict=True)):
+                kwargs = dict(scope, query="menu", include_evidence=True)
+                result = self.call(clients[i], "mem_project", **kwargs)
+                self.assertEqual(result, self.call(cold, "mem_project", **kwargs))
+                self.assertEqual(9, result["head_seq"])
+                if i == 0:
+                    self.silent(result)
+                    delta = self.call(cold, "mem_project", since_seq=8, **kwargs)
+                    self.assertEqual([leaf["id"]], delta["emitted_claim_ids"])
+                    self.assertIn("^ DRIFTED", delta["full_text"])
+                    self.assertNotIn("dessert0", delta["full_text"])
+                else:
+                    self.assertEqual([leaf["id"]], result["emitted_claim_ids"])
+                    self.assertEqual(pairs[i], append(i))
+            self.assertEqual(9, self.call(cold, "mem_inspect")["total_claims"])
 
     def test_scope_validation_and_session_retry(self):
         with self.server() as c:
@@ -223,6 +283,22 @@ class MemoryPolicy(unittest.TestCase):
         return self.call(c, "mem_claim", slot=slot, kind="retract", causes=list(ids),
                          source_role="user_instruction", trust="verified",
                          evidence="synthetic:withdraw", reason="fixture withdrawal", **scope)["claim"]
+
+    def test_withdrawal_needs_authority_and_rejects_an_attachment(self):
+        with self.server() as c:
+            root = self.observed(c, "edition", "first")
+            event = dict(slot="edition", kind="retract", causes=[root["id"]], reason="user withdrawal")
+            auth = dict(source_role="user_instruction", trust="verified", evidence="synthetic:withdraw")
+            before = self.call(c, "mem_inspect")
+            self.call(c, "mem_claim", **event, error="trust")
+            self.call(c, "mem_claim", **event, **dict(auth, evidence=""), error="evidence")
+            self.call(c, "mem_claim", **event, **dict(auth, source_role="web"), error="source_role")
+            self.call(c, "mem_claim", **event, **auth, blob_data="uncommitted", error="blob_data")
+            self.assertEqual(before, self.call(c, "mem_inspect"))
+            self.assertEqual([root["id"]], self.call(c, "mem_project", query="edition")["emitted_claim_ids"])
+            accepted = self.call(c, "mem_claim", **event, **auth)["claim"]
+            self.assertEqual(root["seq"] + 1, accepted["seq"])
+            self.silent(self.call(c, "mem_project", query="edition"))
 
     def test_cascade_retraction_delta_reopen_and_restore(self):
         with self.server() as c:
@@ -308,6 +384,39 @@ class MemoryPolicy(unittest.TestCase):
             self.assertNotEqual(fixed["id"], base["id"])
             self.assertNotIn(derived["id"], self.call(c, "mem_project", snapshot=True)["emitted_claim_ids"])
 
+    def test_replacing_a_source_invalidates_derived_facts_across_readers(self):
+        with self.server() as writer, self.server() as peer:
+            root = self.observed(writer, "api.port", "8080")
+            url = self.observed(writer, "service.url", "loopback:8080", causes=[root["id"]])
+            leaf = self.observed(writer, "demo.target", "old-address", causes=[url["id"]])
+            independent = self.observed(writer, "unrelated", "fixed")
+            echo = self.observed(writer, "api.port", "8080", causes=[root["id"]])
+            self.call(writer, "mem_claim", slot="api.port", value="guess", causes=[echo["id"]],
+                      source_role="assistant")
+            for c in (writer, peer):
+                before = self.call(c, "mem_project", query=leaf["slot"])
+                self.assertIn(leaf["id"], before["emitted_claim_ids"])
+            self.cli("admin", "compact")
+            new = self.observed(writer, "api.port", "9090", causes=[echo["id"]])
+            for c in (writer, peer):
+                self.silent(self.call(c, "mem_project", query=leaf["slot"]))
+                delta = self.call(c, "mem_project", since_seq=before["head_seq"], query=leaf["slot"])
+                self.assertIn("^ DRIFTED", delta["full_text"])
+                self.assertEqual([leaf["id"]], delta["emitted_claim_ids"])
+                self.assertNotIn("old-address", delta["full_text"])
+                self.assertNotIn("8080", self.call(c, "mem_project", query="api.port")["full_text"])
+            late = self.call(peer, "mem_claim", slot="late", value="obsolete", causes=[root["id"]],
+                             trust="verified", source_role="observation", evidence="test:late")
+            self.assertEqual("drifted", late["status"])
+            updated = self.observed(peer, url["slot"], "loopback:9090", causes=[url["id"], new["id"]])
+            self.cli("admin", "compact")
+        with self.server(read_only=True) as c:
+            result = self.call(c, "mem_project", snapshot=True)
+            self.assertEqual({r["id"] for r in (updated, new, independent)}, set(result["emitted_claim_ids"]))
+            self.assertNotIn("8080", result["full_text"])
+            self.silent(self.call(c, "mem_project", query=leaf["slot"]))
+            self.assertEqual(2, self.call(c, "mem_inspect")["counts"]["drifted"])
+
     def test_derived_region_changes_on_unchanged_store_head(self):
         path = self.root / "config"
         path.write_text("before\n# BEGIN\nmode=day\n# END\n")
@@ -331,6 +440,46 @@ class MemoryPolicy(unittest.TestCase):
             path.write_text("before\n# BEGIN\nmode=day\n# END\n")
             restored = self.call(c, "mem_project", query="palette", workspace_dir=str(self.root))
             self.assertEqual([late["id"]], restored["emitted_claim_ids"])
+
+    def test_incremental_invalidation_by_file_and_exact_prior_value(self):
+        path = self.root / "swatch.ini"
+        path.write_text("BEGIN\nred\nEND\n")
+        scope = dict(user="reader", branch="topic", dir="src")
+        opts = dict(scope, workspace_dir=str(self.root), include_evidence=True)
+        with self.server() as c:
+            root = self.observed(c, "palette", "blueberry", anchor_file=path.name, region_start="BEGIN",
+                                 region_end="END", workspace_dir=str(self.root), **scope)
+            leaf = self.observed(c, "dessert", "caramel", causes=[root["id"]], **scope)
+            withdrawn = self.observed(c, "review", "mahogany", **scope)
+            for query, original in ((path.name, root), ("blueberry", root), ("caramel", leaf),
+                                    ("mahogany", withdrawn)):
+                hit = self.call(c, "mem_project", query=query, **opts)
+                self.assertIn(original["id"], hit["emitted_claim_ids"])
+            cursor = hit["head_seq"]
+            path.write_text("BEGIN\nviolet\nEND\n")
+            at_head = self.call(c, "mem_project", query=path.name, since_seq=cursor, **opts)
+            self.assertEqual(cursor, at_head["head_seq"])
+            self.assertEqual(1, at_head["evidence"]["drifted_count"])
+            self.assertIn("^ DRIFTED", at_head["full_text"])
+            event = self.retract(c, "review", withdrawn["id"], **scope)
+            self.cli("admin", "compact")
+        with self.server(read_only=True) as c:
+            for query, original in ((path.name, root), ("BLUEBERRY", root), ("caramel", leaf),
+                                    ("mahogany", event)):
+                with self.subTest(query=query):
+                    delta = self.call(c, "mem_project", query=query, since_seq=cursor, **opts)
+                    self.assertEqual([original["id"]], delta["emitted_claim_ids"])
+                    self.assertIn("RETRACT" if original == event else "^ DRIFTED", delta["full_text"])
+                    self.assertEqual(int(original != event), delta["evidence"]["drifted_count"])
+                    for value in ("blueberry", "caramel", "mahogany"):
+                        self.assertNotIn(value, delta["full_text"])
+                    self.silent(self.call(c, "mem_project", query=query, **opts))
+                    for changed in (dict(user="other"), dict(branch="main"), dict(dir="src_old"),
+                                    dict(min_score_milli=999999)):
+                        self.silent(self.call(c, "mem_project", query=query, since_seq=cursor,
+                                              **(opts | changed)))
+            for query in ("maho", "caram", "quasar"):
+                self.silent(self.call(c, "mem_project", query=query, since_seq=cursor, **opts))
 
     def test_scoped_and_expiring_parent_does_not_authorize_global_child(self):
         with self.server() as c:

@@ -24,7 +24,7 @@ pub linear struct Store {
     priv data_dir: str, priv cfg: StoreConfig, priv lock_fd: Option<std.os.Fd>, priv log_fd: Option<std.os.Fd>,
     priv log_size: u64, priv snap_size: u64, priv chain_hash: [u8; 32], priv head: u64,
     priv disk_sig: DiskSig, priv reload_gen: u64, priv history_gen: u64, priv had_torn_tail: bool, priv recovery_required: bool, priv has_unsnappable_claim: bool,
-    priv claims: Vec<norma_core.Claim>, priv missing_parents: Set<str>,
+    priv claims: Vec<norma_core.Claim>, priv missing_parents: Set<str>, priv support_slots: Set<u64>,
     priv claim_id_first: Map<u64, u64>, priv claim_id_dups: Map<u64, Vec<u64>>,
     priv short_id_first: Map<u32, u64>, priv short_id_dups: Map<u32, Vec<u64>>,
     priv slot_hist_first: Map<u64, u64>, priv slot_hist_rest: Map<u64, Vec<u64>>,
@@ -71,24 +71,34 @@ priv fn index_claim_o1(
 priv fn claim_idx_of(s: Store, id: str) -> Option<u64> { lookup_claim_idx_raw(s.claims.view_of(), s.claim_id_first, s.claim_id_dups, id) }
 
 priv struct ClaimIndices {
-    pub missing_parents: Set<str>,
+    pub missing_parents: Set<str>, pub support_slots: Set<u64>,
     pub id_f: Map<u64, u64>, pub id_d: Map<u64, Vec<u64>>, pub sh_f: Map<u32, u64>, pub sh_d: Map<u32, Vec<u64>>,
     pub hi_f: Map<u64, u64>, pub hi_r: Map<u64, Vec<u64>>, pub sp_c: Map<str, u64>, pub anc_rep: Map<str, Map<str, u64>>,
     pub lease_rep: Map<str, Map<str, u64>>,
 }
+// Only the cache uses these slot hashes. A collision can cause an extra
+// rebuild, never a change to the exact scope and ID checks made by the fold.
+priv fn mark_support_slot(mut slots: Set<u64>, parent: norma_core.Claim, child: norma_core.Claim) {
+    if parent.space == child.space && (parent.scope != child.scope || parent.slot != child.slot) {
+        let _ = slots.insert(slot_hash64(parent.space, parent.scope, parent.slot))
+    }
+}
+
 priv fn build_claim_indices(claims: [norma_core.Claim]) -> ClaimIndices {
     let id_f: Map<u64, u64> = Map.with_capacity(claims.len()); let id_d: Map<u64, Vec<u64>> = Map.new()
     let sh_f: Map<u32, u64> = Map.with_capacity(claims.len()); let sh_d: Map<u32, Vec<u64>> = Map.new()
     let hi_f: Map<u64, u64> = Map.with_capacity(claims.len()); let hi_r: Map<u64, Vec<u64>> = Map.new()
     let sp_c: Map<str, u64> = Map.new(); let anc_rep: Map<str, Map<str, u64>> = Map.new(); let lease_rep: Map<str, Map<str, u64>> = Map.new()
     for i in 0u64..claims.len() { index_claim_o1(claims[i], i, mut id_f, mut id_d, mut sh_f, mut sh_d, mut hi_f, mut hi_r, mut sp_c, mut anc_rep, mut lease_rep) }
-    let missing_parents: Set<str> = Set.new()
+    let missing_parents: Set<str> = Set.new(); let support_slots: Set<u64> = Set.new()
     for c in claims {
         for pid in c.causes {
-            if lookup_claim_idx_raw(claims, id_f, id_d, pid).is_none() { let _ = missing_parents.insert(pid.clone()) }
+            if lookup_claim_idx_raw(claims, id_f, id_d, pid) is .Some(i) {
+                mark_support_slot(mut support_slots, claims[i], c)
+            } else { let _ = missing_parents.insert(pid.clone()) }
         }
     }
-    ClaimIndices { missing_parents: move missing_parents, id_f: move id_f, id_d: move id_d, sh_f: move sh_f, sh_d: move sh_d, hi_f: move hi_f, hi_r: move hi_r, sp_c: move sp_c, anc_rep: move anc_rep, lease_rep: move lease_rep }
+    ClaimIndices { missing_parents: move missing_parents, support_slots: move support_slots, id_f: move id_f, id_d: move id_d, sh_f: move sh_f, sh_d: move sh_d, hi_f: move hi_f, hi_r: move hi_r, sp_c: move sp_c, anc_rep: move anc_rep, lease_rep: move lease_rep }
 }
 
 priv fn open_finish(
@@ -100,7 +110,7 @@ priv fn open_finish(
     Store {
         data_dir: data_dir.clone(), cfg: cfg, lock_fd: move lock_fd, log_fd: move log_fd,
         log_size: log_size, snap_size: snap_size, chain_hash: chain_hash, head: head, disk_sig: move disk_sig, reload_gen: 0u64, history_gen: 0u64, had_torn_tail: had_torn, recovery_required: false, has_unsnappable_claim: has_unsnappable,
-        claims: move claims, missing_parents: move ci.missing_parents, claim_id_first: move ci.id_f, claim_id_dups: move ci.id_d, short_id_first: move ci.sh_f, short_id_dups: move ci.sh_d,
+        claims: move claims, missing_parents: move ci.missing_parents, support_slots: move ci.support_slots, claim_id_first: move ci.id_f, claim_id_dups: move ci.id_d, short_id_first: move ci.sh_f, short_id_dups: move ci.sh_d,
         slot_hist_first: move ci.hi_f, slot_hist_rest: move ci.hi_r, space_counts: move ci.sp_c, anchored_slot_rep: move ci.anc_rep, leased_slot_rep: move ci.lease_rep,
         idempotency_idx: Map.new(), blobs: move blobs,
         cache: std.sync.Shared.new_mutex(StoreCache { spaces: Map.new(), frames: Map.new(), active_anchors: Map.new(), anchor_cache: Map.new(), redactor: .None }),
@@ -248,7 +258,7 @@ priv fn reload_store_from_consistent(mut s: Store, move cr: ConsistentRead) {
     let ci = build_claim_indices(all.view_of())
     s.log_size = cr.rep.valid_end; s.snap_size = cr.snap.snap_bytes; s.head = cr.rep.head_seq; s.chain_hash = cr.rep.chain_hash; s.disk_sig = move cr.sig; s.reload_gen += 1u64; s.had_torn_tail = torn
     s.has_unsnappable_claim = cr.snap.has_unsnappable_claim || cr.rep.has_unsnappable_claim
-    s.claims = move all; s.missing_parents = move ci.missing_parents; s.claim_id_first = move ci.id_f; s.claim_id_dups = move ci.id_d; s.short_id_first = move ci.sh_f; s.short_id_dups = move ci.sh_d
+    s.claims = move all; s.missing_parents = move ci.missing_parents; s.support_slots = move ci.support_slots; s.claim_id_first = move ci.id_f; s.claim_id_dups = move ci.id_d; s.short_id_first = move ci.sh_f; s.short_id_dups = move ci.sh_d
     s.slot_hist_first = move ci.hi_f; s.slot_hist_rest = move ci.hi_r; s.space_counts = move ci.sp_c; s.anchored_slot_rep = move ci.anc_rep; s.leased_slot_rep = move ci.lease_rep; s.blobs = move cr.blobs
     if !continues {
         s.idempotency_idx.clear()
@@ -425,15 +435,24 @@ priv fn slot_hist_indices(s: Store, space: str, scope: norma_core.Scope, slot: s
     out
 }
 
+priv fn include_parents(s: Store, start: u64, mut q: Vec<u64>, mut seen: Set<u64>) {
+    let i = start
+    while i < q.len() {
+        let c = s.claims[q[i]]; i += 1u64
+        for id in c.causes {
+            if claim_idx_of(s, id) is .Some(parent) && seen.insert(parent) { q.push(parent) }
+        }
+    }
+}
+
 priv fn collect_causal_slice(s: Store, space: str, scope: norma_core.Scope, slot: str, extra: [str]) -> Vec<norma_core.Claim> {
     let seen: Set<u64> = Set.new(); let q: Vec<u64> = []
     for i in slot_hist_indices(s, space, scope, slot) { if seen.insert(i) { q.push(i) } }
     for cid in extra { if claim_idx_of(s, cid) is .Some(iv) && seen.insert(iv) { q.push(iv) } }
-    let qi: u64 = 0u64
-    while qi < q.len() { let cur = s.claims[q[qi]]; qi += 1u64; for pid in cur.causes { if claim_idx_of(s, pid) is .Some(piv) && seen.insert(piv) { q.push(piv) } } }
-    // Retractions are siblings of a derived claim, not ancestors. Inspect
-    // each referenced slot once via the history index. Keep its withdrawal
-    // records with their real sequence and date for read cuts and time travel.
+    include_parents(s, 0u64, mut q, mut seen)
+    // Source corrections and withdrawals are siblings of a derived claim.
+    // Include each referenced slot's causal updates with their original
+    // sequence and date, so cuts and out-of-order transfers agree.
     let checked: Set<str> = Set.new()
     let n = q.len()
     for i in 0u64..n {
@@ -442,9 +461,12 @@ priv fn collect_causal_slice(s: Store, space: str, scope: norma_core.Scope, slot
         if !s.slot_hist_rest.contains(slot_hash64(space, c.scope, c.slot)) { continue }
         if !checked.insert(norma_core.slot_key(c.scope, c.slot)) { continue }
         for index in slot_hist_indices(s, space, c.scope, c.slot) {
-            if s.claims[index].payload is .Retract { .. } && seen.insert(index) { q.push(index) }
+            let event = s.claims[index]
+            if !event.causes.is_empty() && event.trust != .Hypothesis && seen.insert(index) { q.push(index) }
         }
     }
+    // Retain the updates' witness ancestry for the E0 independence test.
+    if n < q.len() { include_parents(s, n, mut q, mut seen) }
     q.sort_u64(); let out: Vec<norma_core.Claim> = Vec.with_capacity(q.len()); for idx in q { out.push(s.claims[idx].clone()) }; out
 }
 
@@ -660,8 +682,16 @@ priv fn ingest_claim_in_mem(mut s: Store, move claim: norma_core.Claim) {
     // A missing ancestor arriving after its children can change dominance
     // or corroboration in other slots. Rebuild this space on its next read.
     let late_parent = s.missing_parents.contains_str(claim.id)
-    if late_parent { let _ = s.missing_parents.remove(claim.id.clone()) }
-    for pid in claim.causes { if claim_idx_of(s, pid) is .None { let _ = s.missing_parents.insert(pid.clone()) } }
+    if late_parent {
+        let _ = s.missing_parents.remove(claim.id.clone())
+        let _ = s.support_slots.insert(slot_hash64(claim.space, claim.scope, claim.slot))
+    }
+    for pid in claim.causes {
+        if claim_idx_of(s, pid) is .Some(i) { mark_support_slot(mut s.support_slots, s.claims[i], claim) }
+        else { let _ = s.missing_parents.insert(pid.clone()) }
+    }
+    let affects_dependents = !claim.causes.is_empty() && (claim.payload is .Retract { .. }
+        || s.support_slots.contains(slot_hash64(claim.space, claim.scope, claim.slot)))
     let was_anc = slot_was_anchored(s, claim.space, claim.scope, claim.slot)
     let touches_file_anc = was_anc || has_file_or_region_anchor(claim)
     let touches_any_anc = touches_file_anc || has_lease_anchor(claim)
@@ -676,8 +706,8 @@ priv fn ingest_claim_in_mem(mut s: Store, move claim: norma_core.Claim) {
             // edges into other cached spaces as well as its own space.
             c.active_anchors.clear()
             c.spaces.clear()
-        } else if claim.payload is .Retract { .. } && !claim.causes.is_empty() {
-            // A withdrawal changes derived frontiers in other slots.
+        } else if affects_dependents {
+            // A source update can change derived frontiers in other slots.
             let _ = c.active_anchors.remove(sp.clone())
             let _ = c.spaces.remove(sp.clone())
         } else {

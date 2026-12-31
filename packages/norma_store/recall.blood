@@ -53,7 +53,7 @@ pub struct ProjectResponse {
 priv struct RecallOutput {
     pub hits: Vec<QueryHit>, pub ranked_delta: Vec<norma_core.RankedClaim>, pub conflicts: Vec<ConflictSummary>, pub contested_notices: Vec<norma_core.ContestedNotice>,
     pub shadowed_slots: Vec<norma_core.SlotScopeEntry>, pub corroborated_ids: Set<str>, pub precompiled_prefix: Option<norma_core.CompiledPrefix>,
-    pub frontier_hash: str, pub drifted_count: u64, pub explanation: Option<ExplainReport>,
+    pub frontier_hash: str, pub drifted_count: u64, pub matched_drift: Set<str>, pub explanation: Option<ExplainReport>,
 }
 priv struct ScoredDoc { pub doc_id: u32, pub score_milli: u64, pub channels: Vec<str>, pub trust_r: u8, pub created_ms: i64, pub claim_id: str, pub exact_or_slot: bool }
 
@@ -145,14 +145,7 @@ priv fn notice_score(claims: [norma_core.Claim], ce: ContestedEntry, ql: str, ra
         if score < 2_500u64 && tok.len() >= 3u64 && std.text.starts_with(ce.slot_lower, tok) { score = 2_500u64 }
     }
     if score >= 4_500u64 { return score }
-    for ti in ce.tip_indices {
-        for a in claims[ti.to_u64()].anchors {
-            if norma_core.anchor_path(a) is .Some(path) {
-                let pl = std.text.ascii_lower_str(path)
-                for tok in raw_toks { if tok == pl || (tok.len() >= 4u64 && std.text.ends_with(pl, tok)) { return 4_500u64 } }
-            }
-        }
-    }
+    for ti in ce.tip_indices { if claim_matches_anchor(claims[ti.to_u64()], raw_toks) { return 4_500u64 } }
     if score > 0u64 { return score }
     for st in ce.slot_terms { for qt in q_terms { if st == qt { return MIN_RELEVANCE } } }
     let overlap: u64 = 0u64
@@ -186,6 +179,13 @@ priv fn slot_scope_wins(winners: Map<str, Vec<norma_core.Scope>>, slot: str, sco
 
 priv fn doc_scope_ok(c: norma_core.Claim, winners: Map<str, Vec<norma_core.Scope>>) -> bool {
     is_claim_set_fact(c) || slot_scope_wins(winners, c.slot, c.scope)
+}
+
+// An exact old value can locate an invalidation at the default floor.
+// Never fuzzy-match inactive payloads or put the prior text back in context.
+priv fn matches_previous_value(c: norma_core.Claim, ql: str, min_score: u64) -> bool {
+    if ql.is_empty() || min_score > MIN_RELEVANCE { return false }
+    c.payload is .Fact { value, .. } && std.text.ascii_lower_str(std.text.trim(value)) == ql
 }
 
 priv fn claim_matches_anchor(c: norma_core.Claim, raw_toks: [str]) -> bool {
@@ -356,12 +356,15 @@ priv fn run_recall(
             notices.push(norma_core.ContestedNotice { slot: ce.slot.clone(), conflict_id: ce.conflict_id.clone(), count: tips.len(), tips: move tips })
         }
     }
+    let matched_drift: Set<str> = Set.new()
     for di in cs.index.drifted_indices {
         let dc = claims[di.to_u64()]
         if !dc.scope.subsumes(req.target_scope) || !slot_scope_wins(winners, dc.slot, dc.scope) || !drift_visible(dc, req) { continue }
         if req.relevant_only {
             let entry = make_contested_entry("", dc.slot.clone(), dc.scope, [di])
-            if !has_query || notice_score(claims, entry, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of(), weak) < req.min_score_milli { continue }
+            if !has_query || (notice_score(claims, entry, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of(), weak) < req.min_score_milli
+                && !matches_previous_value(dc, ql, req.min_score_milli)) { continue }
+            if req.since_seq.is_some() { let _ = matched_drift.insert(dc.id.clone()) }
         }
         drifted_count += 1u64
     }
@@ -603,6 +606,6 @@ priv fn run_recall(
         hits: move hits, ranked_delta: move ranked, conflicts: move conflicts, contested_notices: move notices,
         shadowed_slots: move shadowed, corroborated_ids: cs.index.corroborated_ids.clone(),
         precompiled_prefix: move precompiled, frontier_hash: move fhash,
-        drifted_count: drifted_count, explanation: move explanation,
+        drifted_count: drifted_count, matched_drift: move matched_drift, explanation: move explanation,
     }
 }

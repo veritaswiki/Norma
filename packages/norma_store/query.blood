@@ -563,9 +563,23 @@ priv enum ProjectCacheOutcome {
     RecallDone { rec_out: RecallOutput, vf_ms: i64, vu_ms: i64, intact_for_delta: Map<str, bool>, drifted_for_delta: Vec<u32> }
 }
 
+// A withdrawal carries a reason, not the value or anchors that originally
+// selected the fact. Only follow its direct, visible, same-slot causes.
+priv fn matches_withdrawn_fact(s: Store, req: ProjectRequest, event: norma_core.Claim, ql: str, raw: [str]) -> bool {
+    for id in event.causes {
+        let .Some(i) = claim_idx_of(s, id) else { continue }
+        let p = s.claims[i]
+        if p.space != req.space || p.scope != event.scope || p.slot != event.slot || !drift_visible(p, req) { continue }
+        if req.as_of_ms is .Some(cut) && p.created_ms > cut { continue }
+        if matches_previous_value(p, ql, req.min_score_milli)
+            || (req.min_score_milli <= 4_500u64 && claim_matches_anchor(p, raw)) { return true }
+    }
+    false
+}
+
+// Preserve the same drift matches used by evidence, including file queries.
 // A cursor with a search prompt must not expand into a whole-space feed.
-// Retractions and drift have no active hit, so match those notices by slot.
-priv fn relevant_deltas(req: ProjectRequest, ro: RecallOutput, move all: Vec<norma_core.FrontierDelta>) -> Vec<norma_core.FrontierDelta> {
+priv fn relevant_deltas(s: Store, req: ProjectRequest, ro: RecallOutput, move all: Vec<norma_core.FrontierDelta>) -> Vec<norma_core.FrontierDelta> {
     let ids: Set<str> = Set.new(); let slots: Set<str> = Set.new()
     for h in ro.ranked_delta { let _ = ids.insert(h.claim.id.clone()); let _ = slots.insert(h.claim.slot.clone()) }
     for cn in ro.conflicts { let _ = ids.insert(cn.conflict_id.clone()); let _ = slots.insert(cn.slot.clone()) }
@@ -579,7 +593,8 @@ priv fn relevant_deltas(req: ProjectRequest, ro: RecallOutput, move all: Vec<nor
         let keep = match d.kind {
             .Contested => d.conflict is .Some(cn) && ids.contains_str(cn.conflict_id)
             .Added | .Superseded => d.claim is .Some(c) && ids.contains_str(c.id)
-            .Drifted | .Retracted => slots.contains_str(d.slot) || notice_score(
+            .Drifted => slots.contains_str(d.slot) || (d.claim is .Some(c) && ro.matched_drift.contains_str(c.id))
+            .Retracted => slots.contains_str(d.slot) || (d.claim is .Some(c) && matches_withdrawn_fact(s, req, c, ql, raw.view_of())) || notice_score(
                 [], make_contested_entry("", d.slot.clone(), req.target_scope, []),
                 ql, raw.view_of(), qa.terms.view_of(), qa.concepts.view_of(), weak) >= req.min_score_milli
         }
@@ -658,7 +673,7 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
         }
     }
     let fdeltas = match eff_since_seq { .Some(bseq) => compute_frontier_deltas(s, req, bseq, now_ms, eff_as_of, delta_intact, rec_out.shadowed_slots.view_of(), delta_drifted.view_of()), .None => [] }
-    if req.relevant_only && !fdeltas.is_empty() { fdeltas = relevant_deltas(req, rec_out, move fdeltas) }
+    if req.relevant_only && !fdeltas.is_empty() { fdeltas = relevant_deltas(s, req, rec_out, move fdeltas) }
     // Acknowledgements are presentation hints bound to the exact tip set.
     // Keep the full metadata and uncertainty even if the body becomes empty.
     let acknowledged: Vec<str> = []
