@@ -1540,81 +1540,69 @@ class ClientConsistency(unittest.TestCase):
             # Missing blob handle returns specific error message
             self.call(client, "mem_claim", slot="b.miss", kind="blob", value="b3:" + "f" * 64, error="blob not found")
 
-    def test_r68_two_tip_single_slot_drift_lease_and_file_anchor(self):
-        # R68-P3-5(a): 2-tip Single-slot drift emits ^ DRIFTED for the expired/drifted tip
-        # in both write orders (first drifts / second drifts), at since_seq == head and head > since_seq.
-        for first_drifts in (True, False):
-            with self.subTest(kind="lease", first_drifts=first_drifts):
-                space = f"r68l_{int(first_drifts)}"
-                d_val, l_val = "secret_exp_val", "keep_live_val"
-                if first_drifts:
-                    drifted = self.cli("claim", "--space", space, "--slot", "svc.ep", "--value", d_val,
-                                       "--session", "s1", "--lease-seconds", "0")["claim"]
-                    self.cli("claim", "--space", space, "--slot", "svc.ep", "--value", l_val,
-                             "--session", "s2", "--read-cut-seq", "0")
-                else:
-                    self.cli("claim", "--space", space, "--slot", "svc.ep", "--value", l_val,
-                             "--session", "s1")
-                    drifted = self.cli("claim", "--space", space, "--slot", "svc.ep", "--value", d_val,
-                                       "--session", "s2", "--lease-seconds", "0", "--read-cut-seq", "0")["claim"]
-                head = self.cli("inspect", "--space", space)["head_seq"]
-                with self.mcp(read_only=True) as client:
-                    p1 = self.call(client, "mem_project", space=space, query="svc.ep",
-                                   since_seq=head, verbose=True)
-                d1 = p1["delta_since_block"]
-                self.assertEqual(d1.count("^ DRIFTED"), 1, d1)
-                self.assertIn(drifted["id"][:11], d1)
-                self.assertNotIn(d_val, d1)
-                self.assertIn(l_val, d1 + p1["full_text"])
-                # Unrelated slot write advances head > since_seq; still emits exactly 1 ^ DRIFTED.
-                self.cli("claim", "--space", space, "--slot", "other.k", "--value", "u")
-                with self.mcp(read_only=True) as client:
-                    p2 = self.call(client, "mem_project", space=space, query="svc.ep",
-                                   since_seq=head, verbose=True)
-                d2 = p2["delta_since_block"]
-                self.assertEqual(d2.count("^ DRIFTED"), 1, d2)
-                self.assertIn(drifted["id"][:11], d2)
-                self.assertNotIn(d_val, d2)
+    def test_two_tip_single_slot_drift(self):
+        """A two-way conflict becomes active when one tip expires or its anchor changes."""
+        slot = "svc.endpoint"
+        values = ("first-value", "second-value")
+        for kind in ("lease", "file", "region"):
+            for expired in (0, 1):
+                with self.subTest(kind=kind, expired=expired):
+                    space = f"drift_{kind}_{expired}"
+                    workspace = self.store.parent / space
+                    workspace.mkdir(mode=0o700)
+                    cfg = workspace / "app.cfg"
+                    cfg.write_text("BEGIN\nold\nEND\n")
+                    flags = ("--lease-seconds", "0")
+                    anchor_opts = {}
+                    if kind != "lease":
+                        flags = ("--anchor-file", cfg.name, "--workspace-dir", workspace)
+                        anchor_opts = dict(check_anchors=True, workspace_dir=str(workspace))
+                        if kind == "region":
+                            flags += ("--region-start", "BEGIN", "--region-end", "END")
 
-        # Real FileDigest anchor change in both orders; warm persistent MCP == cold restart MCP, RO unchanged.
-        for first_drifts in (True, False):
-            with self.subTest(kind="file", first_drifts=first_drifts):
-                space = f"r68f_{int(first_drifts)}"
-                ws = self.store.parent / f"r68f-ws-{int(first_drifts)}"
-                ws.mkdir(mode=0o700)
-                cfg = ws / "app.cfg"
-                cfg.write_text("mode=v1\n")
-                d_val, l_val = "anc_exp_val", "anc_live_val"
-                if first_drifts:
-                    drifted = self.cli("claim", "--space", space, "--slot", "cfg.ep", "--value", d_val,
-                                       "--session", "s1", "--workspace-dir", ws, "--anchor-file", "app.cfg")["claim"]
-                    self.cli("claim", "--space", space, "--slot", "cfg.ep", "--value", l_val,
-                             "--session", "s2", "--read-cut-seq", "0")
-                else:
-                    self.cli("claim", "--space", space, "--slot", "cfg.ep", "--value", l_val,
-                             "--session", "s1")
-                    drifted = self.cli("claim", "--space", space, "--slot", "cfg.ep", "--value", d_val,
-                                       "--session", "s2", "--read-cut-seq", "0",
-                                       "--workspace-dir", ws, "--anchor-file", "app.cfg")["claim"]
-                head = self.cli("inspect", "--space", space)["head_seq"]
-                before = fingerprint(self.store)
-                with self.mcp(read_only=True) as warm:
-                    pre = self.call(warm, "mem_project", space=space, query="cfg.ep",
-                                    since_seq=head, check_anchors=True, workspace_dir=str(ws), verbose=True)
-                    self.assertIn("unchanged=true", pre["delta_since_block"])
-                    cfg.write_text("mode=v2\n")
-                    post_warm = self.call(warm, "mem_project", space=space, query="cfg.ep",
-                                          since_seq=head, check_anchors=True, workspace_dir=str(ws), verbose=True)
-                with self.mcp(read_only=True) as cold:
-                    post_cold = self.call(cold, "mem_project", space=space, query="cfg.ep",
-                                          since_seq=head, check_anchors=True, workspace_dir=str(ws), verbose=True)
-                self.assertEqual(fingerprint(self.store), before)
-                self.assertEqual(post_warm["delta_since_block"], post_cold["delta_since_block"])
-                self.assertEqual(post_warm["delta_since_block"].count("^ DRIFTED"), 1)
-                self.assertIn(drifted["id"][:11], post_warm["delta_since_block"])
-                self.assertNotIn(d_val, post_warm["delta_since_block"])
-                self.assertIn(l_val, post_warm["delta_since_block"] + post_warm["full_text"])
+                    claims = [
+                        self.cli("claim", "--space", space, "--slot", slot, "--value", value,
+                                 "--session", f"observer{i}", "--read-cut-seq", "0",
+                                 *(flags if i == expired else ()))["claim"]
+                        for i, value in enumerate(values)
+                    ]
+                    head = self.cli("inspect", "--space", space)["head_seq"]
+                    params = dict(space=space, query=slot, since_seq=head, verbose=True, **anchor_opts)
+                    lost_id = claims[expired]["id"][:11]
+                    survivor_id = claims[1 - expired]["id"][:11]
 
+                    def assert_delta(client):
+                        delta = self.call(client, "mem_project", **params)["delta_since_block"]
+                        drift = [line for line in delta.splitlines() if line.startswith("^ DRIFTED")]
+                        self.assertEqual(drift, [f"^ DRIFTED [{lost_id}] {slot}"])
+                        self.assertNotIn(values[expired], delta)
+                        updates = [line for line in delta.splitlines() if line.startswith(f"~ [{survivor_id} ")]
+                        self.assertEqual(len(updates), 1, delta)
+                        self.assertIn(f'{slot} = "{values[1 - expired]}"', updates[0])
+                        return delta
+
+                    before = fingerprint(self.store)
+                    with self.mcp(read_only=True) as client:
+                        if kind != "lease":
+                            if kind == "region":
+                                cfg.write_text("BEGIN\nold\nEND\noutside the region\n")
+                            unchanged = self.call(client, "mem_project", **params)["delta_since_block"]
+                            self.assertIn("unchanged=true", unchanged)
+                            self.assertNotIn("^ DRIFTED", unchanged)
+                            cfg.write_text("BEGIN\nchanged\nEND\n")
+                        hot = assert_delta(client)
+                    with self.mcp(read_only=True) as reopened:
+                        self.assertEqual(assert_delta(reopened), hot)
+                    self.assertEqual(fingerprint(self.store), before)
+
+                    # Retain the original cursor while only an unrelated slot advances the head.
+                    self.cli("claim", "--space", space, "--slot", "other.key", "--value", "unrelated")
+                    before = fingerprint(self.store)
+                    with self.mcp(read_only=True) as client:
+                        assert_delta(client)
+                    self.assertEqual(fingerprint(self.store), before)
+
+    def test_drift_omits_superseded_retracted_and_other_space_claims(self):
         # Controls: 1-tip full drift, 3->2 contested, superseded/retracted/other-space not leaked.
         sp = "r68ctrl"
         solo = self.cli("claim", "--space", sp, "--slot", "c.solo", "--value", "s",

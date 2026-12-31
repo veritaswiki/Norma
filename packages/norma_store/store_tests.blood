@@ -3883,6 +3883,7 @@ test "R68-P3-5a 2-tip Single-slot drift emits surviving update and single DRIFTE
                 now_ms: .Some(1_100i64),
             })?.claim
             let drifted_c = if first_drifts { c1.clone() } else { c2.clone() }
+            let live_id = if first_drifts { c2.short_id() } else { c1.short_id() }
             let drifted_val = if first_drifts { "secret_drift_val1" } else { "live_survive_val2" }
             let live_val = if first_drifts { "live_survive_val2" } else { "secret_drift_val1" }
             let h = s.head_seq()
@@ -3897,8 +3898,8 @@ test "R68-P3-5a 2-tip Single-slot drift emits surviving update and single DRIFTE
             assert count_substr(p_post.delta_since_block, "^ DRIFTED") == 1u64
             assert std.text.contains(p_post.delta_since_block, "^ DRIFTED [${drifted_c.short_id()}] svc.endpoint")
             assert !std.text.contains(p_post.delta_since_block, drifted_val)
-            assert std.text.contains(p_post.delta_since_block, live_val) || std.text.contains(p_post.full_text, live_val)
-            assert std.text.contains(p_post.delta_since_block, "~ ") || std.text.contains(p_post.delta_since_block, "+ ")
+            assert std.text.contains(p_post.delta_since_block, live_val)
+            assert count_substr(p_post.delta_since_block, "~ [$live_id ") == 1u64
 
             // With unrelated slot written after h (head > since_seq): still emits exactly 1 ^ DRIFTED
             let _ = s.claim(ClaimRequest {
@@ -3910,9 +3911,13 @@ test "R68-P3-5a 2-tip Single-slot drift emits surviving update and single DRIFTE
             assert count_substr(p_unrel.delta_since_block, "^ DRIFTED") == 1u64
             assert std.text.contains(p_unrel.delta_since_block, "^ DRIFTED [${drifted_c.short_id()}] svc.endpoint")
             assert !std.text.contains(p_unrel.delta_since_block, drifted_val)
+            assert std.text.contains(p_unrel.delta_since_block, live_val)
+            assert count_substr(p_unrel.delta_since_block, "~ [$live_id ") == 1u64
             // Repeat poll at new head: stateless since_seq still reports the 1 active drift (never duplicated)
             let p_rep = s.project(ProjectRequest { space: sp.clone(), query: "svc.endpoint", since_seq: .Some(s.head_seq()), now_ms: .Some(2_800i64) })?
             assert count_substr(p_rep.delta_since_block, "^ DRIFTED") == 1u64
+            assert std.text.contains(p_rep.delta_since_block, live_val)
+            assert !std.text.contains(p_rep.delta_since_block, drifted_val)
             // Clean space with no expired lease returns unchanged=true and 0 ^ DRIFTED
             let _ = s.claim(ClaimRequest {
                 space: "${sp}_clean", slot: "svc.ok",
@@ -3962,6 +3967,7 @@ test "R68-P3-5a 2-tip Single-slot drift emits surviving update and single DRIFTE
                 assert count_substr(p_warm.delta_since_block, "^ DRIFTED") == 1u64
                 assert std.text.contains(p_warm.delta_since_block, "^ DRIFTED [$did] cfg.mode")
                 assert !std.text.contains(p_warm.delta_since_block, if first_drifts { "anc_drift_v1" } else { "anc_keep_v2" })
+                assert std.text.contains(p_warm.delta_since_block, if first_drifts { "anc_keep_v2" } else { "anc_drift_v1" })
                 (head, did, p_warm.delta_since_block)
             }
             let ro = Store.open_ro(d)?
