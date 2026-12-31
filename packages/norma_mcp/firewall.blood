@@ -277,6 +277,13 @@ priv fn write_compact_project_json(
         w.field_u64("tokens_used", resp.tokens_used.to_u64())
         w.field_u64("tokens_budget", resp.tokens_budget.to_u64())
         if mark_truncated { w.field_bool("truncated", true) }
+        if ft_override.is_none() {
+            w.field("emitted_claim_ids", resp.emitted_claim_ids)
+            w.field("emitted_conflict_ids", resp.emitted_conflict_ids)
+        } else {
+            // Never attach a receipt for the original text to a clipped body.
+            w.field_bool("audit_complete", false)
+        }
         match ft_override {
             .Some(ft) => w.field_str("full_text", ft)
             .None => w.field_str("full_text", resp.full_text)

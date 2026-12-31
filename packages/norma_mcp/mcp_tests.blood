@@ -1112,7 +1112,8 @@ test "compaction preserves idemp_cache while replacement, rollback, and divergen
         assert std.text.contains(std.json.Value.encode(c1_p), "old-val")
 
         // Warm wire_cache at head_seq == 1
-        let pq = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"rep\",\"query\":\"k\"}}}"
+        // This cache probe needs both k and the unrelated k4 after rollback.
+        let pq = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"rep\",\"query\":\"k\",\"snapshot\":true}}}"
         let .Some(p1_b) = sess.handle_line_bytes(pq) else { assert false; return }
         assert std.text.contains(std.text.from_utf8_slice(p1_b)?, "old-val")
 

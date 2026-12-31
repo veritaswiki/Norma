@@ -187,7 +187,7 @@ priv fn project_wire_key(a: MemProjectArgs, eff_session: str, eff_scope_sess: Op
     push_opt_field(mut b, a.task)
     push_opt_field(mut b, eff_scope_sess)
     push_opt_field(mut b, a.known_prefix_hash)
-    b.push_str("${a.max_tokens}|${a.limit}|")
+    b.push_str("${a.max_tokens}|${a.limit}|${a.snapshot}|${a.min_score_milli}|")
     if a.since_seq is .Some(sq) { b.push_str("$sq") }
     b.push_byte('|')
     if a.as_of_ms is .Some(am) { b.push_str("$am") }
@@ -354,6 +354,9 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
     }
     if name == TOOL_MEM_PROJECT {
         let a = decode_tool_args<MemProjectArgs>(args_raw)?
+        // A cursor alone requests scope synchronization. Ordinary MCP reads,
+        // including blank prompts, must never implicitly request a snapshot.
+        let lookup = !a.snapshot && (a.since_seq.is_none() || !a.query.is_empty() || !a.active_entities.is_empty())
         let eff_ws = if a.check_anchors { norma_store.confine_workspace_dir(s.cfg.workspace_dir, a.workspace_dir, true)? } else { a.workspace_dir.clone() }
         provide { norma_store.ReadOnlyFs } { s.store.sync_from_disk_if_stale()? }
         sync_session_caches(mut s)
@@ -374,6 +377,7 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
                 space: a.space, session: eff_sess,
                 target_scope: norma_core.Scope { workspace: a.workspace, repo: a.repo, task: a.task, session: eff_scope_sess },
                 query: a.query, active_entities: a.active_entities, max_tokens: a.max_tokens, limit: a.limit,
+                relevant_only: lookup, min_score_milli: a.min_score_milli,
                 known_prefix_hash: a.known_prefix_hash, since_seq: a.since_seq, as_of_ms: a.as_of_ms,
                 now_ms: if can_cache { .Some(now_ms) } else { a.as_of_ms },
                 include_tentative: a.include_tentative, check_anchors: a.check_anchors,

@@ -278,6 +278,7 @@ priv fn frame_cache_key(req: ProjectRequest, eff_as_of: Option<i64>) -> str {
     b.push_u64(req.active_entities.len()); b.push_byte(':')
     for e in req.active_entities { push_len_str(mut b, e); b.push_byte(',') }
     b.push_byte('|'); b.push_u64(req.max_tokens.to_u64()); b.push_byte('|'); b.push_u64(req.limit)
+    b.push_byte('|'); b.push_bool(req.relevant_only); b.push_byte('|'); b.push_u64(req.min_score_milli)
     b.push_byte('|'); b.push_bool(req.include_tentative); b.push_byte('|'); b.push_bool(req.check_anchors); b.push_byte('|'); b.push_bool(req.reveal_contested)
     b.push_byte('|'); b.push_bool(req.include_evidence); b.push_byte('|'); b.push_bool(req.explain); b.push_byte('|')
     if req.known_prefix_hash is .Some(kh) { push_len_str(mut b, kh) }; b.push_byte('|')
@@ -530,6 +531,31 @@ priv enum ProjectCacheOutcome {
     RecallDone { rec_out: RecallOutput, vf_ms: i64, vu_ms: i64, intact_for_delta: Map<str, bool>, drifted_for_delta: Vec<u32> }
 }
 
+// A cursor with a search prompt must not expand into a whole-space feed.
+// Retractions and drift have no active hit, so match those notices by slot.
+priv fn relevant_deltas(req: ProjectRequest, ro: RecallOutput, move all: Vec<norma_core.FrontierDelta>) -> Vec<norma_core.FrontierDelta> {
+    let ids: Set<str> = Set.new(); let slots: Set<str> = Set.new()
+    for h in ro.ranked_delta { let _ = ids.insert(h.claim.id.clone()); let _ = slots.insert(h.claim.slot.clone()) }
+    for cn in ro.conflicts { let _ = ids.insert(cn.conflict_id.clone()); let _ = slots.insert(cn.slot.clone()) }
+    let ql = std.text.ascii_lower_str(std.text.trim(req.query))
+    let raw = extract_query_tokens_raw(req.query, req.active_entities.view_of())
+    let combined = ql.clone(); for e in req.active_entities { combined.push(" "); combined.push(e) }
+    let qa = norma_core.analyze_query(combined)
+    let weak = norma_core.weak_query_concepts(qa)
+    let out: Vec<norma_core.FrontierDelta> = []
+    for d in move all {
+        let keep = match d.kind {
+            .Contested => d.conflict is .Some(cn) && ids.contains_str(cn.conflict_id)
+            .Added | .Superseded => d.claim is .Some(c) && ids.contains_str(c.id)
+            .Drifted | .Retracted => slots.contains_str(d.slot) || score_contested_match(
+                [], make_contested_entry("", d.slot.clone(), req.target_scope, []),
+                ql, raw.view_of(), qa.terms.view_of(), qa.concepts.view_of(), weak)
+        }
+        if keep { out.push(move d) }
+    }
+    out
+}
+
 pub fn Store.project(s: Store, req: ProjectRequest) -> ProjectResponse needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let (resp, _) = s.project_with_expiry(req)?
     move resp
@@ -537,6 +563,7 @@ pub fn Store.project(s: Store, req: ProjectRequest) -> ProjectResponse needs { s
 
 // A serialized projection must not outlive the lease window of its source frame.
 pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectResponse, i64) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if req.min_score_milli < MIN_RELEVANCE { fail StoreError.InvalidInput { field: "min_score_milli", reason: "must be >= 1200" } }
     let now_ms = now_ms_or(req.now_ms)
     let eff_as_of = req.as_of_ms
     let eff_since_seq: Option<u64> = match req.since_seq {
@@ -590,6 +617,8 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
         }
     }
     let fdeltas = match eff_since_seq { .Some(bseq) => compute_frontier_deltas(s, req, bseq, now_ms, eff_as_of, delta_intact, rec_out.shadowed_slots.view_of(), delta_drifted.view_of()), .None => [] }
+    if req.relevant_only && !fdeltas.is_empty() { fdeltas = relevant_deltas(req, rec_out, move fdeltas) }
+    let silent = req.relevant_only && rec_out.hits.is_empty() && rec_out.conflicts.is_empty() && fdeltas.is_empty()
     let proj = try {
         norma_core.project(norma_core.ProjectInput {
             space: req.space.clone(), target_scope: req.target_scope.clone(), head_seq: s.head, budget_tokens: req.max_tokens,
@@ -598,8 +627,12 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
             precompiled_prefix: move rec_out.precompiled_prefix, reveal_contested: req.reveal_contested, truth_table: [], ranked_delta: move rec_out.ranked_delta, contested: move rec_out.contested_notices,
         })?
     } catch { e => fail core_err(e) }
+    if silent {
+        proj.full_text = ""; proj.tokens_used = 0u32
+        proj.delta_block = ""; proj.delta_since_block = ""
+    }
     let evidence: Option<EvidenceReport> = if req.include_evidence {
-        let gaps: Vec<str> = []; let has_q = !std.text.trim_view(req.query).is_empty() || !req.active_entities.is_empty()
+        let gaps: Vec<str> = []; let has_q = req.relevant_only || !std.text.trim_view(req.query).is_empty() || !req.active_entities.is_empty()
         if has_q && rec_out.hits.is_empty() { gaps.push("no active match for query") }; if !rec_out.conflicts.is_empty() { gaps.push("contested slots require arbitration") }
         if rec_out.drifted_count > 0u64 { gaps.push("drifted anchors detected") }; if anc_capped { gaps.push("anchor verification capped ($anc_skipped files skipped)") }
         if !has_q && proj.incomplete {
@@ -613,6 +646,7 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
         Option.Some(EvidenceReport { sufficient: gaps.is_empty() && (!has_q || !rec_out.hits.is_empty()), contested_count: rec_out.conflicts.len(), drifted_count: rec_out.drifted_count, coverage_gaps: move gaps, unexpanded_blobs: move unexp, arbitration_slots: rec_out.conflicts.clone() })
     } else { Option.None }
     let resp = ProjectResponse {
+        emitted_claim_ids: move proj.emitted_claim_ids, emitted_conflict_ids: move proj.emitted_conflict_ids,
         space: req.space.clone(), head_seq: s.head, prefix_hash: move proj.prefix_hash, frontier_hash: move proj.frontier_hash, prefix_unchanged: proj.prefix_unchanged,
         tokens_used: proj.tokens_used, tokens_budget: proj.tokens_budget, full_text: move proj.full_text, prefix_block: move proj.prefix_block, delta_since_block: move proj.delta_since_block,
         handles_block: move proj.handles_block, delta_block: move proj.delta_block, hits: move rec_out.hits, conflicts: move rec_out.conflicts,

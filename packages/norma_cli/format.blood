@@ -107,6 +107,8 @@ Options:
   --max-tokens N          Token budget 64..16384 (default: 2048)
   --limit N               Max ranked hits (default: 12)
   --known-prefix-hash H   Prior prefix_hash for KV-cache short-circuit
+  --snapshot              Include the entire scoped KV prefix even with a query
+  --min-score-milli N     Minimum pre-boost relevance for a lookup (>=1200)
   --since-seq N           Emit causal frontier delta since sequence N
   --as-of-ms MS|ISO       Point-in-time causal cutoff (unix ms or YYYY-MM-DD)
   --entity CSV            Boosted active entity tokens

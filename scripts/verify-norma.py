@@ -184,7 +184,8 @@ def build_plan(
                 CheckSpec(
                     "client-consistency",
                     "l2",
-                    [sys.executable, "-B", "-m", "unittest", "-v", "scripts/test_client_consistency.py"],
+                    [sys.executable, "-B", "-m", "unittest", "-v", "scripts/test_client_consistency.py",
+                     "scripts/test_memory_policy.py"],
                     needs_norma_bin=True,
                 ),
                 CheckSpec(

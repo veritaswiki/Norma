@@ -353,8 +353,11 @@ class ClientConsistency(unittest.TestCase):
                 claim = self.call(writer, "mem_claim", slot=f"orchard.{name}", value=f"garden{i}")
                 ids.append(claim["claim"]["id"])
                 if i == 1:
-                    hits = self.call(writer, "mem_project", query=names[0])["hits"]
+                    frame = self.call(writer, "mem_project", query=names[0])
+                    hits = frame["hits"]
                     self.assertIn("graph", hits[1]["channels"])
+                    self.assertNotIn("garden1", frame["full_text"])
+                    self.assertNotIn(ids[1], frame["emitted_claim_ids"])
             for step in ("append", "replace", "fork"):
                 if step != "append":
                     causes = [ids[3]] if step == "replace" else []
@@ -377,7 +380,7 @@ class ClientConsistency(unittest.TestCase):
         ]
         for space, query, facts in cases:
             with self.subTest(space=space), self.mcp() as writer:
-                args = dict(space=space, query=query, max_tokens=512, limit=16)
+                args = dict(space=space, query=query, max_tokens=512, limit=16, snapshot=not query)
                 for i, (slot, value) in enumerate(facts):
                     result = self.call(writer, "mem_claim", space=space, slot=slot, value=value)
                     if i == 0:
@@ -433,7 +436,7 @@ class ClientConsistency(unittest.TestCase):
 
     def test_conflicts_and_inspect_lists_are_stable_before_applying_limits(self):
         def read(client):
-            frame = self.call(client, "mem_project", query="", include_evidence=True)
+            frame = self.call(client, "mem_project", query="", snapshot=True, include_evidence=True)
             status = self.call(client, "mem_inspect", list_contested=True, list_tentative=True,
                                list_drifted=True, limit=2)
             return frame, status

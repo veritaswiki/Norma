@@ -45,6 +45,8 @@ pub struct MemProjectArgs {
     pub space: str = "default"
     pub query: str = ""
     pub active_entities: Vec<str> = []
+    pub snapshot: bool = false
+    pub min_score_milli: u64 = norma_store.MIN_RELEVANCE
     pub max_tokens: u32 = norma_core.DEFAULT_BUDGET_TOKENS
     pub limit: u64 = 12u64
     pub known_prefix_hash: Option<str> = .None
@@ -140,6 +142,8 @@ priv fn prop_desc(k: str) -> str {
         "scope_session" => "Scope session filter"
         "idempotency_key" => "Retry key scoped to (space, key) for this server process and logical store history"
         "query" => "Hybrid recall query"
+        "snapshot" => "Include the whole scoped KV prefix"
+        "min_score_milli" => "Minimum relevance before boosts (>=1200)"
         "active_entities" => "Boosted entity tokens"
         "max_tokens" => "Context token budget (64..16384)"
         "limit" => "Max items to return"

@@ -10,7 +10,7 @@ python3 -B -m scripts.memory_eval.domain_recall --seed 202606 --json > target/do
 jq '.modes, .total, .false_positives, (.details[] | select(.outcome != "hit"))' target/domain.json
 ```
 
-`--check` requires the expected claim to rank first and appear in the 256-token context for every positive prompt. Any ranked hit on a negative prompt fails the check. Without this flag the command reports misses and can measure an earlier binary. To rebuild the reference revision in a temporary directory, use Blood 0.0.26 and a separate compiler database.
+`--check` requires the expected claim to rank first and appear in the 256-token context for every positive prompt. Negative prompts must have no ranked hits, no rendered text, no emitted IDs and zero context tokens. Without this flag the command reports misses and can measure an earlier binary. To rebuild the reference revision in a temporary directory, use Blood 0.0.26 and a separate compiler database.
 
 ```bash
 (

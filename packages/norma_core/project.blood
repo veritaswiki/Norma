@@ -36,7 +36,8 @@ pub struct ProjectedContext {
     pub prefix_hash: str, pub frontier_hash: str, pub prefix_unchanged: bool,
     pub prefix_block: str, pub delta_since_block: str, pub handles_block: str, pub delta_block: str,
     pub full_text: str, pub tokens_used: u32, pub tokens_budget: u32,
-    pub emitted_claim_ids: Vec<str>, pub emitted_blobs: Vec<str>, pub overflow_handles: Vec<str>, pub incomplete: bool,
+    pub emitted_claim_ids: Vec<str>, pub emitted_conflict_ids: Vec<str> = [],
+    pub emitted_blobs: Vec<str>, pub overflow_handles: Vec<str>, pub incomplete: bool,
 }
 
 priv fn trust_tag(t: Trust) -> str { match t { .Hypothesis => "E0", .Corroborated => "E1", .Verified => "E2", .Axiom => "E3" } }
@@ -175,6 +176,21 @@ pub fn compile_prefix(
         resolve_winning_scopes(combined.view_of(), target_scope)
     }
     let picked = filter_and_sort_truths(truths, target_scope, winners, corroborated_ids)
+    pack_prefix(picked.view_of(), budget_tokens, corroborated_ids, false)
+}
+
+// The store has already applied the lattice and rank cut. Preserve that
+// order, and leave the first non-fitting line for the ranked delta.
+pub fn compile_lookup_prefix(ranked: [RankedClaim], budget_tokens: u32, corroborated_ids: Set<str>) -> CompiledPrefix {
+    let selected: Vec<Claim> = []
+    for hit in ranked {
+        if selected.len() >= 512u64 { break }
+        selected.push(hit.claim.clone())
+    }
+    pack_prefix(selected.view_of(), budget_tokens, corroborated_ids, true)
+}
+
+priv fn pack_prefix(picked: [Claim], budget_tokens: u32, corroborated_ids: Set<str>, lookup: bool) -> CompiledPrefix {
     let header_dummy = "=== NORM/2 prefix_hash=b3:0000000000000000 ===\n"
     let delta_open = "[SCOPED_DELTA]\n"; let delta_close = "[/SCOPED_DELTA]"
     let tc_hd = tc_str(header_dummy); let tc_empty_delta = TokenCounter.merge(tc_str(delta_open), tc_str(delta_close))
@@ -192,7 +208,8 @@ pub fn compile_prefix(
             if pref_cnt == 0u64 { pref_b.push_str("[ACTIVE_TRUTHS]\n") }
             pref_b.push_str(line); pref_b.push_byte('\n')
             tc_pb = next_pb; pref_bytes_with_nl = next_bytes; pref_cnt += 1u64; pref_ids.push(c.id.clone())
-        } else { incomplete = true; push_overflow(mut overflow_handles, "@claim:${c.short_id()}") }
+        } else if lookup { break }
+        else { incomplete = true; push_overflow(mut overflow_handles, "@claim:${c.short_id()}") }
     }
     let prefix_block = if pref_cnt > 0u64 { pref_b.push_str("[/ACTIVE_TRUTHS]"); pref_b.finish() } else { "" }
     let prefix_tc = if pref_cnt > 0u64 { TokenCounter.merge(tc_po, TokenCounter.merge(tc_pb, tc_pc)) } else { TokenCounter.new() }
@@ -278,6 +295,7 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
     if !emitted_prefix.is_empty() { tc_before = TokenCounter.merge(tc_before, TokenCounter.merge(cp.prefix_tc, tc_nl)); before_bytes += cp.prefix_bytes + 1u64 }
 
     let seen_cslots: Set<str> = Set.new(); let delta_since_block = ""
+    let emitted_conflict_ids: Vec<str> = []
     if input.since_seq is .Some(base_seq) {
         if input.frontier_deltas.is_empty() {
             let cand_ds = "[DELTA_SINCE seq=$base_seq head=${input.head_seq} unchanged=true]"
@@ -299,7 +317,9 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
             let ds_open = "[DELTA_SINCE seq=$base_seq head=${input.head_seq} frontier=$short_fh]\n"; let ds_close = "[/DELTA_SINCE]"
             let tc_dso = tc_str(ds_open); let tc_dsc = tc_str(ds_close); let tc_dsc_nl = TokenCounter.merge(tc_dsc, tc_nl)
             let ds_b = std.text.Builder.new(); let tc_dsb = TokenCounter.new(); let dsb_bytes: u64 = 0u64; let ds_cnt: u64 = 0u64
-            let seen_ds_ids: Set<str> = Set.new()
+            // A mismatched KV hash can re-emit a prefix and a delta together.
+            // Count only IDs actually written, once per frame.
+            let seen_ds_ids: Set<str> = if prefix_unchanged { Set.new() } else { emitted_set.clone() }
             for d in sorted_d {
                 let line = format_delta_line(d, input.reveal_contested, input.corroborated_ids)
                 let next_dsb = TokenCounter.merge(tc_dsb, tc_line(line))
@@ -309,7 +329,10 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
                     if ds_cnt == 0u64 { ds_b.push_str(ds_open) }
                     ds_b.push_str(line); ds_b.push_byte('\n'); tc_dsb = next_dsb; dsb_bytes += line.len() + 1u64; ds_cnt += 1u64
                     if d.claim is .Some(c) { let _ = emitted_set.insert(c.id.clone()); if seen_ds_ids.insert(c.id.clone()) { emitted_claim_ids.push(c.id.clone()) } }
-                    if d.kind == .Contested && d.conflict.is_some() { let _ = seen_cslots.insert(d.slot.clone()) }
+                    if d.kind == .Contested && d.conflict is .Some(cn) {
+                        let _ = seen_cslots.insert(d.slot.clone())
+                        emitted_conflict_ids.push(cn.conflict_id.clone())
+                    }
                 } else { incomplete = true; if d.claim is .Some(c) { push_overflow(mut overflow_handles, "@claim:${c.short_id()}") } }
             }
             if ds_cnt > 0u64 {
@@ -329,6 +352,7 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
         let tok = TokenCounter.merge(tc_before, TokenCounter.merge(tc_do, TokenCounter.merge(next_db, tc_dc))).tokens()
         if tok <= budget && before_bytes + delta_open.len() + db_bytes + line.len() + 1u64 + delta_close.len() <= MAX_COMPILE_BYTES {
             delta_b.push_str(line); delta_b.push_byte('\n'); tc_db = next_db; db_bytes += line.len() + 1u64
+            emitted_conflict_ids.push(n.conflict_id.clone())
         } else { incomplete = true }
     }
     let blob_map: Map<str, BlobMeta> = Map.new()
@@ -376,7 +400,7 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
         prefix_block: move emitted_prefix, delta_since_block: move delta_since_block,
         handles_block: move handles_block, delta_block: move delta_block,
         tokens_used: tc_total.tokens(), tokens_budget: budget, full_text: full_b.finish(),
-        emitted_claim_ids: move emitted_claim_ids, emitted_blobs: move emitted_blobs,
+        emitted_claim_ids: move emitted_claim_ids, emitted_conflict_ids: move emitted_conflict_ids, emitted_blobs: move emitted_blobs,
         overflow_handles: move overflow_handles, incomplete: incomplete,
     }
 }

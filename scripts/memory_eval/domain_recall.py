@@ -1,7 +1,7 @@
 """Reproducible bilingual retrieval probe over disposable stdio MCP stores.
 
-Uses native ranked hits for evidence ranking. The global truth prefix can
-contain unrequested facts, so seeing text alone never counts as a hit.
+Require both native ranking and visible evidence. Negative queries also
+verify the entire rendered projection, including its injection receipt.
 """
 
 from __future__ import annotations
@@ -163,8 +163,10 @@ def evaluate(binary, seed=SEED):
             for lang in targets:
                 for query in NEGATIVES:
                     frame = call(client, "mem_project", space=lang, query=query, limit=K, max_tokens=BUDGET)
-                    if frame["hits"]:
-                        false_positives.append(dict(space=lang, query=query, first=frame["hits"][0]["slot"]))
+                    if (frame["hits"] or frame["full_text"] or frame["tokens_used"] or
+                            frame.get("emitted_claim_ids") or frame.get("emitted_conflict_ids")):
+                        first = frame["hits"][0]["slot"] if frame["hits"] else "unranked context"
+                        false_positives.append(dict(space=lang, query=query, first=first))
     modes = {mode: summarize([r for r in rows if r["mode"] == mode]) for mode in sorted({r["mode"] for r in rows})}
     passed = sum(r["outcome"] == "hit" for r in rows) + 2 * len(NEGATIVES) - len(false_positives)
     count = len(rows) + 2 * len(NEGATIVES)

@@ -307,6 +307,7 @@ priv fn cmd_project(args: [str], mut g: GlobalOpts)
     fails { CliError, norma_store.StoreError }
 {
     let req = norma_store.ProjectRequest { session: default_session() }
+    let snapshot = false
     let frame_id: Option<str> = .None
     let i: u64 = 0u64
     let pos_only = false
@@ -325,6 +326,8 @@ priv fn cmd_project(args: [str], mut g: GlobalOpts)
             else if flag == "--max-tokens" { req.max_tokens = parse_u32_flag(flag, take_val(args, mut i, flag, inline)?)? }
             else if flag == "--limit" { req.limit = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
             else if flag == "--known-prefix-hash" { req.known_prefix_hash = .Some(take_val(args, mut i, flag, inline)?) }
+            else if flag == "--snapshot" { no_inline(flag, inline)?; snapshot = true }
+            else if flag == "--min-score-milli" { req.min_score_milli = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
             else if flag == "--since-seq" { req.since_seq = .Some(parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)?) }
             else if flag == "--frame-id" { frame_id = .Some(take_val(args, mut i, flag, inline)?) }
             else if flag == "--explain" { no_inline(flag, inline)?; req.explain = true }
@@ -346,6 +349,7 @@ priv fn cmd_project(args: [str], mut g: GlobalOpts)
     }
     if g.help { write_stdout_line(usage_for("project"))?; return }
     if frame_id is .Some(fid) { if req.target_scope.task.is_none() { req.target_scope.task = .Some(fid) } }
+    req.relevant_only = !snapshot && (!req.query.is_empty() || !req.active_entities.is_empty())
     req.space = opt_space_or(g, "default")
     let data_dir = resolve_data_dir(g.data_dir)
     let resp = provide { norma_store.ReadOnlyFs } {

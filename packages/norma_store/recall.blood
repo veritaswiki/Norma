@@ -1,5 +1,7 @@
 namespace norma_store
 
+pub const MIN_RELEVANCE: u64 = 1_200u64
+
 @derive(Eq, std.Json)
 pub struct QueryHit { pub claim: norma_core.Claim, pub line: str, pub score_milli: u64, pub channels: Vec<str>, pub blobs: Vec<norma_core.BlobMeta> }
 
@@ -17,6 +19,8 @@ pub struct EvidenceReport { pub sufficient: bool, pub contested_count: u64, pub 
 
 @derive(Eq, Show)
 pub struct ProjectRequest {
+    // The library also supports a whole-scope snapshot with a stable KV prefix.
+    pub relevant_only: bool = false, pub min_score_milli: u64 = MIN_RELEVANCE,
     pub space: str = "default", pub session: str = "default", pub target_scope: norma_core.Scope = norma_core.Scope.global(),
     pub query: str = "", pub active_entities: Vec<str> = [], pub max_tokens: u32 = norma_core.DEFAULT_BUDGET_TOKENS, pub limit: u64 = 12u64,
     pub known_prefix_hash: Option<str> = .None, pub since_seq: Option<u64> = .None, pub as_of_ms: Option<i64> = .None,
@@ -26,6 +30,7 @@ pub struct ProjectRequest {
 
 @derive(Eq, std.Json)
 pub struct ProjectResponse {
+    pub emitted_claim_ids: Vec<str> = [], pub emitted_conflict_ids: Vec<str> = [],
     pub space: str, pub head_seq: u64, pub prefix_hash: str, pub frontier_hash: str, pub prefix_unchanged: bool,
     pub tokens_used: u32, pub tokens_budget: u32, pub full_text: str, pub prefix_block: str,
     @std.Json(omit_empty: true)
@@ -294,7 +299,9 @@ priv fn run_recall(
     let alive_docs = cs.index.alive_docs
     let avg_dl = if alive_docs == 0u64 { 10.0 } else { std.f64.max(4.0, cs.index.total_terms_sum.to_f64() / alive_docs.to_f64()) }
     let lim = if req.limit == 0u64 { 12u64 } else { req.limit }
-    let has_query = !std.text.trim_view(req.query).is_empty() || !req.active_entities.is_empty()
+    let has_query = !std.text.trim_view(req.query).is_empty() || (for e in req.active_entities {
+        if !std.text.trim_view(e).is_empty() { break true }
+    } else { false })
     let ql = std.text.ascii_lower_str(std.text.trim(req.query))
     let raw_toks = extract_query_tokens_raw(req.query, req.active_entities.view_of())
     let combined_q = req.query.clone(); for e in req.active_entities { combined_q.push(" "); combined_q.push(e) }
@@ -316,20 +323,20 @@ priv fn run_recall(
     }
     let sess_part = if req.include_tentative { req.session } else { "" }
     let pkey = "${scope_key.len()}:$scope_key|${req.max_tokens}|${req.include_tentative}|${sess_part.len()}:$sess_part"
-    let precompiled: norma_core.CompiledPrefix = match cs.prefix_cache.get_cloned_str(pkey) {
-        .Some(cp) => cp
+    let precompiled: Option<norma_core.CompiledPrefix> = if req.relevant_only { Option.None } else { match cs.prefix_cache.get_cloned_str(pkey) {
+        .Some(cp) => Option.Some(move cp)
         .None => {
             let tt = collect_truth_table_fast(cs.index, claims, req, winners)
             let cp = norma_core.compile_prefix(tt.view_of(), req.target_scope, req.max_tokens, shadowed.view_of(), cs.index.corroborated_ids)
             if cs.prefix_cache.len() >= 32u64 { cs.prefix_cache.clear() }
-            cs.prefix_cache.insert(move pkey, cp.clone()); cp
+            cs.prefix_cache.insert(move pkey, cp.clone()); Option.Some(move cp)
         }
-    }
+    } }
 
     let conflicts: Vec<ConflictSummary> = []; let notices: Vec<norma_core.ContestedNotice> = []; let drifted_count: u64 = 0u64
     for ce in cs.index.contested {
         if ce.tip_indices.is_empty() || !ce.scope.subsumes(req.target_scope) || !slot_scope_wins(winners, ce.slot, ce.scope) { continue }
-        if !has_query || score_contested_match(claims, ce, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of(), weak) {
+        if (!has_query && !req.relevant_only) || (has_query && score_contested_match(claims, ce, ql, raw_toks.view_of(), q_terms.view_of(), q_concepts.view_of(), weak)) {
             let tids: Vec<str> = []; let tips: Vec<norma_core.Claim> = []
             for ti in ce.tip_indices { let tc = claims[ti.to_u64()]; tids.push(tc.id.clone()); tips.push(tc.clone()) }
             conflicts.push(ConflictSummary { slot: ce.slot.clone(), conflict_id: ce.conflict_id.clone(), tip_count: tips.len(), tip_ids: move tids })
@@ -342,7 +349,7 @@ priv fn run_recall(
     }
 
     let scored: Vec<ScoredDoc> = []; let excl_exp: Vec<ExplainCandidate> = []; let total_cands: u64 = 0u64
-    if !has_query {
+    if !has_query && !req.relevant_only {
         let cap_nq = if lim <= 16u64 { 64u64 } else if lim > alive_docs / 4u64 { alive_docs } else { lim * 4u64 }
         for did in ordered_candidates(cs.index, claims, req, winners, cap_nq, false, .None) {
             let d = cs.index.docs[did.to_u64()]; let c = claims[d.claim_idx.to_u64()]
@@ -350,7 +357,7 @@ priv fn run_recall(
             let sc = 1000u64 + (if d.is_pinned_rule { 2000u64 } else { 0u64 }) + c.scope.specificity().to_u64() * 150u64 + tr.to_u64() * 100u64
             scored.push(ScoredDoc { doc_id: d.doc_id, score_milli: sc, channels: ["truth_table"], trust_r: tr, created_ms: c.created_ms, claim_id: c.id.clone(), exact_or_slot: false })
         }
-    } else {
+    } else if has_query {
         let cands = bitmap.Roaring.new(); let pfx_hits = bitmap.Roaring.new(); let broad_keys: Vec<(bool, str)> = []; let has_unknown_tok = false
         let prefix_terms: Set<str> = Set.new()
         for tok in raw_toks {
@@ -486,8 +493,12 @@ priv fn run_recall(
             }
             let s4: u64 = (if claim_matches_anchor(c, raw_toks.view_of()) { chans.push("anchor"); 4_000u64 } else { 0u64 })
                 + (if ev_h { chans.push("evidence"); 3_000u64 } else { 0u64 })
+            // Exact coverage of a one-term query remains useful even when
+            // every document contains that term (low IDF in tiny spaces).
+            if req.relevant_only && t_hits == 1u64 && q_terms.len() == 1u64 && s2_lex < MIN_RELEVANCE { s2_lex = MIN_RELEVANCE }
             let base = s1 + s2_lex + s2_fuz + s2_tri + s3 + s4
             if base == 0u64 || (chans.len() == 1u64 && chans[0] == "trigram" && s2_tri < 600u64) { continue }
+            if req.relevant_only && base < req.min_score_milli { continue }
             let guard_rel = s1 > 0u64 || s4 > 0u64 || t_hits >= 2u64 || c_hits >= 2u64 || (t_hits == 1u64 && q_terms.len() <= 2u64) || (c_hits == 1u64 && q_concepts.len() <= 1u64) || base >= 3_500u64
             let gboost: u64 = if !guard_rel { 0u64 } else if d.is_forbid_rule { chans.push("guard"); 3_000u64 } else if d.is_rule { chans.push("guard"); 1_200u64 } else { 0u64 }
             let tboost: u64 = 0u64
@@ -498,7 +509,7 @@ priv fn run_recall(
             }
             let tr = trust_rank(d.eff_trust)
             let total = base + gboost + tboost + c.scope.specificity().to_u64() * 150u64 + tr.to_u64() * 75u64
-            if s1 + s2_lex + s2_fuz + s3 + s4 >= 1_200u64 { seeds.push((did, total)) }
+            if s1 + s2_lex + s2_fuz + s3 + s4 >= MIN_RELEVANCE { seeds.push((did, if req.relevant_only { base } else { total })) }
             base_map.insert(did, ScoredDoc { doc_id: did, score_milli: total, channels: move chans, trust_r: tr, created_ms: c.created_ms, claim_id: c.id.clone(), exact_or_slot: exact_h || slot_h })
         }
         seeds.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { cmp_doc_order(cs.index, claims, a.0, b.0) } }
@@ -510,6 +521,7 @@ priv fn run_recall(
                 let d = cs.index.docs[did.to_u64()]; let c = claims[d.claim_idx.to_u64()]
                 if !doc_eligible(d, c, req) || !doc_scope_ok(c, winners) { return }
                 let gscore = info.1; let via_causal = info.2; if gscore < 300u64 { return }
+                if req.relevant_only && gscore < req.min_score_milli { return }
                 let tr = trust_rank(d.eff_trust)
                 let _ = base_map.update_or_insert(
                     did,
@@ -548,7 +560,11 @@ priv fn run_recall(
         let d = cs.index.docs[sd.doc_id.to_u64()]; let c = claims[d.claim_idx.to_u64()]
         let line = norma_core.format_claim_line_trust(c, d.eff_trust); let cb = collect_claim_blobs(c, blobs)
         hits.push(QueryHit { claim: c.clone(), line: move line, score_milli: sd.score_milli, channels: sd.channels.clone(), blobs: cb.clone() })
-        ranked.push(norma_core.RankedClaim { claim: c.clone(), score_milli: sd.score_milli, channels: sd.channels.clone(), blobs: move cb })
+        // A graph-only neighbor can be inspected, but a shared entity
+        // alone is not enough to render its body into the prompt.
+        if !req.relevant_only || sd.channels.len() != 1u64 || sd.channels[0] != "graph" {
+            ranked.push(norma_core.RankedClaim { claim: c.clone(), score_milli: sd.score_milli, channels: sd.channels.clone(), blobs: move cb })
+        }
         if req.explain { sel_exp.push(ExplainCandidate { claim_id: c.id.clone(), slot: c.slot.clone(), score_milli: sd.score_milli, selected: true, reason: "ranked_top_k", channels: sd.channels.clone() }) }
     }
     if req.explain {
@@ -558,10 +574,13 @@ priv fn run_recall(
         }
     }
     let explanation: Option<ExplainReport> = if req.explain { Option.Some(ExplainReport { space: req.space.clone(), total_candidates: total_cands, selected: move sel_exp, excluded: move excl_exp }) } else { Option.None }
+    if req.relevant_only {
+        precompiled = .Some(norma_core.compile_lookup_prefix(ranked.view_of(), req.max_tokens, cs.index.corroborated_ids))
+    }
     RecallOutput {
         hits: move hits, ranked_delta: move ranked, conflicts: move conflicts, contested_notices: move notices,
         shadowed_slots: move shadowed, corroborated_ids: cs.index.corroborated_ids.clone(),
-        precompiled_prefix: .Some(move precompiled), frontier_hash: move fhash,
+        precompiled_prefix: move precompiled, frontier_hash: move fhash,
         drifted_count: drifted_count, explanation: move explanation,
     }
 }
