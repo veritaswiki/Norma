@@ -185,6 +185,11 @@ priv fn project_wire_key(a: MemProjectArgs, eff_session: str, eff_scope_sess: Op
     for e in a.active_entities { push_len_str(mut b, e) }
     push_opt_field(mut b, a.workspace)
     push_opt_field(mut b, a.repo)
+    push_opt_field(mut b, a.user)
+    push_opt_field(mut b, a.branch)
+    push_opt_field(mut b, a.dir)
+    b.push_str("${a.ack_conflicts.len()}:")
+    for id in a.ack_conflicts { push_len_str(mut b, id) }
     push_opt_field(mut b, a.task)
     push_opt_field(mut b, eff_scope_sess)
     push_opt_field(mut b, a.known_prefix_hash)
@@ -204,7 +209,10 @@ priv fn project_wire_key(a: MemProjectArgs, eff_session: str, eff_scope_sess: Op
 priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { ToolFail, norma_store.StoreError }
 {
-    let cache_key = norma_store.scoped_idempotency_key(args.space, args.idempotency_key)
+    let scope = norma_core.Scope { workspace: args.workspace, repo: args.repo, task: args.task, session: args.scope_session,
+        user: args.user, branch: args.branch, dir: args.dir }
+    let session = resolve_session(args.session, s.cfg.session)
+    let cache_key = norma_store.claim_retry_key(args.space, scope, session, args.idempotency_key)
     if cache_key.is_some() {
         provide { norma_store.ReadOnlyFs } { s.store.sync_from_disk_if_stale()? }
         sync_session_caches(mut s)
@@ -339,8 +347,8 @@ priv fn exec_mem_claim(mut s: McpSession, move args: MemClaimArgs) -> str
 
     let resp = s.store.claim(norma_store.ClaimRequest {
         source: .Some(move src),
-        space: args.space, scope: norma_core.Scope { workspace: args.workspace, repo: args.repo, task: args.task, session: args.scope_session },
-        slot: args.slot, payload: payload, trust: trust, session: resolve_session(args.session, s.cfg.session),
+        space: args.space, scope: move scope,
+        slot: args.slot, payload: payload, trust: trust, session: move session,
         evidence: args.evidence, causes: args.causes, read_cut_seq: args.read_cut_seq, anchors: anchors,
         blobs: blobs, inline_blob: move inline_blob, override_stale: args.override_stale, idempotency_key: args.idempotency_key,
     })?
@@ -389,7 +397,9 @@ priv fn dispatch_tool_outcome(mut s: McpSession, name: str, args_raw: [u8]) -> j
         let (resp, lease_expiry) = provide { norma_store.ReadOnlyFs } {
             s.store.project_with_expiry(norma_store.ProjectRequest {
                 space: a.space, session: eff_sess,
-                target_scope: norma_core.Scope { workspace: a.workspace, repo: a.repo, task: a.task, session: eff_scope_sess },
+                target_scope: norma_core.Scope { workspace: a.workspace, repo: a.repo, task: a.task, session: eff_scope_sess,
+                    user: a.user, branch: a.branch, dir: a.dir },
+                ack_conflicts: a.ack_conflicts,
                 query: a.query, active_entities: a.active_entities, max_tokens: a.max_tokens, limit: a.limit,
                 relevant_only: lookup, min_score_milli: a.min_score_milli,
                 known_prefix_hash: a.known_prefix_hash, since_seq: a.since_seq, as_of_ms: a.as_of_ms,

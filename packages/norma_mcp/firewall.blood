@@ -135,8 +135,10 @@ priv fn scrub_claim_cached(mut r: norma_core.Redactor, mut c: norma_core.Claim, 
     let h5 = match try r.redact_claim_payload(c.slot, c.payload, .Redact) { .Ok((p, hits)) => if !hits.is_empty() { c.payload = p; true } else { false }, .Err(_) => true }
     let hs1 = scrub_opt_str_hit(mut r, mut c.scope.workspace); let hs2 = scrub_opt_str_hit(mut r, mut c.scope.repo)
     let hs3 = scrub_opt_str_hit(mut r, mut c.scope.task); let hs4 = scrub_opt_str_hit(mut r, mut c.scope.session)
+    let hs5 = scrub_opt_str_hit(mut r, mut c.scope.user); let hs6 = scrub_opt_str_hit(mut r, mut c.scope.branch)
+    let hs7 = scrub_opt_str_hit(mut r, mut c.scope.dir)
     let hc = scrub_handle_vec(mut r, mut c.causes); let hb = scrub_handle_vec(mut r, mut c.blobs)
-    let hm = hs1 || hs2 || hs3 || hs4 || hc || hb
+    let hm = hs1 || hs2 || hs3 || hs4 || hs5 || hs6 || hs7 || hc || hb
     if c.source is .Some(src) {
         let copy = src.clone()
         if redact_in_place_hit(mut r, mut copy.context) { hm = true }
@@ -280,6 +282,11 @@ priv fn write_compact_project_json(
         w.field_str("prefix_hash", resp.prefix_hash)
         w.field_str("frontier_hash", resp.frontier_hash)
         w.field_bool("prefix_unchanged", resp.prefix_unchanged)
+        if resp.arbitration_required {
+            w.field_bool("arbitration_required", true)
+            w.field_bool("retryable", false)
+            if !resp.acknowledged_conflict_ids.is_empty() { w.field("acknowledged_conflict_ids", resp.acknowledged_conflict_ids) }
+        }
         w.field_u64("tokens_used", resp.tokens_used.to_u64())
         w.field_u64("tokens_budget", resp.tokens_budget.to_u64())
         if mark_truncated { w.field_bool("truncated", true) }

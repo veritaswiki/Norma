@@ -113,6 +113,106 @@ class MemoryPolicy(unittest.TestCase):
             self.assertNotIn("cloudy", conflict["full_text"])
 
 
+    def test_user_branch_directory_isolation_idempotency_and_explain(self):
+        base = dict(workspace="ws", repo="demo", user="alice", branch="feature/one", dir="src/app")
+        slot = "lint.formatter"
+        with self.server() as c:
+            fallback = self.observed(c, slot, "global")
+            one = self.observed(c, slot, "indigo", **base, idempotency_key="retry")
+            again = self.observed(c, slot, "indigo", **base, idempotency_key="retry")
+            self.assertEqual(one, again)
+            variants = [(dict(base, user="bob"), "sienna"), (dict(base, branch="release"), "amber"),
+                        (dict(base, dir="src/apps"), "cobalt"), (dict(base, dir="src/app/inner"), "jade")]
+            records = [(scope, self.observed(c, slot, value, **scope, idempotency_key="retry"))
+                       for scope, value in variants]
+            all_ids = {r["id"] for r in [fallback, one] + [r for _, r in records]}
+            self.assertEqual(6, len(all_ids))
+            for scope, active in ([(base, one), (dict(base, dir="src/app/index"), one),
+                                  (dict(base, dir="src/appservice"), fallback),
+                                  (dict(base, user="carol"), fallback), ({}, fallback)] + records) * 2:
+                with self.subTest(scope=scope):
+                    lookup = self.call(c, "mem_project", query=slot, explain=True, **scope)
+                    self.assertEqual([active["id"]], lookup["emitted_claim_ids"])
+                    for rid in all_ids - {active["id"], fallback["id"], one["id"] if active == records[-1][1] else ""}:
+                        self.assertNotIn(rid, json.dumps(lookup))
+                    delta = self.call(c, "mem_project", query=slot, **scope, since_seq=0)
+                    self.assertEqual([active["id"]], delta["emitted_claim_ids"])
+                    snap = self.call(c, "mem_project", snapshot=True, **scope)
+                    self.assertEqual([active["id"]], snap["emitted_claim_ids"])
+            hidden = self.observed(c, "hidden.probe", "do-not-mix", **base)
+            miss = self.call(c, "mem_project", query="hidden.probe", **dict(base, user="bob"),
+                             verbose=True, explain=True)
+            self.silent(miss)
+            self.assertNotIn(hidden["id"], json.dumps(miss))
+            self.assertNotIn(hidden["slot"], json.dumps(miss))
+            self.assertEqual(0, miss["explanation"]["total_candidates"])
+            secret = self.call(c, "mem_claim", slot="writer.label", value="other", session="worker-1")["claim"]
+            other = self.call(c, "mem_project", query="writer.label", session="worker-2", explain=True)
+            self.assertNotIn(secret["id"], json.dumps(other))
+            self.assertEqual(0, other["explanation"]["total_candidates"])
+            local = self.call(c, "mem_project", query="writer.label", session="worker-1", explain=True)
+            self.assertEqual(secret["id"], local["explanation"]["excluded"][0]["claim_id"])
+        self.cli("admin", "compact")
+        with self.server(read_only=True) as c:
+            cold = self.call(c, "mem_project", query=slot, **base)
+            self.assertEqual([one["id"]], cold["emitted_claim_ids"])
+        cli = self.cli("project", "--query", slot, "--user", "alice", "--branch", "feature/one",
+                       "--workspace", "ws", "--repo", "demo", "--dir", "src/app/home")
+        self.assertEqual([one["id"]], cli["emitted_claim_ids"])
+        via_scope = self.cli("project", "--query", slot, "--scope",
+                             "workspace=ws,repo=demo,user=alice,branch=feature/one,dir=src/app/home")
+        self.assertEqual(cli, via_scope)
+
+    def test_scope_validation_and_session_retry(self):
+        with self.server() as c:
+            for key, values in [("dir", [".", "..", "ui/./lib", "foo//bar", "src/../app", "/ui", "src/",
+                                         "C:/bin", "foo\\bin", "a\nb", " \u200b", ""]), ("user", [" ", "\u200b"]),
+                                ("branch", ["", "\n", "x\ny"])]:
+                for value in values:
+                    with self.subTest(key=key, value=value):
+                        self.call(c, "mem_claim", slot="theme", value="no", error=key, **{key: value})
+                        self.call(c, "mem_project", query="theme", error=key, **{key: value})
+            self.assertEqual(0, self.call(c, "mem_inspect")["head_seq"])
+            first = self.observed(c, "theme", "peach", session="x", idempotency_key="reuse")
+            second = self.observed(c, "theme", "azure", session="y", idempotency_key="reuse")
+            self.assertNotEqual(first["id"], second["id"])
+            self.assertTrue(self.call(c, "mem_project", query="theme")["conflicts"])
+
+    def test_conflict_ack_preserves_uncertainty_and_only_skips_same_frontier(self):
+        with self.server() as c:
+            slot = "routing.zone"
+            tips = [self.observed(c, slot, x)["id"] for x in ("east", "west")]
+            query = dict(query=slot, include_evidence=True)
+            result = self.call(c, "mem_project", **query)
+            cid, = result["emitted_conflict_ids"]
+            self.assertTrue(result["arbitration_required"])
+            self.assertFalse(result["retryable"])
+            self.assertEqual(1, result["full_text"].count("ARBITRATION_REQUIRED"))
+            for opts in ({}, dict(verbose=True), dict(since_seq=0), dict(since_seq=result["head_seq"])):
+                ack = self.call(c, "mem_project", **query, ack_conflicts=[cid], **opts)
+                self.assertEqual("", ack["full_text"])
+                self.assertEqual(0, ack["tokens_used"])
+                self.assertEqual([], ack["emitted_conflict_ids"])
+                self.assertEqual([cid], ack["acknowledged_conflict_ids"])
+                self.assertTrue(ack["arbitration_required"])
+                self.assertFalse(ack["retryable"])
+                self.assertFalse(ack["evidence"]["sufficient"])
+                self.assertEqual(1, ack["evidence"]["contested_count"])
+                self.assertEqual(set(tips), set(ack["conflicts"][0]["tip_ids"]))
+            self.assertEqual(result, self.call(c, "mem_project", **query))
+            self.call(c, "mem_project", **query, ack_conflicts=["malformed"], error="ack_conflicts")
+            self.call(c, "mem_project", **query, ack_conflicts=[cid]*65, error="ack_conflicts")
+            tips.append(self.observed(c, slot, "south")["id"])
+            changed = self.call(c, "mem_project", **query, ack_conflicts=[cid], since_seq=0)
+            self.assertEqual(1, changed["full_text"].count("ARBITRATION_REQUIRED"))
+            self.assertNotEqual([cid], changed["emitted_conflict_ids"])
+            self.assertNotIn("south", changed["full_text"])
+            merged = self.observed(c, slot, "north", causes=tips)
+            clear = self.call(c, "mem_project", **query, ack_conflicts=[cid])
+            self.assertFalse(clear.get("arbitration_required"))
+            self.assertEqual([merged["id"]], clear["emitted_claim_ids"])
+            self.assertTrue(clear["evidence"]["sufficient"])
+
     def test_default_knowledge_and_evidence_barrier(self):
         with self.server() as c:
             args = {"slot": "build.agent", "value": "lilac"}

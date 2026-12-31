@@ -262,6 +262,7 @@ priv fn slot_hash64(space: str, scope: norma_core.Scope, slot: str) -> u64 {
     let h = std.hash.Xxh64.new(0x9E37_79B9_7F4A_7C15u64)
     h.update(std.bytes.of_str(space)); h.update(b"\x00")
     xxh_opt_str(mut h, scope.workspace); xxh_opt_str(mut h, scope.repo); xxh_opt_str(mut h, scope.task); xxh_opt_str(mut h, scope.session)
+    xxh_opt_str(mut h, scope.user); xxh_opt_str(mut h, scope.branch); xxh_opt_str(mut h, scope.dir)
     h.update(std.bytes.of_str(slot)); h.finish()
 }
 

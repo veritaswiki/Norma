@@ -58,6 +58,12 @@ pub struct Scope {
     pub repo: Option<str> = .None
     pub task: Option<str> = .None
     pub session: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub user: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub branch: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub dir: Option<str> = .None
 }
 
 @derive(Eq, Show, std.Json, std.JsonSchema)
@@ -127,14 +133,47 @@ priv fn opt_str_subsumes(a: Option<str>, b: Option<str>) -> bool {
 }
 
 pub fn Scope.global() -> Scope { Scope {} }
+
+priv fn check_scope_label(field: str, value: str) fails { CoreError } {
+    require_visible(field, value)?
+    for b in std.bytes.of_str(value) {
+        if b < 32u8 || b == 127u8 { fail CoreError.InvalidClaim { field: field.clone(), reason: "control character in scope" } }
+    }
+}
+
+// These are lexical labels. Never resolve a scope by opening a filesystem path.
+pub fn Scope.validate(s: Scope) fails { CoreError } {
+    if s.user is .Some(v) { check_scope_label("user", v)? }
+    if s.branch is .Some(v) { check_scope_label("branch", v)? }
+    if s.dir is .Some(v) {
+        check_scope_label("dir", v)?
+        if std.text.contains(v, "\\") || std.text.contains(v, ":") || v.starts_with("/") || v.ends_with("/") {
+            fail CoreError.InvalidClaim { field: "dir", reason: "expected a repository-relative slash path" }
+        }
+        for part in std.text.split(v, "/") {
+            if part == "." || part == ".." || !has_visible_text(part) {
+                fail CoreError.InvalidClaim { field: "dir", reason: "expected non-empty, normalized directory segments" }
+            }
+        }
+    }
+}
+
+priv fn dir_subsumes(a: Option<str>, b: Option<str>) -> bool {
+    let .Some(parent) = a else { return true }
+    let .Some(child) = b else { return false }
+    parent == child || (child.len() > parent.len() && std.text.byte(child, parent.len()) == '/' && child.starts_with(parent))
+}
+
 pub fn Scope.subsumes(a: Scope, b: Scope) -> bool {
     opt_str_subsumes(a.workspace, b.workspace) && opt_str_subsumes(a.repo, b.repo)
         && opt_str_subsumes(a.task, b.task) && opt_str_subsumes(a.session, b.session)
+        && opt_str_subsumes(a.user, b.user) && opt_str_subsumes(a.branch, b.branch) && dir_subsumes(a.dir, b.dir)
 }
 pub fn Scope.specificity(s: Scope) -> u8 {
     let n: u8 = 0u8
     if s.workspace.is_some() { n += 1u8 }; if s.repo.is_some() { n += 1u8 }
     if s.task.is_some() { n += 1u8 }; if s.session.is_some() { n += 1u8 }
+    if s.user.is_some() { n += 1u8 }; if s.branch.is_some() { n += 1u8 }; if s.dir.is_some() { n += 1u8 }
     n
 }
 // Derived caches and fold groups need a distinct key even when a path
@@ -143,6 +182,9 @@ pub fn Scope.group_key(s: Scope) -> str {
     if s.specificity() == 0u8 { "global" } else { std.json.encode(s) }
 }
 pub fn Scope.canonical_str(s: Scope) -> str {
+    // Keep every existing claim ID. New axes can contain slashes and need
+    // unambiguous field boundaries distinct from all legacy prefixes.
+    if s.user.is_some() || s.branch.is_some() || s.dir.is_some() { return "scope-v3:${std.json.encode(s)}" }
     let out = ""
     if s.workspace is .Some(v) { out.push("w:$v/") }; if s.repo is .Some(v) { out.push("r:$v/") }
     if s.task is .Some(v) { out.push("t:$v/") }; if s.session is .Some(v) { out.push("s:$v/") }

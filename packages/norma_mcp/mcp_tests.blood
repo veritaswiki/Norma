@@ -368,7 +368,7 @@ test "v2.1 MCP rich flat schemas carry descriptions and enums under 7800 bytes" 
                     let .Some(ds) = dv.as_str() else { assert false; continue }
                     assert !ds.is_empty()
                     let k = ks[i]
-                    if k == "kind" || k == "trust" || k == "cardinality" || k == "value_type" || k == "blob_kind" {
+                    if k == "kind" || k == "trust" || k == "source_role" || k == "cardinality" || k == "value_type" || k == "blob_kind" {
                         let .Some(ev) = vs[i].get_view("enum") else { assert false; continue }
                         assert ev.is_array() && ev.len() >= 2u64
                     }

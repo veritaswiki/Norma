@@ -45,6 +45,13 @@ pub fn scoped_idempotency_key(space: str, key: Option<str>) -> Option<str> {
     .None
 }
 
+pub fn claim_retry_key(space: str, scope: norma_core.Scope, session: str, key: Option<str>) -> Option<str> {
+    if key.is_none() { return .None }
+    let sk = scope.group_key()
+    let domain = "${space.len()}:$space${session.len()}:$session$sk"
+    scoped_idempotency_key(domain, key)
+}
+
 priv fn put_idempotency_bounded(mut idx: Map<str, u64>, key: str, val: u64) {
     if idx.len() >= MAX_IDEMPOTENCY_ENTRIES { idx.clear() }
     idx.insert(key.clone(), val)
@@ -87,7 +94,15 @@ priv fn redact_claim_ingress_cached(cache: view std.sync.Shared<std.sync.Mutex<S
             for ph in move p_hits { hits.push(move ph) }
             let clean_sess = redact_str_acc(mut r, req.session, mode, mut hits)?; let clean_ev = redact_str_acc(mut r, req.evidence, mode, mut hits)?
             let source = clean_source(mut r, clean_slot, req.source, mode, mut hits)?
-            let clean_scope = norma_core.Scope { workspace: redact_opt_r(mut r, req.scope.workspace, mode, mut hits)?, repo: redact_opt_r(mut r, req.scope.repo, mode, mut hits)?, task: redact_opt_r(mut r, req.scope.task, mode, mut hits)?, session: redact_opt_r(mut r, req.scope.session, mode, mut hits)? }
+            req.scope.validate()?
+            let clean_scope = norma_core.Scope {
+                workspace: redact_opt_r(mut r, req.scope.workspace, mode, mut hits)?, repo: redact_opt_r(mut r, req.scope.repo, mode, mut hits)?,
+                task: redact_opt_r(mut r, req.scope.task, mode, mut hits)?, session: redact_opt_r(mut r, req.scope.session, mode, mut hits)?,
+                // Never collapse two distinct identities into one redaction label.
+                user: redact_opt_r(mut r, req.scope.user, .StrictReject, mut hits)?,
+                branch: redact_opt_r(mut r, req.scope.branch, .StrictReject, mut hits)?,
+                dir: redact_opt_r(mut r, req.scope.dir, .StrictReject, mut hits)?,
+            }
             let clean_causes: Vec<str> = Vec.with_capacity(req.causes.len()); for cid in req.causes { clean_causes.push(redact_str_acc(mut r, cid, mode, mut hits)?) }
             let clean_blobs: Vec<str> = Vec.with_capacity(req.blobs.len()); for bid in req.blobs { clean_blobs.push(redact_str_acc(mut r, bid, mode, mut hits)?) }
             let clean_anchors: Vec<norma_core.Anchor> = Vec.with_capacity(req.anchors.len())
@@ -224,7 +239,7 @@ priv fn claim_one(mut s: Store, req: ClaimRequest, sync_now: bool) -> ClaimRespo
     let clean_space = move ing.space; let clean_scope = move ing.scope; let clean_slot = move ing.slot
     let clean_sess = move ing.session; let clean_ev = move ing.evidence; let payload = move ing.payload
     let blobs_vec = move ing.blobs; let clean_anchors = move ing.anchors; let hits = move ing.hits
-    let retry_key = scoped_idempotency_key(req.space, req.idempotency_key)
+    let retry_key = claim_retry_key(req.space, req.scope, req.session, req.idempotency_key)
     if retry_key is .Some(ikey) && s.idempotency_idx.get_view_str(ikey) is .Some(iv) {
         let ex = s.claims[iv].clone(); let sl = collect_causal_slice(s, ex.space, ex.scope, ex.slot, [])
         let fl = norma_core.fold_space(ex.space, sl.view_of(), norma_core.RealityCheck { now_ms: now_ms })

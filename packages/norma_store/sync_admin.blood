@@ -414,6 +414,7 @@ priv fn parse_jsonl_bundle(in_path: str, space: Option<str>) -> TransferBundle n
             fail StoreError.InvalidInput { field: "jsonl", reason: "missing required claim fields" }
         }
         try {
+            c.scope.validate()?
             norma_core.validate_payload(c.slot, c.payload)?
             norma_core.validate_anchors(c.anchors.view_of())?
             if c.source is .Some(src) { norma_core.validate_source(src, c.scope, c.payload, c.trust, c.evidence, c.anchors.view_of(), c.created_ms)? }

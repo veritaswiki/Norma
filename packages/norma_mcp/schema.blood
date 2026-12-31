@@ -41,6 +41,9 @@ pub struct MemClaimArgs {
     pub repo: Option<str> = .None
     pub task: Option<str> = .None
     pub scope_session: Option<str> = .None
+    pub user: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub dir: Option<str> = .None
     pub idempotency_key: Option<str> = .None
 }
 
@@ -62,12 +65,16 @@ pub struct MemProjectArgs {
     pub check_anchors: Option<bool> = .None
     pub workspace_dir: Option<str> = .None
     pub reveal_contested: bool = false
+    pub ack_conflicts: Vec<str> = []
     pub include_evidence: bool = false
     pub explain: bool = false
     pub workspace: Option<str> = .None
     pub repo: Option<str> = .None
     pub task: Option<str> = .None
     pub session: Option<str> = .None
+    pub user: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub dir: Option<str> = .None
 }
 
 @derive(Eq, std.Json, std.JsonSchema)
@@ -112,22 +119,22 @@ priv fn vec_to_json_list(xs: Vec<std.json.Value>) -> std.json.Value {
 
 priv fn prop_desc(k: str) -> str {
     match k {
-        "space" => "Memory namespace"
-        "slot" => "Logical claim slot key"
+        "space" => "Namespace"
+        "slot" => "Claim slot"
         "kind" => "Claim kind"
         "value" => "Fact value or fallback text"
         "value_type" => "Fact value type"
-        "cardinality" => "Single or set slot mode"
-        "forbid" => "Forbid rule (needs redirect)"
-        "rule" => "Rule constraint text"
-        "redirect" => "Approved alternative for forbid rule"
+        "cardinality" => "Slot mode"
+        "forbid" => "Forbid (needs redirect)"
+        "rule" => "Rule text"
+        "redirect" => "Required alternative if forbidden"
         "pin" => "Pin rule in active prefix"
-        "triggers" => "Procedure trigger keywords"
-        "steps" => "Ordered procedure steps (1..4)"
-        "expect" => "Expected procedure outcome"
-        "blob_data" => "Inline UTF-8 blob content (kind=blob only)"
-        "blob_kind" => "Blob media classification"
-        "hint" => "Short searchable blob hint"
+        "triggers" => "Trigger terms"
+        "steps" => "Ordered steps (1..4)"
+        "expect" => "Expected outcome"
+        "blob_data" => "UTF-8 body (blob only)"
+        "blob_kind" => "Blob format"
+        "hint" => "Searchable blob hint"
         "reason" => "Retraction rationale"
         "trust" => "Default hypothesis. Higher trust needs role and evidence"
         "source_role" => "Declared origin"
@@ -135,37 +142,41 @@ priv fn prop_desc(k: str) -> str {
         "counterpoint" => "Objection or explicit absence for opinions"
         "temporary" => "Requires task or scope_session"
         "persistent" => "Explicitly approved durable instruction"
-        "session" => "Caller session ID"
-        "evidence" => "Source citation or proof"
-        "causes" => "Parent claim IDs to supersede/merge"
-        "read_cut_seq" => "Observed head_seq from this store, at most its current head"
-        "anchor_file" => "File path to anchor (needs workspace_dir)"
-        "anchor_digest" => "Explicit BLAKE3 hex digest"
-        "workspace_dir" => "Confined workspace root for anchors"
-        "region_start" => "Region anchor start marker or re:regex"
-        "region_end" => "Optional region end marker or re:regex"
-        "lease_seconds" => "Lease TTL in seconds"
+        "session" => "Writer ID"
+        "evidence" => "Citation or proof"
+        "causes" => "Superseded or source IDs"
+        "read_cut_seq" => "Observed store head_seq"
+        "anchor_file" => "File under workspace_dir"
+        "anchor_digest" => "BLAKE3 hex digest"
+        "workspace_dir" => "Confined anchor root"
+        "region_start" => "Start marker or re:regex"
+        "region_end" => "End marker or re:regex"
+        "lease_seconds" => "Lease duration"
         "override_stale" => "Allow overriding stale ancestor"
-        "workspace" => "Scope workspace filter"
-        "repo" => "Scope repo filter"
-        "task" => "Scope task filter"
-        "scope_session" => "Scope session filter"
-        "idempotency_key" => "Retry key scoped to (space, key) for this server process and logical store history"
+        "workspace" => "Workspace scope"
+        "repo" => "Repo scope"
+        "task" => "Task scope"
+        "scope_session" => "Session scope"
+        "user" => "Local user ID"
+        "branch" => "Exact branch"
+        "dir" => "Relative subtree"
+        "idempotency_key" => "Retry key per space, scope and writer session"
+        "ack_conflicts" => "Silence up to 64 conflict IDs"
         "query" => "Hybrid recall query"
-        "snapshot" => "Include the whole scoped KV prefix"
+        "snapshot" => "Whole scoped KV prefix"
         "min_score_milli" => "Minimum relevance before boosts (>=1200)"
         "active_entities" => "Boosted entity tokens"
         "max_tokens" => "Context token budget (64..16384)"
-        "limit" => "Max items to return"
+        "limit" => "Item limit"
         "known_prefix_hash" => "Prior prefix_hash for KV cache hit"
         "since_seq" => "Emit frontier delta since seq"
         "as_of_ms" => "Point-in-time cutoff (unix ms)"
         "verbose" => "Include full legacy JSON fields"
         "include_tentative" => "Include uncorroborated E0 claims"
         "check_anchors" => "Verify anchors (default on)"
-        "reveal_contested" => "Show contested tip values"
+        "reveal_contested" => "Show conflicting values"
         "include_evidence" => "Include sufficiency evidence report"
-        "explain" => "Include scoring explanation"
+        "explain" => "Explain scores"
         "ids" => "Claim or blob IDs/handles"
         "byte_offset" => "Blob read start offset"
         "byte_limit" => "Max blob bytes to return"

@@ -67,7 +67,7 @@ The `NORM/2` output shows `svc:api.port = "9090"` and omits `"8080"`. Python clo
 
 | Tool | Purpose |
 | --- | --- |
-| `mem_claim` | Append a causal `fact`, `rule`, `procedure`, `blob`, or `retract` claim; supports `causes`, `read_cut_seq`, space-scoped `idempotency_key`, `scope_session`, and workspace-confined `anchor_file` / `region_start` / `region_end` anchors. |
+| `mem_claim` | Append a causal `fact`, `rule`, `procedure`, `blob`, or `retract` claim; supports `causes`, `read_cut_seq`, writer-scoped `idempotency_key`, `scope_session`, and workspace-confined `anchor_file` / `region_start` / `region_end` anchors. |
 | `mem_project` | Project deterministic KV-cached or delta (`since_seq`) `NORM/2` context within `max_tokens` (`64..=16384`) using compact structured JSON (`verbose: true` for full structs), optional `known_prefix_hash`, `as_of_ms` time travel, `include_evidence`, and `explain`. |
 | `mem_deref` | Read claims, blob slices and causal parents by ID within a 16 KiB response. Explicit requests take precedence over ancestors. |
 | `mem_inspect` | Inspect space counts (`active`, `contested`, `tentative`, `historical`, `drifted`), conflict/drift lists, `as_of_ms` point-in-time views, slot history, and store `doctor` health (including torn-tail & orphan-temp diagnostics). |
@@ -85,6 +85,14 @@ A bare `mem_claim` is a tentative hypothesis. To report an observed fact explici
 - Project and inspect check anchors by default. Give the MCP process `--workspace-dir` or specify `workspace_dir` on each read. With no root, implicit checks treat file and region claims as unverified without opening their paths. Explicit `check_anchors: true` requires a root. Files beyond the probe cap stay unverified.
 
 The local CLI keeps its historical manual fact default. Passing `--source-role`, `--context`, `--counterpoint`, `--temporary` or `--persistent` opts into the same attribution rules. A CLI `--session` labels the writer. Use `--scope session=ID` to bind the instruction.
+
+## Isolating tasks and handling conflicts
+
+Send the same explicit scope labels on writes and reads. `workspace`, `repo`, `user`, `branch` and `task` compare exactly. A `dir` label covers its own slash-delimited subtree. For example, `src/ui` covers `src/ui/panel` and excludes `src/uikit`. Omit it at the root. Absolute paths, dot segments and empty segments are invalid. On write, `scope_session` restricts visibility, while `session` identifies the writer. On read, `session` selects both. A global fact remains available where no narrower fact shadows its slot.
+
+The CLI accepts `--user`, `--branch`, `--dir` and comma-delimited `--scope repo=demo,branch=feature/one,dir=src/ui`. These are filters provided by the caller. They do not authenticate a local account, detect a Git branch or change filesystem permissions. The host must bind them to the current task. Store-wide inspection and direct ID reads remain administrative operations. Use separate stores across trust boundaries.
+
+On a conflict, stop automatic retries when `arbitration_required` is true and `retryable` is false. Show the user the affected slot once. On subsequent calls in that task, pass the exact IDs from `emitted_conflict_ids` in `ack_conflicts` (up to 64, CLI `--ack-conflict ID`). This suppresses duplicate notices including cursor updates. The conflict stays in `conflicts`, acknowledged IDs appear in `acknowledged_conflict_ids`, and evidence stays insufficient. A new set of tips generates a new ID. Clear the conflict by submitting a supported resolution with all current tips as causes.
 
 ## Configure a client
 
@@ -172,7 +180,7 @@ With `since_seq` alone, synchronize the whole scope. With a query, the feed is r
 
 `emitted_claim_ids` and `emitted_conflict_ids` enumerate the claims and notices rendered in this response. A cached prefix omitted from the text is absent from the receipt. `hits` lists ranked candidates and may include claims that did not fit. If the transport must clip the actual text, `audit_complete: false` replaces the receipt. These fields describe server output only. A host must separately log what it sends to a model.
 
-`(space, idempotency_key)` retries are held in bounded memory for the server process lifetime and logical store history (not a cross-restart guarantee), and survive external compaction (`admin compact`) as well as peer appends followed by compaction on the same logical store history. Store replacement, rollback, or divergent history — even at the same `head_seq` — invalidates both projection wire caches and session idempotency/redaction caches. Recheck current state after a restart. Each trust boundary needs its own store. A space filters claims and their returned provenance, while blob IDs refer to the store-wide content catalog.
+`(space, full scope, writer session, idempotency_key)` retries are held in bounded memory for the server process lifetime and logical store history (not a cross-restart guarantee), and survive external compaction (`admin compact`) as well as peer appends followed by compaction on the same logical store history. Store replacement, rollback, or divergent history — even at the same `head_seq` — invalidates both projection wire caches and session idempotency/redaction caches. Recheck current state after a restart. Each trust boundary needs its own store. A space filters claims and their returned provenance, while blob IDs refer to the store-wide content catalog.
 
 In `mem_inspect`, `head_seq`, `spaces`, `total_claims`, and `total_blobs` report store-wide values, while `counts` and the optional `space_claims` field (present when `space` is selected) report per-space totals. `list_tentative: true` includes both frontier-level and non-frontier tentative hypotheses so the list matches `counts.tentative`.
 

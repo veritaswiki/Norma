@@ -239,6 +239,7 @@ priv fn claim_exceeds_snap_v3_chunk(claim: norma_core.Claim) -> bool {
 priv fn claim_maybe_exceeds_snap_v3_chunk(c: norma_core.Claim) -> bool {
     let raw_str_bytes = c.id.len() + c.space.len() + c.slot.len() + c.payload_hash.len() + c.session.len() + c.evidence.len()
         + opt_str_len(c.scope.workspace) + opt_str_len(c.scope.repo) + opt_str_len(c.scope.task) + opt_str_len(c.scope.session)
+        + opt_str_len(c.scope.user) + opt_str_len(c.scope.branch) + opt_str_len(c.scope.dir)
     let extra_items: u64 = 0u64
     if c.source is .Some(src) { raw_str_bytes += src.context.len() + src.counterpoint.len() + 128u64 }
     match c.payload {

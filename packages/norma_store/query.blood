@@ -293,6 +293,8 @@ priv fn frame_cache_key(req: ProjectRequest, eff_as_of: Option<i64>) -> str {
     push_len_str(mut b, req.query); b.push_byte('|')
     b.push_u64(req.active_entities.len()); b.push_byte(':')
     for e in req.active_entities { push_len_str(mut b, e); b.push_byte(',') }
+    b.push_byte('|'); b.push_u64(req.ack_conflicts.len()); b.push_byte(':')
+    for id in req.ack_conflicts { push_len_str(mut b, id) }
     b.push_byte('|'); b.push_u64(req.max_tokens.to_u64()); b.push_byte('|'); b.push_u64(req.limit)
     b.push_byte('|'); b.push_bool(req.relevant_only); b.push_byte('|'); b.push_u64(req.min_score_milli)
     b.push_byte('|'); b.push_bool(req.require_anchor_root)
@@ -593,6 +595,15 @@ pub fn Store.project(s: Store, req: ProjectRequest) -> ProjectResponse needs { s
 
 // A serialized projection must not outlive the lease window of its source frame.
 pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectResponse, i64) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    try { req.target_scope.validate()? } catch { e => fail core_err(e) }
+    if req.ack_conflicts.len() > 64u64 { fail StoreError.InvalidInput { field: "ack_conflicts", reason: "at most 64 conflict IDs" } }
+    let ack: Set<str> = Set.new()
+    for id in req.ack_conflicts {
+        if id.len() != 16u64 || (for b in std.bytes.of_str(id) { if !std.text.is_ascii_hexdigit(b) { break true } } else { false }) {
+            fail StoreError.InvalidInput { field: "ack_conflicts", reason: "expected a 16-digit hex conflict ID" }
+        }
+        let _ = ack.insert(std.text.ascii_lower_str(id))
+    }
     if req.min_score_milli < MIN_RELEVANCE { fail StoreError.InvalidInput { field: "min_score_milli", reason: "must be >= 1200" } }
     let now_ms = now_ms_or(req.now_ms)
     let eff_as_of = req.as_of_ms
@@ -648,7 +659,22 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
     }
     let fdeltas = match eff_since_seq { .Some(bseq) => compute_frontier_deltas(s, req, bseq, now_ms, eff_as_of, delta_intact, rec_out.shadowed_slots.view_of(), delta_drifted.view_of()), .None => [] }
     if req.relevant_only && !fdeltas.is_empty() { fdeltas = relevant_deltas(req, rec_out, move fdeltas) }
-    let silent = req.relevant_only && rec_out.hits.is_empty() && rec_out.conflicts.is_empty() && fdeltas.is_empty()
+    // Acknowledgements are presentation hints bound to the exact tip set.
+    // Keep the full metadata and uncertainty even if the body becomes empty.
+    let acknowledged: Vec<str> = []
+    if !ack.is_empty() {
+        let notices = std.mem.replace(mut rec_out.contested_notices, [])
+        for n in move notices {
+            if ack.contains_str(n.conflict_id) { acknowledged.push(n.conflict_id.clone()) }
+            else { rec_out.contested_notices.push(move n) }
+        }
+        let changes = std.mem.replace(mut fdeltas, [])
+        for d in move changes {
+            if d.conflict is .Some(cn) && ack.contains_str(cn.conflict_id) { continue }
+            fdeltas.push(move d)
+        }
+    }
+    let silent = req.relevant_only && rec_out.hits.is_empty() && rec_out.contested_notices.is_empty() && fdeltas.is_empty()
     let proj = try {
         norma_core.project(norma_core.ProjectInput {
             space: req.space.clone(), target_scope: req.target_scope.clone(), head_seq: s.head, budget_tokens: req.max_tokens,
@@ -676,6 +702,8 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
         Option.Some(EvidenceReport { sufficient: gaps.is_empty() && (!has_q || !rec_out.hits.is_empty()), contested_count: rec_out.conflicts.len(), drifted_count: rec_out.drifted_count, coverage_gaps: move gaps, unexpanded_blobs: move unexp, arbitration_slots: rec_out.conflicts.clone() })
     } else { Option.None }
     let resp = ProjectResponse {
+        arbitration_required: !rec_out.conflicts.is_empty(), acknowledged_conflict_ids: move acknowledged,
+        retryable: if rec_out.conflicts.is_empty() { .None } else { .Some(false) },
         emitted_claim_ids: move proj.emitted_claim_ids, emitted_conflict_ids: move proj.emitted_conflict_ids,
         space: req.space.clone(), head_seq: s.head, prefix_hash: move proj.prefix_hash, frontier_hash: move proj.frontier_hash, prefix_unchanged: proj.prefix_unchanged,
         tokens_used: proj.tokens_used, tokens_budget: proj.tokens_budget, full_text: move proj.full_text, prefix_block: move proj.prefix_block, delta_since_block: move proj.delta_since_block,

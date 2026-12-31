@@ -105,6 +105,20 @@ test "v2 Claim JSON roundtrip, redacted Show, and CoreError formatting" {
     assert !std.text.show(malformed).contains("synthetic")
 }
 
+test "scope labels preserve legacy identities and implement directory subtrees" {
+    let legacy = Scope { workspace: .Some("ws"), task: .Some("t") }
+    assert legacy.canonical_str() == "w:ws/t:t/"
+    let raw = std.json.encode(legacy)
+    assert !std.text.contains(raw, "branch") && !std.text.contains(raw, "user") && !std.text.contains(raw, "dir")
+    let a = Scope { user: .Some("u"), branch: .Some("feature/q"), dir: .Some("app") }
+    let b = Scope { user: .Some("u"), branch: .Some("feature/q"), dir: .Some("app/子目录") }
+    let c = Scope { user: .Some("u"), branch: .Some("feature/q"), dir: .Some("apps") }
+    let d = Scope { user: .Some("u"), branch: .Some("feature"), dir: .Some("q/app") }
+    assert Scope.global().subsumes(a) && a.subsumes(b) && !b.subsumes(a) && !a.subsumes(c)
+    assert a.canonical_str() != d.canonical_str() && a.group_key() != d.group_key()
+    assert a.specificity() == 3u8 && !a.subsumes(d) && !a.subsumes(Scope.global())
+}
+
 test "v2 Scope lattice, payload validation, entity extraction, and parsers" {
     let g = Scope.global()
     let w = Scope { workspace: .Some("ws1") }

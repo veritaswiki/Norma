@@ -88,7 +88,12 @@ priv fn push_csv(mut dst: Vec<str>, raw: str) {
 priv fn apply_scope_spec(mut scope: norma_core.Scope, raw: str) fails { CliError } {
     let trimmed = std.text.trim(raw)
     if trimmed.is_empty() || trimmed == "global" { return }
-    for p in std.text.split(std.text.replace(trimmed, "/", ","), ",") {
+    // New branch and directory labels use slash literally. Retain the old
+    // slash-separated shorthand for legacy specs.
+    let lower = std.text.ascii_lower_str(trimmed)
+    let path_scope = std.text.contains(lower, "branch=") || std.text.contains(lower, "branch:") || std.text.contains(lower, "dir=") || std.text.contains(lower, "dir:")
+    let spec = if path_scope { trimmed.clone() } else { std.text.replace(trimmed, "/", ",") }
+    for p in std.text.split(spec, ",") {
         let tok = std.text.trim(p)
         if tok.is_empty() { continue }
         let kv = try { std.text.split_once(tok, "=")? } catch {
@@ -103,7 +108,10 @@ priv fn apply_scope_spec(mut scope: norma_core.Scope, raw: str) fails { CliError
         else if k == "repo" || k == "r" { scope.repo = .Some(v) }
         else if k == "task" || k == "t" { scope.task = .Some(v) }
         else if k == "session" || k == "s" { scope.session = .Some(v) }
-        else { fail CliError.InvalidArgument { msg: "unknown --scope key (expected workspace|repo|task|session)" } }
+        else if k == "user" { scope.user = .Some(v) }
+        else if k == "branch" { scope.branch = .Some(v) }
+        else if k == "dir" { scope.dir = .Some(v) }
+        else { fail CliError.InvalidArgument { msg: "unknown --scope key (expected workspace|repo|task|session|user|branch|dir)" } }
     }
 }
 
@@ -112,6 +120,9 @@ priv fn try_parse_scope_flag(args: [str], mut i: u64, flag: str, inline: Option<
     if flag == "--workspace" { scope.workspace = .Some(take_val(args, mut i, flag, inline)?); return true }
     if flag == "--repo" { scope.repo = .Some(take_val(args, mut i, flag, inline)?); return true }
     if flag == "--task" { scope.task = .Some(take_val(args, mut i, flag, inline)?); return true }
+    if flag == "--user" { scope.user = .Some(take_val(args, mut i, flag, inline)?); return true }
+    if flag == "--branch" { scope.branch = .Some(take_val(args, mut i, flag, inline)?); return true }
+    if flag == "--dir" { scope.dir = .Some(take_val(args, mut i, flag, inline)?); return true }
     false
 }
 
@@ -342,6 +353,7 @@ priv fn cmd_project(args: [str], mut g: GlobalOpts)
             else if flag == "--max-tokens" { req.max_tokens = parse_u32_flag(flag, take_val(args, mut i, flag, inline)?)? }
             else if flag == "--limit" { req.limit = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
             else if flag == "--known-prefix-hash" { req.known_prefix_hash = .Some(take_val(args, mut i, flag, inline)?) }
+            else if flag == "--ack-conflict" { req.ack_conflicts.push(take_val(args, mut i, flag, inline)?) }
             else if flag == "--snapshot" { no_inline(flag, inline)?; snapshot = true }
             else if flag == "--min-score-milli" { req.min_score_milli = parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)? }
             else if flag == "--since-seq" { req.since_seq = .Some(parse_u64_flag(flag, take_val(args, mut i, flag, inline)?)?) }

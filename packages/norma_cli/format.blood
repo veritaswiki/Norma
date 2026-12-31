@@ -99,7 +99,8 @@ Options:
   --causes CSV            Parent claim IDs to supersede/merge; --read-cut-seq N; --override-stale
   --anchor-file PATH      Anchor to file (--anchor-digest HEX still checks --workspace-dir; non-empty --region-start STR, --region-end STR, --workspace-dir DIR)
   --lease-seconds SECS    Time-bounded lease anchor
-  --scope SPEC            Scope (workspace=W,repo=R,task=T,session=S) or --workspace/--repo/--task
+  --scope SPEC            Scope (workspace=W,repo=R,task=T,session=S,user=U,branch=B,dir=D)
+  --user/--branch/--dir   Local user, exact branch and directory subtree (also --workspace/--repo/--task)
   --session ID            Caller session ID (env: NORMA_SESSION)
   --evidence TEXT         Source citation; --idempotency-key KEY; --strict-secrets
 """
@@ -116,7 +117,8 @@ Options:
   --since-seq N           Emit causal frontier delta since sequence N
   --as-of-ms MS|ISO       Point-in-time causal cutoff (unix ms or YYYY-MM-DD)
   --entity CSV            Boosted active entity tokens
-  --scope SPEC            Target scope (--workspace/--repo/--task/--session/--frame-id)
+  --scope SPEC            Target (--workspace/--repo/--task/--session/--frame-id/--user/--branch/--dir)
+  --ack-conflict ID       Silence this conflict notice while its tips stay unchanged (repeatable)
   --check-anchors         Check files with --workspace-dir DIR (default), allow local paths if explicit
   --no-check-anchors      Skip file checks for diagnosis. Leases still expire
   --include-tentative     Include uncorroborated E0 claims; --reveal-contested

@@ -307,7 +307,7 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
     let tc_before = tc_str(header_line); let before_bytes = header_line.len()
     if !emitted_prefix.is_empty() { tc_before = TokenCounter.merge(tc_before, TokenCounter.merge(cp.prefix_tc, tc_nl)); before_bytes += cp.prefix_bytes + 1u64 }
 
-    let seen_cslots: Set<str> = Set.new(); let delta_since_block = ""
+    let seen_conflicts: Set<str> = Set.new(); let delta_since_block = ""
     let emitted_conflict_ids: Vec<str> = []
     if input.since_seq is .Some(base_seq) {
         if input.frontier_deltas.is_empty() {
@@ -343,7 +343,7 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
                     ds_b.push_str(line); ds_b.push_byte('\n'); tc_dsb = next_dsb; dsb_bytes += line.len() + 1u64; ds_cnt += 1u64
                     if d.claim is .Some(c) { let _ = emitted_set.insert(c.id.clone()); if seen_ds_ids.insert(c.id.clone()) { emitted_claim_ids.push(c.id.clone()) } }
                     if d.kind == .Contested && d.conflict is .Some(cn) {
-                        let _ = seen_cslots.insert(d.slot.clone())
+                        let _ = seen_conflicts.insert(cn.conflict_id.clone())
                         emitted_conflict_ids.push(cn.conflict_id.clone())
                     }
                 } else { incomplete = true; if d.claim is .Some(c) { push_overflow(mut overflow_handles, "@claim:${c.short_id()}") } }
@@ -359,7 +359,7 @@ pub fn project(input: ProjectInput) -> ProjectedContext fails { CoreError } {
     let delta_b = std.text.Builder.new(); delta_b.push_str(delta_open)
     let tc_db = TokenCounter.new(); let db_bytes: u64 = 0u64
     for n in conflicts {
-        if !seen_cslots.insert(n.slot.clone()) { continue }
+        if !seen_conflicts.insert(n.conflict_id.clone()) { continue }
         let line = format_conflict_line(n, input.reveal_contested)
         let next_db = TokenCounter.merge(tc_db, tc_line(line))
         let tok = TokenCounter.merge(tc_before, TokenCounter.merge(tc_do, TokenCounter.merge(next_db, tc_dc))).tokens()

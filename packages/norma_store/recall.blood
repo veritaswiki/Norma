@@ -19,6 +19,7 @@ pub struct EvidenceReport { pub sufficient: bool, pub contested_count: u64, pub 
 
 @derive(Eq, Show)
 pub struct ProjectRequest {
+    pub ack_conflicts: Vec<str> = [],
     // The library also supports a whole-scope snapshot with a stable KV prefix.
     pub relevant_only: bool = false, pub min_score_milli: u64 = MIN_RELEVANCE,
     pub require_anchor_root: bool = false,
@@ -31,6 +32,11 @@ pub struct ProjectRequest {
 
 @derive(Eq, std.Json)
 pub struct ProjectResponse {
+    pub arbitration_required: bool = false,
+    @std.Json(omit_empty: true)
+    pub retryable: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub acknowledged_conflict_ids: Vec<str> = [],
     pub emitted_claim_ids: Vec<str> = [], pub emitted_conflict_ids: Vec<str> = [],
     pub space: str, pub head_seq: u64, pub prefix_hash: str, pub frontier_hash: str, pub prefix_unchanged: bool,
     pub tokens_used: u32, pub tokens_budget: u32, pub full_text: str, pub prefix_block: str,
@@ -418,16 +424,20 @@ priv fn run_recall(
         }
         let date_ms = detect_query_date_ms(raw_toks.view_of()); let recency = has_recency_cue(ql)
         let base_map: Map<u32, ScoredDoc> = Map.new(); let seeds: Vec<(u32, u64)> = []
-        let cand_ids = cands.to_vec(); total_cands = cand_ids.len()
+        let cand_ids = cands.to_vec()
         if req.explain { cand_ids.sort_by { a, b => cmp_doc_order(cs.index, claims, a, b) } }
         for did in cand_ids {
             if did.to_u64() >= cs.index.docs.len() { continue }
             let d = cs.index.docs[did.to_u64()]; if !d.alive { continue }
             let c = claims[d.claim_idx.to_u64()]
-            if !doc_eligible(d, c, req) || !doc_scope_ok(c, winners) {
+            // Explanation is a read surface too. Never enumerate another
+            // scope's slots or a different session's tentative claims.
+            if !c.scope.subsumes(req.target_scope) || (d.is_tentative && c.session != req.session) { continue }
+            total_cands += 1u64
+            if (d.is_tentative && !req.include_tentative) || !doc_scope_ok(c, winners) {
                 if req.explain && excl_exp.len() < 32u64 {
-                    let rsn = if d.is_tentative { "tentative_excluded" } else if !c.scope.subsumes(req.target_scope) { "scope_mismatch" } else { "scope_shadowed" }
-                    excl_exp.push(ExplainCandidate { claim_id: c.id.clone(), slot: c.slot.clone(), score_milli: 0u64, selected: false, reason: rsn, channels: [] })
+                    let reason = if d.is_tentative { "tentative_excluded" } else { "scope_shadowed" }
+                    excl_exp.push(ExplainCandidate { claim_id: c.id.clone(), slot: c.slot.clone(), score_milli: 0u64, selected: false, reason: reason, channels: [] })
                 }
                 continue
             }
