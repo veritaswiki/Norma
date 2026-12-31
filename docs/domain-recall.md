@@ -54,7 +54,7 @@ For additional controls, run `python3 -B -m unittest -v scripts/test_client_cons
 The [state suite](../scripts/memory_eval/state.py) uses the original 20 field families, seed 10813, six histories and three query forms. The fixture SHA-256 is `34f40eaaa46f2ebd0d6052f046c15d6dd700f9845023677dbee5639b2b4d3dfd`. Run the same current script with either binary. The earlier v2 checkout's script still called removed 0.4 tools.
 
 ```bash
-python3 -B scripts/memory_eval/state.py target/release/norma --check
+python3 -B scripts/memory_eval/state.py target/release/norma --check --evaluator target/release/norma-eval
 ```
 
 Supply a new output directory after the binary to retain detailed rows. The first pass uses a live writer and the second uses a fresh read-only process visiting spaces in reverse order. The 1,800 rows include 360 prompts under five policies. Three are deterministic or FTS5 controls. The two v2 policies use default projection and projection with evidence. They see the same 1,200-token budget and must both pass. No answer model is involved.
@@ -104,3 +104,16 @@ The [process suite](../scripts/test_client_consistency.py) also exercises specif
 - Apply ordering before limiting conflict, tentative, expired and explanation lists. The checks compare both the returned IDs and the corresponding rendered output when available.
 
 这些检查比较同一临时库中已运行的写入进程和新开的只读进程。模型调用、公开语料评分与答案质量不在比较范围内。复测时请保留种子和二进制摘要，先比较命中及分数，再核对正文、冲突和证据。
+
+## Native grading and script boundaries
+
+The L2 and L3 state checks now run `norma-eval --score-memory FILE --json` on each full pass. [Blood](../packages/norma_eval/decisions.blood) grades exact actions, value sets and evidence coverage. [The Python harness](../scripts/memory_eval/scoring.py) compares every decision to the original reference. A disagreement fails the check. Running the state script without an evaluator retains the standalone reference path for historical builds.
+
+A batch contains `arms` and `rows`. Every pair of case ID and arm must occur once and all arms must share the task labels. Only use synthetic fixture labels. A valid report includes row verdicts and counts by arm. A successful process exit means the batch was scored. Use the reported verdicts for quality gates. A missing denominator means the rate is undefined.
+
+| Component | Decision | Reason |
+| --- | --- | --- |
+| Exact decision grading and paired metrics | Moved to Blood | Pure arithmetic and set operations can share the release evaluator and its property and unit tests. |
+| Synthetic MCP clients, model drivers, replay, BM25 and AMB | Keep Python | They exercise external processes, third-party interfaces and SQLite. Moving them into product packages would expand their capabilities or lose an independent control. |
+| CI, packaging, checksums and lock verification | Keep Shell and Python | These must still run before a working Blood compiler or a verified Norma binary is available. |
+| Product logic | Keep Blood | All five packages retain their capability lists and locked dependencies. |

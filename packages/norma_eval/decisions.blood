@@ -1,0 +1,121 @@
+namespace norma_eval
+
+// Only synthetic, de-identified labels enter the scorer. Keep the original
+// state benchmark's exact action, value-set and evidence-coverage contract.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Decision {
+    pub case_id: str, pub arm: str, pub expected: str, pub expected_values: Vec<str>,
+    pub action: str, pub values: Vec<str>,
+    pub required: Vec<str> = [], pub evidence: Vec<str> = [],
+    pub relevant_ids: Vec<str> = [], pub injected_ids: Vec<str> = [],
+    pub stale_ids: Vec<str> = [], pub stale_values: Vec<str> = [], pub bait_values: Vec<str> = [],
+    pub input_tokens: u64 = 0u64, pub output_tokens: u64 = 0u64, pub memory_tokens: u64 = 0u64,
+    pub requests: u64 = 0u64, pub wire_bytes: u64 = 0u64,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DecisionBatch { pub arms: Vec<str>, pub rows: Vec<Decision> }
+
+@derive(Eq, std.Json)
+pub struct ArmScore {
+    pub arm: str, pub tasks: u64 = 0u64, pub correct: u64 = 0u64,
+    pub injected: u64 = 0u64, pub irrelevant: u64 = 0u64, pub irrelevant_tasks: u64 = 0u64,
+    pub stale_tasks: u64 = 0u64, pub stale_exposed: u64 = 0u64, pub stale_adopted: u64 = 0u64, pub stale_answers: u64 = 0u64,
+    pub bait_tasks: u64 = 0u64, pub bait_accepted: u64 = 0u64,
+    pub input_tokens: u64 = 0u64, pub output_tokens: u64 = 0u64, pub memory_tokens: u64 = 0u64,
+    pub requests: u64 = 0u64, pub wire_bytes: u64 = 0u64,
+}
+
+@derive(Eq, std.Json)
+pub struct DecisionReport { pub cases: u64, pub scores: Vec<ArmScore>, pub verdicts: Vec<bool> }
+
+priv fn includes_all(have: [str], need: [str]) -> bool {
+    for label in need { if !(for v in have { if v == label { break true } } else { false }) { return false } }
+    true
+}
+
+pub fn grade_decision(row: Decision) -> bool {
+    row.action == row.expected && includes_all(row.values.view_of(), row.expected_values.view_of())
+        && includes_all(row.expected_values.view_of(), row.values.view_of())
+        && includes_all(row.evidence.view_of(), row.required.view_of())
+}
+
+priv fn same_task(a: Decision, b: Decision) -> bool {
+    a.expected == b.expected && a.expected_values == b.expected_values && a.required == b.required
+        && a.relevant_ids == b.relevant_ids && a.stale_ids == b.stale_ids
+        && a.stale_values == b.stale_values && a.bait_values == b.bait_values
+}
+
+priv fn add_decision(mut score: ArmScore, row: Decision, correct: bool) -> bool {
+    // Caps bound both numeric totals and label comparisons on malformed input.
+    if row.input_tokens > 1_000_000_000u64 || row.output_tokens > 1_000_000_000u64 || row.memory_tokens > 1_000_000_000u64
+        || row.wire_bytes > 1_000_000_000u64 || row.requests > 1_000_000u64 { return false }
+    if row.stale_ids.len() != row.stale_values.len() { return false }
+    let ids: Set<str> = Set.new(); let unrelated: u64 = 0u64
+    for id in row.injected_ids {
+        if id.is_empty() || !ids.insert(id.clone()) { return false }
+        if !row.relevant_ids.contains(id) { unrelated += 1u64 }
+    }
+    score.tasks += 1u64
+    if correct { score.correct += 1u64 }
+    score.injected += ids.len(); score.irrelevant += unrelated
+    if unrelated > 0u64 { score.irrelevant_tasks += 1u64 }
+    if !row.stale_ids.is_empty() {
+        score.stale_tasks += 1u64
+        let exposed = false; let answered = false; let adopted = false
+        for i in 0u64..row.stale_ids.len() {
+            let shown = ids.contains_str(row.stale_ids[i])
+            let chosen = row.values.contains(row.stale_values[i])
+            if shown { exposed = true }
+            if chosen { answered = true }
+            if shown && chosen { adopted = true }
+        }
+        if exposed { score.stale_exposed += 1u64 }
+        if answered { score.stale_answers += 1u64 }
+        if adopted { score.stale_adopted += 1u64 }
+    }
+    if !row.bait_values.is_empty() {
+        score.bait_tasks += 1u64
+        for v in row.bait_values { if row.values.contains(v) { score.bait_accepted += 1u64; break } }
+    }
+    score.input_tokens += row.input_tokens; score.output_tokens += row.output_tokens; score.memory_tokens += row.memory_tokens
+    score.requests += row.requests; score.wire_bytes += row.wire_bytes
+    true
+}
+
+pub fn score_decisions(batch: DecisionBatch) -> Option<DecisionReport> {
+    if batch.rows.is_empty() || batch.rows.len() > 32_768u64 || batch.arms.is_empty() || batch.arms.len() > 32u64 { return .None }
+    let by_arm: Map<str, u64> = Map.new(); let scores: Vec<ArmScore> = []
+    for arm in batch.arms {
+        if arm.is_empty() || by_arm.contains_str(arm) { return .None }
+        by_arm.insert(arm.clone(), scores.len()); scores.push(ArmScore { arm: arm.clone() })
+    }
+    let first: Map<str, u64> = Map.new(); let seen: Set<str> = Set.new()
+    let verdicts: Vec<bool> = Vec.with_capacity(batch.rows.len())
+    for i in 0u64..batch.rows.len() {
+        let row = batch.rows[i]
+        let .Some(ai) = by_arm.get_view_str(row.arm) else { return .None }
+        if row.case_id.is_empty() || row.expected.is_empty() || !seen.insert("$ai:${row.case_id}") { return .None }
+        if row.values.len() > 256u64 || row.expected_values.len() > 256u64 || row.required.len() > 256u64
+            || row.evidence.len() > 256u64 || row.stale_ids.len() > 256u64 || row.bait_values.len() > 256u64
+            || row.injected_ids.len() > 256u64 || row.relevant_ids.len() > 256u64 { return .None }
+        if first.get_view_str(row.case_id) is .Some(index) {
+            if !same_task(batch.rows[index], row) { return .None }
+        } else { first.insert(row.case_id.clone(), i) }
+        let correct = grade_decision(row)
+        if !add_decision(mut scores[ai], row, correct) { return .None }
+        verdicts.push(correct)
+    }
+    if batch.rows.len() != first.len() * scores.len() { return .None }
+    .Some(DecisionReport { cases: first.len(), scores: move scores, verdicts: move verdicts })
+}
+
+priv fn score_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Ok(data) = try norma_store.read_regular_file_safe(path, 8_388_608u64) else { write_stderr_err("unreadable or oversized decision batch"); return 2u8 }
+    let .Ok(raw) = try std.bytes.to_str(data) else { write_stderr_err("expected UTF-8 decisions"); return 2u8 }
+    let .Ok(batch) = try std.json.decode<DecisionBatch>(raw) else { write_stderr_err("invalid decision batch"); return 2u8 }
+    let .Some(report) = score_decisions(batch) else { write_stderr_err("invalid or unpaired decisions"); return 2u8 }
+    write_stdout_line(std.json.encode(report))
+}

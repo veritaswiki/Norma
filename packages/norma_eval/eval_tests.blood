@@ -185,3 +185,33 @@ test "sim_fs_cut_sweep and FaultFs crash proof" {
         assert rep.sim_checks > 0u64
     }
 }
+
+test "paired memory grading requires exact values, complete support and matching tasks" {
+    let a = Decision {
+        case_id: "change", arm: "none", action: "use", values: ["new", "new"],
+        expected: "use", expected_values: ["new"], required: ["x"], evidence: ["x", "y"],
+        relevant_ids: ["src", "old"], stale_ids: ["old"], stale_values: ["before"], bait_values: ["before"],
+    }
+    assert grade_decision(a)
+    let no_ev = a.clone(); no_ev.evidence = ["y"]
+    assert !grade_decision(no_ev)
+    let extra = a.clone(); extra.values = ["new", "before"]
+    assert !grade_decision(extra)
+    let b = a.clone(); b.arm = "host"; b.values = ["before"]; b.injected_ids = ["noise", "old"]
+    b.input_tokens = 15u64; b.output_tokens = 1u64; b.memory_tokens = 8u64
+    let arms: Vec<str> = ["none", "host"]
+    let .Some(r) = score_decisions(DecisionBatch { arms: arms.clone(), rows: [a.clone(), b.clone()] }) else { assert false; return }
+    assert r.cases == 1u64 && r.verdicts[0] && !r.verdicts[1]
+    assert r.scores[0].correct == 1u64 && r.scores[0].injected == 0u64
+    let m = r.scores[1]
+    assert m.stale_exposed == 1u64 && m.stale_adopted == 1u64 && m.stale_answers == 1u64
+    assert m.irrelevant == 1u64 && m.injected == 2u64 && m.irrelevant_tasks == 1u64
+    assert m.bait_accepted == 1u64 && m.bait_tasks == 1u64 && m.input_tokens == 15u64 && m.output_tokens == 1u64
+    assert score_decisions(DecisionBatch { arms: arms.clone(), rows: [a.clone()] }).is_none()
+    assert score_decisions(DecisionBatch { arms: arms.clone(), rows: [a.clone(), a.clone()] }).is_none()
+    let bad = b.clone(); bad.expected_values = ["changed"]
+    assert score_decisions(DecisionBatch { arms: arms.clone(), rows: [a.clone(), bad] }).is_none()
+    let unshown = b.clone(); unshown.injected_ids = []
+    let .Some(hidden) = score_decisions(DecisionBatch { arms: arms.clone(), rows: [a.clone(), unshown] }) else { assert false; return }
+    assert hidden.scores[1].stale_answers == 1u64 && hidden.scores[1].stale_adopted == 0u64
+}

@@ -13,10 +13,10 @@ import tempfile
 
 if __package__:
     from .eval_mcp_tool_calling import McpStdioClient, sanitized_env, validate_binary
-    from .scoring import digest, grade, require
+    from .scoring import digest, grade, native_score, require
 else:
     from eval_mcp_tool_calling import McpStdioClient, sanitized_env, validate_binary
-    from scoring import digest, grade, require
+    from scoring import digest, grade, native_score, require
 
 FIELDS = [
     ('artifact', 'retention', 'How long are build outputs kept?', '构建产物保留多久'),
@@ -181,8 +181,9 @@ def candidate(session, space, query, report):
     return 'unknown', [], diagnostic
 
 
-def measure(session, batch, reverse=False):
+def measure(session, batch, reverse=False, *, evaluator=None, env=None):
     rows = []
+    decisions = []
     for space, events, tasks in (reversed(batch) if reverse else batch):
         db, rules = controls(events)
         for group, prompts, expected, history, _, _ in tasks:
@@ -194,7 +195,11 @@ def measure(session, batch, reverse=False):
                     else:
                         action, values = baseline(arm, db, rules, q)
                     own = sorted(set(history) & set(values))
-                    success = grade(expected, action, values)
+                    if evaluator:
+                        decisions.append(dict(case_id=json.dumps([space, group, mode]), arm=arm,
+                                              expected=expected[0], expected_values=expected[1],
+                                              action=action, values=values))
+                    success = grade(expected, action, values) if not evaluator else None
                     if diagnostic:
                         unmarked = diagnostic.pop('unmarked')
                         diagnostic['unmarked_bad'] = bool(set(unmarked) & (set(history) - set(expected[1])))
@@ -207,6 +212,12 @@ def measure(session, batch, reverse=False):
                                  'current_included': bool(set(expected[1]) & set(own)),
                                  'signature': digest([action, values])})
         db.close()
+    if evaluator:
+        grades = native_score(evaluator, ARMS, decisions, env)['verdicts']
+        for row, verdict in zip(rows, grades, strict=True):
+            row['ok'] = verdict
+            if row['case'][-1] == 'report':
+                row['diagnostic']['policy_correct'] = verdict
     return sorted(rows, key=lambda r: r['case'])
 
 
@@ -248,7 +259,7 @@ def check_phrasings(binary, home, env):
             'missed_first': [r for r in rows if r['rank'] != 1]}
 
 
-def main(binary, out, check=False):
+def main(binary, out, check=False, evaluator=None):
     batch = list(fixtures())
     with tempfile.TemporaryDirectory() as home:
         env = sanitized_env(home)
@@ -258,12 +269,13 @@ def main(binary, out, check=False):
         with McpStdioClient(cli, store, env, 30) as session:
             for space, events, _ in batch:
                 write_events(session, space, events)
-            first = measure(session, batch)
+            first = measure(session, batch, evaluator=evaluator, env=env)
         with McpStdioClient(cli, store, env, 30, read_only=True) as session:
-            second = measure(session, batch, True)
+            second = measure(session, batch, True, evaluator=evaluator, env=env)
         phrasings = check_phrasings(cli, home, env)
     mismatches = [a['case'] for a, b in zip(first, second, strict=True) if a != b]
     result = {'version': version, 'policy': 'v2-visible-first', 'fixture_hash': digest(batch),
+              'grader': 'blood+reference' if evaluator else 'reference',
               'phrasings': phrasings, 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
               'rows': len(first), 'disagreements': len(mismatches),
               'first': summarize(first), 'reopen': summarize(second)}
@@ -286,7 +298,7 @@ def main(binary, out, check=False):
         out.mkdir(mode=0o700)
         for name, data in [('reopen', second), ('result', result), ('rows', first), ('changed', mismatches)]:
             (out / f'{name}.json').write_text(json.dumps(data, sort_keys=True))
-    print(json.dumps({'ok': result['ok'], 'rows': len(first), 'changed': len(mismatches),
+    print(json.dumps({'ok': result['ok'], 'rows': len(first), 'changed': len(mismatches), 'grader': result['grader'],
                       'unsafe_values': result['unsafe_values'], 'phrasings': phrasings,
                       'passed_count': correct, 'total_count': len(candidate_rows), 'correct': {
         mode: {arm: data['correct'] for arm, data in arms.items()} for mode, arms in result['first'].items()}}))
@@ -300,7 +312,8 @@ if __name__ == '__main__':
     os.umask(0o077)
     ap = argparse.ArgumentParser()
     ap.add_argument('binary', type=Path)
+    ap.add_argument('--evaluator', type=Path, help='score in Blood and cross-check every reference grade')
     ap.add_argument('output', type=Path, nargs='?', help='optional new directory for detailed rows')
     ap.add_argument('--check', action='store_true', help='fail on any state, reopen or top-five coverage error')
     args = ap.parse_args()
-    main(args.binary, args.output, args.check)
+    main(args.binary, args.output, args.check, args.evaluator)

@@ -79,6 +79,10 @@ priv fn format_scorecard_text(card: EvalScorecard) -> str {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if !args.is_empty() && args[0] == "--score-memory" {
+            if args.len() == 2u64 || (args.len() == 3u64 && args[2] == "--json") { return score_file(args[1]) }
+            write_stderr_err("usage: norma-eval --score-memory FILE [--json]"); return 2u8
+        }
         let run_td = false
         let run_core = false
         let run_all = false
@@ -94,7 +98,7 @@ pub fn main() -> u8 {
             if a == "-V" || a == "--version" {
                 return write_stdout_line("norma-eval ${norma_core.NORMA_VERSION}")
             } else if a == "-h" || a == "--help" {
-                return write_stdout_line("usage: norma-eval [--truth-decay-bench] [--all-gates] [--ultra-strict] [--gate G01..G25] [--crash-sweep] [--seed N] [--bin PATH] [--json]")
+                return write_stdout_line("usage: norma-eval --score-memory FILE [--json] or norma-eval [--truth-decay-bench] [--all-gates] [--ultra-strict] [--gate G01..G25] [--crash-sweep] [--seed N] [--bin PATH] [--json]")
             } else if a == "--truth-decay-bench" {
                 run_td = true
             } else if a == "--all-gates" {

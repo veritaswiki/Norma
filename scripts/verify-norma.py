@@ -224,7 +224,8 @@ def build_plan(
                 CheckSpec(
                     "state-reopen",
                     "l2",
-                    [sys.executable, "-B", "scripts/memory_eval/state.py", norma_bin, "--check"],
+                    [sys.executable, "-B", "scripts/memory_eval/state.py", norma_bin,
+                     "--check", "--evaluator", eval_bin],
                     needs_norma_bin=True,
                 ),
                 CheckSpec(
@@ -406,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         # in target/. Never use those bytes as evidence about this revision.
         blocked = (
             (spec.needs_norma_bin and "blood-build-norma" in failed_builds)
-            or (spec.name.startswith("eval-") and "blood-build-eval" in failed_builds)
+            or ((spec.name.startswith("eval-") or spec.name == "state-reopen") and "blood-build-eval" in failed_builds)
         )
         if blocked:
             rc = None

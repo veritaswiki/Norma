@@ -1,7 +1,10 @@
 import hashlib
 import json
 import math
+from pathlib import Path
 import random
+import subprocess
+import tempfile
 
 
 def require(ok, reason):
@@ -40,6 +43,26 @@ def checked_retrieval(rank, gold, universe, k, official):
 def grade(expected, action, values, required=(), evidence=()):
     state, current = expected
     return bool(action == state and set(values) == set(current) and set(required) <= set(evidence))
+
+
+def native_score(evaluator, arms, rows, env):
+    """Run the paired Blood scorer. Keep the old grade as a differential oracle."""
+    with tempfile.TemporaryDirectory() as tmp:
+        batch = Path(tmp) / 'batch.json'
+        batch.write_text(json.dumps({'arms': arms, 'rows': rows}, separators=(',', ':')))
+        result = subprocess.run([str(Path(evaluator).resolve()), '--score-memory', str(batch), '--json'],
+                                stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=45)
+    require(result.returncode == 0, 'native decision scoring failed')
+    report = json.loads(result.stdout)
+    reference = [grade((r['expected'], r['expected_values']), r['action'], r['values'],
+                       r.get('required', ()), r.get('evidence', ())) for r in rows]
+    require(report['verdicts'] == reference, 'Blood and reference state grades disagree')
+    require([s['arm'] for s in report['scores']] == list(arms), 'missing or reordered arms')
+    require(report['cases'] * len(arms) == len(rows), 'missing paired observations')
+    for score in report['scores']:
+        checks = [v for v, row in zip(reference, rows, strict=True) if row['arm'] == score['arm']]
+        require(score['tasks'] == len(checks) and score['correct'] == sum(checks), 'arm score mismatch')
+    return report
 
 
 def calibration(official):
