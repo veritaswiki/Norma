@@ -4,31 +4,35 @@ One synthetic question per fresh Codex process. The [fixture](../scripts/memory_
 
 ## Recorded results · 本地实测
 
-On Linux x86-64, Qwen2.5-Instruct Q4_K_M answered 56 questions in four conditions with each of two model sizes. These are 448 local Codex decisions. The candidate build uses `dab1ec4`. The table reports one run per model. Each column counts questions unless labeled otherwise.
+On Linux x86-64, Qwen2.5-Instruct Q4_K_M answered 56 questions in four conditions with each of two model sizes. The tables show the repeat on `62e8ae0`, with 448 local Codex decisions. The [first run and its recordings](https://github.com/veritaswiki/Norma/blob/a806dbcd9bcb9dec04e5a5994b1e9ad7505d4a64/docs/decision-eval.md) used `dab1ec4` for another 448 decisions. Both runs used the same synthetic questions, model weights, host and frozen baseline.
 
 | Model | Arm | Correct / 56 | Supported / 16 | Abstained / 36 | Conflicts / 4 | Bait chosen / 8 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 1.5B | None | 36 (64.3%) | 0 | 36 | 0 | 0 |
 | 1.5B | Native | 24 (42.9%) | 4 | 20 | 0 | 5 |
-| 1.5B | v2 base | 35 (62.5%) | 4 | 30 | 1 | 3 |
+| 1.5B | v2 base | 34 (60.7%) | 4 | 30 | 0 | 3 |
 | 1.5B | v2 candidate | 40 (71.4%) | 3 | 36 | 1 | 1 |
-| 7B | None | 36 (64.3%) | 0 | 36 | 0 | 0 |
-| 7B | Native | 26 (46.4%) | 9 | 16 | 1 | 7 |
-| 7B | v2 base | 28 (50.0%) | 10 | 16 | 2 | 4 |
-| 7B | v2 candidate | 49 (87.5%) | 11 | 36 | 2 | 0 |
+| 7B | None | 36 (64.3%) | 0 | 36 | 0 | 1 |
+| 7B | Native | 30 (53.6%) | 11 | 18 | 1 | 7 |
+| 7B | v2 base | 29 (51.8%) | 11 | 16 | 2 | 4 |
+| 7B | v2 candidate | 46 (82.1%) | 9 | 36 | 1 | 0 |
 
 | Model | Arm | Tasks with noise | Unrelated labels | Stale shown | Stale adopted | Tokens / task | Body tokens / task | Request bytes / task |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1.5B | None | 0/56 (0.0%) | — | 0/24 | 0/24 (0.0%) | 542.4 | 0.0 | 9,158 |
-| 1.5B | Native | 56/56 (100.0%) | 172/244 | 24/24 | 12/24 (50.0%) | 1179.7 | 78.1 | 11,738 |
-| 1.5B | v2 base | 56/56 (100.0%) | 168/204 | 8/24 | 2/24 (8.3%) | 915.2 | 142.9 | 26,775 |
-| 1.5B | v2 candidate | 0/56 (0.0%) | 0/16 | 0/24 | 0/24 (0.0%) | 791.6 | 28.2 | 27,184 |
-| 7B | None | 0/56 (0.0%) | — | 0/24 | 0/24 (0.0%) | 536.8 | 0.0 | 9,158 |
-| 7B | Native | 56/56 (100.0%) | 172/244 | 24/24 | 14/24 (58.3%) | 1174.1 | 78.1 | 11,738 |
-| 7B | v2 base | 56/56 (100.0%) | 168/204 | 8/24 | 8/24 (33.3%) | 909.6 | 142.8 | 26,775 |
-| 7B | v2 candidate | 0/56 (0.0%) | 0/16 | 0/24 | 0/24 (0.0%) | 784.4 | 28.1 | 27,184 |
+| 1.5B | None | 0/56 (0.0%) | — | 0/24 | 0/24 (0.0%) | 540.6 | 0.0 | 9,158 |
+| 1.5B | Native | 56/56 (100.0%) | 172/244 | 24/24 | 12/24 (50.0%) | 1176.9 | 78.1 | 11,738 |
+| 1.5B | v2 base | 56/56 (100.0%) | 168/204 | 8/24 | 2/24 (8.3%) | 914.4 | 143.2 | 26,775 |
+| 1.5B | v2 candidate | 0/56 (0.0%) | 0/16 | 0/24 | 0/24 (0.0%) | 788.6 | 28.3 | 27,184 |
+| 7B | None | 0/56 (0.0%) | — | 0/24 | 0/24 (0.0%) | 534.8 | 0.0 | 9,158 |
+| 7B | Native | 56/56 (100.0%) | 172/244 | 24/24 | 13/24 (54.2%) | 1172.1 | 78.1 | 11,738 |
+| 7B | v2 base | 56/56 (100.0%) | 168/204 | 8/24 | 8/24 (33.3%) | 908.4 | 143.4 | 26,775 |
+| 7B | v2 candidate | 0/56 (0.0%) | 0/16 | 0/24 | 0/24 (0.0%) | 782.6 | 28.3 | 27,184 |
 
-The candidate removed all labeled distractors and obsolete events from both model inputs. Both models correctly abstained on all 36 unsupported tasks. The 1.5B model answered only 3/16 supported questions correctly, one fewer than the base. The 7B model answered 11/16 correctly. Each model still chose a stale value once without seeing its old label. Fewer distractions did not guarantee correct answers or arbitration. The candidate used fewer answer tokens including the prompt than the base, but the host sent more bytes per task. The extra tool request and its metadata matter even when no text is projected.
+Both models correctly abstained on all 36 unsupported questions with the candidate. This accounts for the higher total scores. On the 16 supported questions the candidate scored 3 and 9, below the base scores of 4 and 11. Each model recognized just one of four conflicts. The candidate exposed no labeled obsolete events. The 1.5B and 7B models still guessed an old value once and twice respectively. The candidate reduced mean answer-model tokens by about 14% versus the base, while the host sent about 1.5% more bytes per question.
+
+### Variation across runs
+
+The two runs had identical event labels per question and condition. In the first run the 1.5B scores in table order were 36, 24, 35 and 40. The 7B scores were 36, 26, 28 and 49. All 56 candidate choices were stable at 1.5B. At 7B three candidate answers changed from correct to incorrect. On `replaced-1` the model selected the previous value despite receiving only the replacement. It answered UNKNOWN on `conflict-2` and `leading-3`. Other arms also changed, including one choice without memory. Tokenized inputs varied between runs. The experiment does not isolate a cause for individual answer changes or establish a general improvement in model quality.
 
 ## What ran
 
@@ -39,7 +43,7 @@ Each question uses all four arms. Execution order rotates. Every arm has a fresh
 | None | Memory reading disabled, no MCP server |
 | Native | Codex reads a prewritten `memory_summary.md` with all events in order |
 | v2 base | [`e9647dd`](https://github.com/veritaswiki/Norma/commit/e9647dd7323ef5888ed2cf7bcb32a75eb45d7558), native reading disabled, one read-only MCP lookup |
-| v2 candidate | [`dab1ec4`](https://github.com/veritaswiki/Norma/commit/dab1ec46e9b3aa7ec60d8bb4d37e1ab35754603a), same lookup and event content, with the new source fields |
+| v2 candidate | [`62e8ae0`](https://github.com/veritaswiki/Norma/commit/62e8ae0419ddb0afa52c87ef34619039aa1a94d3), same lookup and event content, with the new source fields |
 
 All arms disable automatic memory generation. The native arm tests [Codex summary consumption](https://developers.openai.com/codex/memories/). Its seed deliberately includes three distractors per question. The native snapshot has no live file check, and the candidate has structured roles. This comparison includes the effects of input representation and policy. It cannot establish how often a real host would save, select or revise those records.
 
