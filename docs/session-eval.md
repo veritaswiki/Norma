@@ -11,7 +11,7 @@ echo "$out"
 python3 -B scripts/memory_eval/load_probe.py target/release/norma "$out/smoke.jsonl" --rounds 1 --seconds 1
 ```
 
-The [seven transcript tests](../scripts/memory_eval/test_retrieval.py) run at L2. One replays six synthetic queries in both orders with two workers. Each input has 128 sessions and 256 turns. A distinct term occurs in session 117 (zero-based). All six expected sessions ranked first and were visible at 256, 512 and 1,200 tokens in both runs. This checks plumbing for short and long turns, UTF-8, date handling, blinding, ranking and rendering. It gives no estimate of answer quality or public benchmark performance.
+The [retrieval tests](../scripts/memory_eval/test_retrieval.py) run at L2. One replays six synthetic queries in both orders with two workers. Each input has 128 sessions and 256 turns. A distinct term occurs in session 117 (zero-based). All six expected sessions ranked first and were visible at 256, 512 and 1,200 tokens in both runs. This checks plumbing for short and long turns, UTF-8, date handling, blinding, ranking and rendering. It gives no estimate of answer quality or public benchmark performance.
 
 ### What counts as visible
 

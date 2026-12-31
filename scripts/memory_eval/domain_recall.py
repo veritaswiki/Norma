@@ -11,10 +11,12 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import sqlite3
 import tempfile
 from typing import NamedTuple
 
 from .eval_mcp_tool_calling import DEFAULT_BIN, EvalError, McpStdioClient, sanitized_env, validate_binary
+from .retrieval import bm25
 
 SEED = 202606
 BUDGET = 256
@@ -96,12 +98,7 @@ def call(client, tool, **args):
     return result
 
 
-def load_corpus(client, language, seed):
-    targets = {}
-    # Older baselines predate the source field. Discover the contract before
-    # writing, never retry failed writes with weaker trust requirements.
-    schema = next(t["inputSchema"] for t in client.list_tools() if t["name"] == "mem_claim")
-    role = {"source_role": "observation"} if "source_role" in schema["properties"] else {}
+def corpus_rows(language, seed):
     corpus = []
     for i, case in enumerate(CASES):
         if language == "en":
@@ -111,7 +108,16 @@ def load_corpus(client, language, seed):
                            (f"item{2*i+1}.note", case.neighbor_zh, None)])
     corpus.extend((f"widget{i}.option{i}", f"marker{500+i}", None) for i in range(NOISE_COUNT))
     random.Random(seed).shuffle(corpus)
-    for slot, value, key in corpus:
+    return corpus
+
+
+def load_corpus(client, language, seed):
+    targets = {}
+    # Older baselines predate the source field. Discover the contract before
+    # writing, never retry failed writes with weaker trust requirements.
+    schema = next(t["inputSchema"] for t in client.list_tools() if t["name"] == "mem_claim")
+    role = {"source_role": "observation"} if "source_role" in schema["properties"] else {}
+    for slot, value, key in corpus_rows(language, seed):
         claim = call(client, "mem_claim", space=language, slot=slot, value=value,
                      trust="verified", evidence="test:domain", **role)["claim"]
         if key is not None:
@@ -151,6 +157,44 @@ def summarize(rows):
             "mean_tokens": round(sum(r["tokens"] for r in rows) / len(rows), 2)}
 
 
+def lexical_reference(rows, seed):
+    """Use only the text seen by the two engines. Never index the answer key."""
+    modes, negatives, controls = {}, [], []
+    for lang in ("en", "zh"):
+        corpus = corpus_rows(lang, seed)
+        db = sqlite3.connect(":memory:")
+        try:
+            db.execute("CREATE VIRTUAL TABLE docs USING fts5(body)")
+            db.executemany("INSERT INTO docs VALUES (?)", ((f"{s} {v}",) for s, v, _ in corpus))
+            # This stress set intentionally has little lexical overlap.
+            # Check the index with literal probes outside the scored set.
+            for case in CASES:
+                literal = case.slot if lang == "en" else case.chinese
+                matches = bm25(db, literal, limit=K)
+                controls.append(any(corpus[n][2] == case.slot for n in matches))
+            for row in rows:
+                if row["space"] != lang:
+                    continue
+                ids = bm25(db, row["query"], limit=K)
+                rank = next((i for i, n in enumerate(ids, 1) if corpus[n][2] == row["case"]), None)
+                modes.setdefault(row["mode"], []).append(rank)
+            for query in NEGATIVES:
+                if bm25(db, query, limit=K):
+                    negatives.append(dict(space=lang, query=query))
+        finally:
+            db.close()
+
+    def counts(ranks):
+        return dict(queries=len(ranks), top1=ranks.count(1),
+                    **{"recall@5": sum(r is not None and r <= 5 for r in ranks),
+                       "found@8": sum(r is not None for r in ranks)})
+
+    return dict(sqlite=sqlite3.sqlite_version, modes={k: counts(v) for k, v in modes.items()},
+                total=counts([r for ranks in modes.values() for r in ranks]),
+                literal_controls=len(controls), literal_found=sum(controls),
+                negative_queries=2 * len(NEGATIVES), negative_hits=negatives)
+
+
 def evaluate(binary, seed=SEED):
     rows, false_positives = [], []
     with tempfile.TemporaryDirectory(prefix="norma-domain-") as root:
@@ -164,7 +208,7 @@ def evaluate(binary, seed=SEED):
                 for case in CASES:
                     query = case.chinese if mode == "zh_to_en" else case.paraphrase
                     row = measure(client, lang, case, query, targets[lang][case.slot])
-                    rows.append(dict(mode=mode, **row))
+                    rows.append(dict(mode=mode, space=lang, **row))
             for lang in targets:
                 for query in NEGATIVES:
                     frame = call(client, "mem_project", space=lang, query=query, limit=K, max_tokens=BUDGET)
@@ -186,10 +230,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--seed", type=int, default=SEED, help="corpus insertion order")
-    parser.add_argument("--check", action="store_true", help="fail if the expected fact is not first and visible or a negative query returns hits")
+    parser.add_argument("--check", action="store_true", help="fail on a missing first or visible target or any non-silent negative")
+    parser.add_argument("--bm25", action="store_true", help="also rank the same documents with SQLite FTS5 (retrieval only)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     result = evaluate(str(args.bin.resolve()), args.seed)
+    if args.bm25:
+        result["bm25"] = lexical_reference(result["details"], args.seed)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
@@ -199,6 +246,8 @@ def main():
             if row["outcome"] != "hit":
                 print(row["mode"], row["case"], row["outcome"], row["rank"], row["first"])
         print("False positives", result["false_positives"])
+        if args.bm25:
+            print("SQLite BM25", result["bm25"])
     return int(args.check and not result["ok"])
 
 

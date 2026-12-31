@@ -6,12 +6,25 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.memory_eval import conflict_evidence, retrieval, score_long
+from scripts.memory_eval import conflict_evidence, domain_recall, retrieval, score_long
 
 BIN = str(Path(os.environ.get("NORMA_BIN", "target/release/norma")).resolve())
 
 
 class SessionRetrieval(unittest.TestCase):
+    def test_domain_reference_ranks_text_without_label_leakage(self):
+        label = domain_recall.CASES[0].slot
+        control = [dict(mode="literal", space="en", query=label, case=label),
+                   dict(mode="opaque", space="zh", query=label, case=label)]
+        for seed in (1, 2):
+            report = domain_recall.lexical_reference(control, seed)
+            self.assertEqual(2, report["total"]["queries"])
+            self.assertEqual(2 * len(domain_recall.CASES), report["literal_controls"])
+            self.assertEqual(report["literal_controls"], report["literal_found"])
+            self.assertEqual(1, report["modes"]["literal"]["top1"])
+            self.assertEqual(0, report["modes"]["opaque"]["found@8"])
+            self.assertEqual(2 * len(domain_recall.NEGATIVES), report["negative_queries"])
+
     def test_blinding_discards_labels_and_future_turns(self):
         row = {
             "question": "What was the port?",

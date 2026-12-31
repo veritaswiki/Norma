@@ -74,7 +74,7 @@ python3 -B scripts/verify-norma.py --tier l3 --include-perf --include-offline-sy
 python3 -B -m scripts.memory_eval.domain_recall --check
 ```
 
-`--include-offline-sync` runs the optional GnuPG (`gpgconf`, `--assert-signer`) rehearsal (`31` checks total); omit it when GnuPG is unavailable to run the standard `30`-check L3 + performance suite.
+`--include-offline-sync` runs the optional GnuPG (`gpgconf`, `--assert-signer`) rehearsal for a total of `34` checks. The standard L3 + performance run without GnuPG has `33` checks.
 
 Or run `norma-eval` directly after building in `--release` mode:
 
@@ -98,6 +98,10 @@ The Linux `l0`–`l3` checks below ran on `bc47bda` (2026-12-30) with Blood `0.0
 | G01–G25 and simulated power loss | 25/25 gates passed. 21 I/O edges, 688 recovery checks, and expanded same-handle `FaultFs` matrix |
 | [Local Linux candidate](docs/source-preview.md#test-a-local-linux-candidate) | On `bc47bda` (same Linux host), fresh-compiler/cache clean rebuilds produced 5 byte-identical files (binary, `.pyz`, `.mcpb` and checksums; second release host pending). Restart probe (`50` stores, `8,750` pairs, `0` diffs) and 4-client load (`45` cases, `45,000` requests, `0` timeouts/drops) passed |
 | Hosted macOS Apple Silicon | On `bc47bda` (2026-12-30, macOS `26.6.2` `Darwin arm64`, Blood `0.0.26`): dual native builds produced byte-identical preview archives; checksum, `codesign --verify --strict` (ad hoc only; no Developer ID signing or Apple notarization) and arm64 UUID passed; `41` client+UUID, `17` AMB (`0` skipped, exit `0`) and Codex CLI `0.180.0` lifecycle passed. Full macOS L3 not run |
+
+### Current v2 memory decisions
+
+The [paired local benchmark](docs/decision-eval.md) compares no memory, a preloaded Codex summary, v2 at `e9647dd` and the updated v2 engine on identical synthetic questions. L2 tests the live MCP projection and replays both sets of recorded choices without downloading a model. The public PersonaMem result below remains historical.
 
 ### Historical v0.4.3 Strict Fair Benchmarks (Rust baseline vs BM25)
 

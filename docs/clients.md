@@ -6,6 +6,18 @@ Use the [v2 candidate guide](source-preview.md#test-a-local-linux-candidate) or 
 
 Linux x86-64 上已在临时配置中通过 Codex CLI 0.180.0 app-server 调用 `mem_claim`、`mem_project`、`mem_deref` 和 `mem_inspect`，并在重启后读回更新。安装包测试会清理临时注册，模拟失败升级并比对卸载前后的库内容。MCPB 内的程序还通过了含空格路径下的 CLI 和 stdio 进程测试。此处未验证其他图形客户端或模型自主选用工具。
 
+### Keeping one source of memory per task
+
+Registering the stdio server makes tools available. Norma does not install a startup hook. A client should make a targeted `mem_project` request only when the task needs prior context. Bind the current workspace, repo, branch, directory, user and task before calling it. Pass only `full_text` into a custom prompt and skip the message when empty. The complete MCP response still has protocol overhead. Record the returned IDs separately so that a user can inspect or [withdraw a claim](mcp.md#withdrawing-an-injected-fact). On a clipped receipt, show that the list is incomplete.
+
+Keep durable project rules in `AGENTS.md` or `CLAUDE.md`. Do not mirror them into claims or feed a recalled block back to another learner. A current instruction or checked-in policy takes precedence over suggestions from memory. Pause for a decision if they conflict. A prior exception cannot authorize a later action.
+
+For a controlled Norma-only session, set `use_memories = false` and `generate_memories = false` under `[memories]` in an isolated [Codex profile](https://developers.openai.com/codex/memories/). For [Claude Code](https://code.claude.com/docs/en/memory), a project can opt out via `"autoMemoryEnabled": false`. These are host choices. Norma does not edit either setting or deduplicate another host's private context.
+
+为当前任务选择一种记忆来源。注册 MCP 不会安装自动注入钩子。按需查询时传入当前作用域，正文为空就跳过注入。宿主可把实际发送给模型的 ID 与工具返回清单一起保存，便于追溯。不要将项目规则、其他宿主的自动摘要或上一次检索结果重复写回。
+
+### Checking the Linux client
+
 Run the following after building the Linux candidate. The preview script skips Codex registration when the CLI is absent. The replay uses local stdio and synthetic inputs. It requires no model credentials.
 
 ```bash

@@ -74,7 +74,7 @@ python3 -B scripts/verify-norma.py --tier l3 --include-perf --include-offline-sy
 python3 -B -m scripts.memory_eval.domain_recall --check
 ```
 
-其中 `--include-offline-sync` 为可选的 GnuPG（`gpgconf`、`--assert-signer`）离线同步演练（合计 `31` 项）；不具备 GnuPG 条件时省略该参数，即为标准含性能检查的 `30` 项。
+其中 `--include-offline-sync` 为可选的 GnuPG（`gpgconf`、`--assert-signer`）离线同步演练（合计 `34` 项）。不具备 GnuPG 条件时省略该参数，含性能检查共 `33` 项。
 
 或单独运行 `--release` 构建的 `norma-eval`：
 
@@ -98,6 +98,10 @@ blood build --frozen --release norma_eval.main -o target/release/norma-eval
 | G01–G25 与模拟断电 | 25/25 通过，21 条 I/O 边界、688 次恢复校验及扩展同句柄 `FaultFs` 矩阵 |
 | [Linux 本地候选包](docs/source-preview.md#test-a-local-linux-candidate) | 在 `bc47bda` 上，同一 Linux 主机全新编译器与缓存复构产出 5 个文件逐字节一致（二进制、`.pyz`、`.mcpb` 及两份摘要；第二台发布主机待测）。重启一致性（50 库、8,750 对响应 0 差异）与 4 客户端负载（45 组、45,000 次请求 0 超时/0 丢弃）全部通过 |
 | 托管 macOS Apple Silicon | 在 `bc47bda`（2026-12-30，macOS `26.6.2` `Darwin arm64`，Blood `0.0.26`）上：双原生构建预览包逐字节一致，摘要、`codesign --verify --strict`（仅临时签名完整性，未做 Developer ID 签名或 Apple 公证）与 arm64 UUID 通过；41 项客户端+UUID、17 项 AMB（0 跳过，退出码 0）及 Codex CLI `0.180.0` 全流程通过。未跑 Mac 全套 L3 |
+
+### 当前 v2 的记忆决策对照
+
+[本地配对评测](docs/decision-eval.md)让无记忆、预置 Codex 原生摘要、原 v2（`e9647dd`）和修改后的 v2 回答同一组合成问题。L2 使用真实 MCP 校验投影，并离线复算两组模型的选项和各项成本，无需下载模型。下方 PersonaMem 数据仍属历史版本。
 
 ### 历史基线 · v0.4.3 固定条件评测（Rust 基线对比 BM25）
 

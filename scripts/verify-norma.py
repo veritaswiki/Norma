@@ -229,11 +229,26 @@ def build_plan(
                     needs_norma_bin=True,
                 ),
                 CheckSpec(
+                    "decision-projection",
+                    "l2",
+                    [sys.executable, "-B", "scripts/memory_eval/decision_bench.py", "--candidate", norma_bin,
+                     "--check"],
+                    needs_norma_bin=True,
+                ),
+                *[
+                    CheckSpec(
+                        f"eval-decision-replay-{name}", "l2",
+                        [sys.executable, "-B", "scripts/memory_eval/decision_recording.py",
+                         f"scripts/fixtures/decisions/{name}.json", "--evaluator", eval_bin],
+                    )
+                    for name in ("qwen15", "qwen7")
+                ],
+                CheckSpec(
                     "domain-recall",
                     "l2",
                     [
                         sys.executable, "-B", "-m", "scripts.memory_eval.domain_recall",
-                        "--bin", norma_bin, "--check", "--json",
+                        "--bin", norma_bin, "--check", "--bm25", "--json",
                     ],
                     needs_norma_bin=True,
                 ),
@@ -261,6 +276,7 @@ def build_plan(
                     [
                         sys.executable, "-B", "-m", "unittest", "-v",
                         "scripts/memory_eval/test_v2_eval_scripts.py",
+                        "scripts/memory_eval/test_decision_bench.py",
                     ],
                     needs_norma_bin=True,
                 ),

@@ -32,7 +32,7 @@ Choose a tier in [the verifier](scripts/verify-norma.py) that covers the change.
 | --- | --- |
 | `l0` | Architecture, frozen dependency check, lint, Python hygiene, release and MCP parity, MCP documentation and Codex tool names |
 | `l1` | Package tests and seeded property tests |
-| `l2` | Frozen release builds, multi-client CLI/MCP tests, Truth-Decay, G01–G10, memory value, [bilingual domain recall](docs/domain-recall.md), state replay, [transcript retrieval](docs/session-eval.md), AMB adapter, MCP tool calling, and `test_v2_eval_scripts.py` (including a 2-trial `restart_probe` smoke test) |
+| `l2` | Frozen release builds, multi-client CLI/MCP tests, Truth-Decay, G01–G10, memory value, [bilingual domain recall](docs/domain-recall.md), state replay, [live projection and offline decision replay](docs/decision-eval.md), [transcript retrieval](docs/session-eval.md), AMB adapter, MCP tool calling, and `test_v2_eval_scripts.py` (including a 2-trial `restart_probe` smoke test) |
 | `l3` | Release property and evaluation package tests, G11–G25 and the simulated power-loss sweep |
 
 ```bash

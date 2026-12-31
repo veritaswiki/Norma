@@ -6,8 +6,8 @@ Run from the repository root after the [source build](../README.md#try-the-cli).
 
 ```bash
 python3 -B -m scripts.memory_eval.domain_recall --check
-python3 -B -m scripts.memory_eval.domain_recall --seed 202606 --json > target/domain.json
-jq '.modes, .total, .false_positives, (.details[] | select(.outcome != "hit"))' target/domain.json
+python3 -B -m scripts.memory_eval.domain_recall --seed 202606 --bm25 --json > target/domain.json
+jq '.modes, .total, .false_positives, .bm25, (.details[] | select(.outcome != "hit"))' target/domain.json
 ```
 
 `--check` requires the expected claim to rank first and appear in the 256-token context for every positive prompt. Negative prompts must have no ranked hits, no rendered text, no emitted IDs and zero context tokens. Without this flag the command reports misses and can measure an earlier binary. To rebuild the reference revision in a temporary directory, use Blood 0.0.26 and a separate compiler database.
@@ -25,7 +25,22 @@ jq '.modes, .total, .false_positives, (.details[] | select(.outcome != "hit"))' 
 )
 ```
 
-## Results · 合成集结果
+## Query-scoped projection · 当前 v2 对照
+
+Use the same harness for both source builds. Pass `--bin` to select the freshly built CLI for each revision. Use `--check` on the candidate. The original `e9647dd` fails the new silence assertion, so use the reporting command above to see every error on that baseline.
+
+| Synthetic retrieval, seed 202606 | First and visible | Nonempty negative prompts | Mean positive context estimate |
+| --- | ---: | ---: | ---: |
+| v2 at `e9647dd` | 48/48 | 16/16 | 210.29 tokens |
+| Query-scoped v2 | 48/48 | 0/16 | 94.79 tokens |
+
+Each build saw the same 48 questions and 16 negative probes in eight insertion orders (seeds 202606–202613). Rankings at position one and the counts of negative failures were stable. The original returned an unrelated prefix even with no ranked result. This estimate measures the rendered body. See [paired memory decisions](decision-eval.md) for measured model tokens and answer quality.
+
+The optional `--bm25` reference uses SQLite 3.46.1 FTS5 with its default tokenizer and the [session harness's BM25 query](../scripts/memory_eval/retrieval.py). It indexes the same shuffled slots and values, excluding target labels. It found 0/48 at eight on the deliberately nonliteral and cross-language probes. It returned no hits on the 16 negatives and found 32/32 separate literal controls at eight. This small vocabulary regression set helped develop Norma's concept mappings. It favors those mappings and cannot measure general retrieval quality or answer the historical PersonaMem question. The lexical reference has no projection or model stage.
+
+本组只检验双语改写、精确检索和空结果，使用的词表曾用于开发。八种顺序复用同一批题，不能据此推断公开问答成绩。历史版本的对照保留在下面。
+
+## Earlier concept expansion · 历史词表对照
 
 The left number uses the original v2 checkout at `d1410c5` with 184 built-in concepts. The right number uses the updated v2 tree with 199 concepts. Both report version 2.0.0. Reports include the executable SHA-256 and insertion seed. The only language resources are [the built-in tables](../packages/norma_core/concepts.blood).
 
