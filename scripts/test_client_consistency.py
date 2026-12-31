@@ -1602,6 +1602,48 @@ class ClientConsistency(unittest.TestCase):
                         assert_delta(client)
                     self.assertEqual(fingerprint(self.store), before)
 
+    def test_drift_alongside_an_independent_retraction(self):
+        """Retracting B does not suppress the expiry of concurrent A; retracting A does."""
+        slot = "cfg.endpoint"
+        for retract_lease in (False, True):
+            space = "retract_lease" if retract_lease else "retract_other"
+            with self.subTest(space=space):
+                def claim(*flags):
+                    return self.cli("claim", "--space", space, "--slot", slot, *flags)["claim"]
+
+                leased = claim("--value", "leased-value", "--session", "a", "--lease-seconds", "3600")
+                other = claim("--value", "other-value", "--session", "b", "--read-cut-seq", "0")
+                target = leased if retract_lease else other
+                revocation = claim("--kind", "retract", "--causes", target["id"])
+                self.assertEqual(revocation["causes"], [target["id"]])
+                head = self.cli("inspect", "--space", space)["head_seq"]
+                expiry = leased["anchors"][0]["lease_until_ms"]["unix_ms"]
+                self.assertLess(revocation["created_ms"], expiry)
+                before = fingerprint(self.store)
+                with self.mcp(read_only=True) as client:
+                    def delta(cursor, when):
+                        data = self.call(client, "mem_project", space=space, query=slot,
+                                         since_seq=cursor, as_of_ms=when, verbose=True)
+                        projected = self.cli("project", "--space", space, "--query", slot,
+                                             "--since-seq", str(cursor), "--as-of-ms", str(when))
+                        self.assertEqual(data["delta_since_block"], projected["delta_since_block"])
+                        return data["delta_since_block"]
+
+                    self.assertIn("unchanged=true", delta(head, expiry - 1))
+                    for cursor in (head, head - 1):
+                        block = delta(cursor, expiry)
+                        self.assertNotIn("leased-value", block)
+                        if retract_lease:
+                            self.assertNotIn("^ DRIFTED", block)
+                            self.assertNotIn(leased["id"][:11], block)
+                        else:
+                            self.assertEqual(block.count("^ DRIFTED"), 1, block)
+                            self.assertIn(f"^ DRIFTED [{leased['id'][:11]}] {slot}", block)
+                            self.assertIn(f"- [{revocation['id'][:11]} ", block)
+                            self.assertNotIn(other["id"][:11], block)
+                            self.assertNotIn("other-value", block)
+                self.assertEqual(fingerprint(self.store), before)
+
     def test_drift_omits_superseded_retracted_and_other_space_claims(self):
         # Controls: 1-tip full drift, 3->2 contested, superseded/retracted/other-space not leaked.
         sp = "r68ctrl"

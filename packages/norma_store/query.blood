@@ -440,20 +440,20 @@ priv fn compute_frontier_deltas(
             let has_set_claim = for pc in post_slice { if pc.scope == scope && pc.slot == slot && is_claim_set_fact(pc) { break true } } else { false }
             if !has_set_claim { continue }
         }
-        let has_new_seq = for c in post_slice { if c.seq > base_seq && !(eff_as_of is .Some(cut) && c.created_ms > cut) { break true } } else { false }
         let post_fl = norma_core.fold_space(req.space, post_slice.view_of(), rc)
         let .Some(post_fr) = post_fl.frontiers.get_cloned_str(sk) else { continue }
         let post_is_set = match post_fr { .Active { tips } => !tips.is_empty() && is_claim_set_fact(tips[0]), _ => false }
         if !post_is_set && !scope_wins { continue }
+        // Drift belongs to individual causal tips, even when the only remaining
+        // live tip retracts a different branch. The fold excludes dominated tips.
+        push_slot_drifted_deltas(req.space, scope, slot, eff_as_of, post_slice.view_of(), post_fl.drifted_ids, mut deltas)
+        if post_fr is .Drifted { .. } { continue }
+        let has_new_seq = for c in post_slice { if c.seq > base_seq && !(eff_as_of is .Some(cut) && c.created_ms > cut) { break true } } else { false }
         let pre_opt: Option<norma_core.SlotFrontier> = if has_new_seq {
             let pre_slice: Vec<norma_core.Claim> = []; for c in post_slice { if c.seq <= base_seq { pre_slice.push(c.clone()) } }
             let pre_fl = norma_core.fold_space(req.space, pre_slice.view_of(), rc)
             pre_fl.frontiers.get_cloned_str(sk)
         } else {
-            if post_fr is .Drifted { tips } {
-                for tip in tips { deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(tip.clone()) }) }
-                continue
-            }
             let min_exp: Option<i64> = .None
             for c in post_slice {
                 if eff_as_of is .Some(cut) && c.created_ms > cut { continue }
@@ -478,7 +478,6 @@ priv fn compute_frontier_deltas(
         }
         match post_fr {
             .Active { tips } => if !tips.is_empty() {
-                push_slot_drifted_deltas(req.space, scope, slot, eff_as_of, post_slice.view_of(), post_fl.drifted_ids, mut deltas)
                 if is_claim_set_fact(tips[0]) {
                     let pre_tip_ids: Set<str> = Set.new()
                     if pre_opt is .Some(.Active { tips: ptips }) {
@@ -498,12 +497,10 @@ priv fn compute_frontier_deltas(
                 }
             }
             .Contested { conflict_id, tips } => if !tips.is_empty() {
-                push_slot_drifted_deltas(req.space, scope, slot, eff_as_of, post_slice.view_of(), post_fl.drifted_ids, mut deltas)
                 deltas.push(norma_core.FrontierDelta { kind: .Contested, slot: slot.clone(), conflict: .Some(norma_core.ContestedNotice { slot: slot.clone(), conflict_id: conflict_id.clone(), count: tips.len(), tips: tips.clone() }) })
             }
-            .Drifted { tips } => for tip in tips { deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(tip.clone()) }) }
             .Retracted => { let ret_c: Option<norma_core.Claim> = .None; for c in post_slice { if c.slot == slot && c.scope == scope && !(eff_as_of is .Some(cut) && c.created_ms > cut) && c.payload is .Retract { .. } { ret_c = .Some(c.clone()) } }; deltas.push(norma_core.FrontierDelta { kind: .Retracted, slot: slot.clone(), claim: move ret_c }) }
-            .Tentative { .. } => ()
+            .Drifted { .. } | .Tentative { .. } => ()
         }
     }
     deltas
