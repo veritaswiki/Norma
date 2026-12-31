@@ -1540,6 +1540,107 @@ class ClientConsistency(unittest.TestCase):
             # Missing blob handle returns specific error message
             self.call(client, "mem_claim", slot="b.miss", kind="blob", value="b3:" + "f" * 64, error="blob not found")
 
+    def test_r68_two_tip_single_slot_drift_lease_and_file_anchor(self):
+        # R68-P3-5(a): 2-tip Single-slot drift emits ^ DRIFTED for the expired/drifted tip
+        # in both write orders (first drifts / second drifts), at since_seq == head and head > since_seq.
+        for first_drifts in (True, False):
+            with self.subTest(kind="lease", first_drifts=first_drifts):
+                space = f"r68l_{int(first_drifts)}"
+                d_val, l_val = "secret_exp_val", "keep_live_val"
+                if first_drifts:
+                    drifted = self.cli("claim", "--space", space, "--slot", "svc.ep", "--value", d_val,
+                                       "--session", "s1", "--lease-seconds", "0")["claim"]
+                    self.cli("claim", "--space", space, "--slot", "svc.ep", "--value", l_val,
+                             "--session", "s2", "--read-cut-seq", "0")
+                else:
+                    self.cli("claim", "--space", space, "--slot", "svc.ep", "--value", l_val,
+                             "--session", "s1")
+                    drifted = self.cli("claim", "--space", space, "--slot", "svc.ep", "--value", d_val,
+                                       "--session", "s2", "--lease-seconds", "0", "--read-cut-seq", "0")["claim"]
+                head = self.cli("inspect", "--space", space)["head_seq"]
+                with self.mcp(read_only=True) as client:
+                    p1 = self.call(client, "mem_project", space=space, query="svc.ep",
+                                   since_seq=head, verbose=True)
+                d1 = p1["delta_since_block"]
+                self.assertEqual(d1.count("^ DRIFTED"), 1, d1)
+                self.assertIn(drifted["id"][:11], d1)
+                self.assertNotIn(d_val, d1)
+                self.assertIn(l_val, d1 + p1["full_text"])
+                # Unrelated slot write advances head > since_seq; still emits exactly 1 ^ DRIFTED.
+                self.cli("claim", "--space", space, "--slot", "other.k", "--value", "u")
+                with self.mcp(read_only=True) as client:
+                    p2 = self.call(client, "mem_project", space=space, query="svc.ep",
+                                   since_seq=head, verbose=True)
+                d2 = p2["delta_since_block"]
+                self.assertEqual(d2.count("^ DRIFTED"), 1, d2)
+                self.assertIn(drifted["id"][:11], d2)
+                self.assertNotIn(d_val, d2)
+
+        # Real FileDigest anchor change in both orders; warm persistent MCP == cold restart MCP, RO unchanged.
+        for first_drifts in (True, False):
+            with self.subTest(kind="file", first_drifts=first_drifts):
+                space = f"r68f_{int(first_drifts)}"
+                ws = self.store.parent / f"r68f-ws-{int(first_drifts)}"
+                ws.mkdir(mode=0o700)
+                cfg = ws / "app.cfg"
+                cfg.write_text("mode=v1\n")
+                d_val, l_val = "anc_exp_val", "anc_live_val"
+                if first_drifts:
+                    drifted = self.cli("claim", "--space", space, "--slot", "cfg.ep", "--value", d_val,
+                                       "--session", "s1", "--workspace-dir", ws, "--anchor-file", "app.cfg")["claim"]
+                    self.cli("claim", "--space", space, "--slot", "cfg.ep", "--value", l_val,
+                             "--session", "s2", "--read-cut-seq", "0")
+                else:
+                    self.cli("claim", "--space", space, "--slot", "cfg.ep", "--value", l_val,
+                             "--session", "s1")
+                    drifted = self.cli("claim", "--space", space, "--slot", "cfg.ep", "--value", d_val,
+                                       "--session", "s2", "--read-cut-seq", "0",
+                                       "--workspace-dir", ws, "--anchor-file", "app.cfg")["claim"]
+                head = self.cli("inspect", "--space", space)["head_seq"]
+                before = fingerprint(self.store)
+                with self.mcp(read_only=True) as warm:
+                    pre = self.call(warm, "mem_project", space=space, query="cfg.ep",
+                                    since_seq=head, check_anchors=True, workspace_dir=str(ws), verbose=True)
+                    self.assertIn("unchanged=true", pre["delta_since_block"])
+                    cfg.write_text("mode=v2\n")
+                    post_warm = self.call(warm, "mem_project", space=space, query="cfg.ep",
+                                          since_seq=head, check_anchors=True, workspace_dir=str(ws), verbose=True)
+                with self.mcp(read_only=True) as cold:
+                    post_cold = self.call(cold, "mem_project", space=space, query="cfg.ep",
+                                          since_seq=head, check_anchors=True, workspace_dir=str(ws), verbose=True)
+                self.assertEqual(fingerprint(self.store), before)
+                self.assertEqual(post_warm["delta_since_block"], post_cold["delta_since_block"])
+                self.assertEqual(post_warm["delta_since_block"].count("^ DRIFTED"), 1)
+                self.assertIn(drifted["id"][:11], post_warm["delta_since_block"])
+                self.assertNotIn(d_val, post_warm["delta_since_block"])
+                self.assertIn(l_val, post_warm["delta_since_block"] + post_warm["full_text"])
+
+        # Controls: 1-tip full drift, 3->2 contested, superseded/retracted/other-space not leaked.
+        sp = "r68ctrl"
+        solo = self.cli("claim", "--space", sp, "--slot", "c.solo", "--value", "s",
+                        "--lease-seconds", "0")["claim"]
+        self.cli("claim", "--space", sp, "--slot", "c.c3", "--value", "a", "--session", "s1")
+        self.cli("claim", "--space", sp, "--slot", "c.c3", "--value", "b", "--session", "s2")
+        c3d = self.cli("claim", "--space", sp, "--slot", "c.c3", "--value", "c_exp",
+                       "--session", "s3", "--lease-seconds", "0", "--read-cut-seq", "0")["claim"]
+        old_l = self.cli("claim", "--space", sp, "--slot", "c.sup", "--value", "old",
+                         "--lease-seconds", "0")["claim"]
+        self.cli("claim", "--space", sp, "--slot", "c.sup", "--value", "new", "--causes", old_l["id"])
+        ret_l = self.cli("claim", "--space", sp, "--slot", "c.ret", "--value", "ret",
+                         "--lease-seconds", "0")["claim"]
+        self.cli("claim", "--space", sp, "--slot", "c.ret", "--kind", "retract", "--causes", ret_l["id"])
+        other_sp = self.cli("claim", "--space", "r68other", "--slot", "c.xs", "--value", "xs",
+                            "--lease-seconds", "0")["claim"]
+        head = self.cli("inspect", "--space", sp)["head_seq"]
+        with self.mcp(read_only=True) as client:
+            pc = self.call(client, "mem_project", space=sp, query="c", since_seq=head, verbose=True)
+        dc = pc["delta_since_block"]
+        self.assertIn(f"^ DRIFTED [{solo['id'][:11]}] c.solo", dc)
+        self.assertIn(f"^ DRIFTED [{c3d['id'][:11]}] c.c3", dc)
+        self.assertIn("! ", dc)
+        for hidden in (old_l["id"][:11], ret_l["id"][:11], other_sp["id"][:11]):
+            self.assertNotIn(hidden, dc)
+
 
 if __name__ == "__main__":
     unittest.main()

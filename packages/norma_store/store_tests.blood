@@ -3859,3 +3859,191 @@ test "R68-P3-7 JSON rejects raw control bytes and parse_blobs_catalog handles 51
         assert (try parse_blobs_catalog(mid_b.view_of(), false)) is .Err(StoreError.RebuildRequired { .. })
     }
 }
+
+test "R68-P3-5a 2-tip Single-slot drift emits surviving update and single DRIFTED in both orders with controls" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // (1) Lease expiry in both write orders (first drifts / second drifts), at since_seq == head and head > since_seq
+        for first_drifts in [true, false] {
+            let sp = if first_drifts { "sp_l_first" } else { "sp_l_second" }
+            let d = if first_drifts { "/r68f-lease-0" } else { "/r68f-lease-1" }
+            let s = Store.open(d, StoreConfig {})?
+            defer Store.close(move s)
+            let c1 = s.claim(ClaimRequest {
+                space: sp.clone(), slot: "svc.endpoint",
+                payload: .Fact { value: "secret_drift_val1", value_type: .Text, cardinality: .Single },
+                session: "s1",
+                anchors: if first_drifts { [.LeaseUntilMs { unix_ms: 2_000i64 }] } else { [] },
+                now_ms: .Some(1_000i64),
+            })?.claim
+            let c2 = s.claim(ClaimRequest {
+                space: sp.clone(), slot: "svc.endpoint",
+                payload: .Fact { value: "live_survive_val2", value_type: .Text, cardinality: .Single },
+                session: "s2",
+                anchors: if first_drifts { [] } else { [.LeaseUntilMs { unix_ms: 2_000i64 }] },
+                now_ms: .Some(1_100i64),
+            })?.claim
+            let drifted_c = if first_drifts { c1.clone() } else { c2.clone() }
+            let drifted_val = if first_drifts { "secret_drift_val1" } else { "live_survive_val2" }
+            let live_val = if first_drifts { "live_survive_val2" } else { "secret_drift_val1" }
+            let h = s.head_seq()
+
+            // Before expiry: unchanged=true, no ^ DRIFTED
+            let p_pre = s.project(ProjectRequest { space: sp.clone(), query: "svc.endpoint", since_seq: .Some(h), now_ms: .Some(1_500i64) })?
+            assert std.text.contains(p_pre.delta_since_block, "unchanged=true")
+            assert count_substr(p_pre.delta_since_block, "^ DRIFTED") == 0u64
+
+            // After expiry at since_seq == head: exactly 1 ^ DRIFTED, drifted short_id, value absent, surviving visible
+            let p_post = s.project(ProjectRequest { space: sp.clone(), query: "svc.endpoint", since_seq: .Some(h), now_ms: .Some(2_500i64) })?
+            assert count_substr(p_post.delta_since_block, "^ DRIFTED") == 1u64
+            assert std.text.contains(p_post.delta_since_block, "^ DRIFTED [${drifted_c.short_id()}] svc.endpoint")
+            assert !std.text.contains(p_post.delta_since_block, drifted_val)
+            assert std.text.contains(p_post.delta_since_block, live_val) || std.text.contains(p_post.full_text, live_val)
+            assert std.text.contains(p_post.delta_since_block, "~ ") || std.text.contains(p_post.delta_since_block, "+ ")
+
+            // With unrelated slot written after h (head > since_seq): still emits exactly 1 ^ DRIFTED
+            let _ = s.claim(ClaimRequest {
+                space: sp.clone(), slot: "other.slot",
+                payload: .Fact { value: "unrelated", value_type: .Text, cardinality: .Single },
+                now_ms: .Some(2_600i64),
+            })?
+            let p_unrel = s.project(ProjectRequest { space: sp.clone(), query: "svc.endpoint", since_seq: .Some(h), now_ms: .Some(2_700i64) })?
+            assert count_substr(p_unrel.delta_since_block, "^ DRIFTED") == 1u64
+            assert std.text.contains(p_unrel.delta_since_block, "^ DRIFTED [${drifted_c.short_id()}] svc.endpoint")
+            assert !std.text.contains(p_unrel.delta_since_block, drifted_val)
+            // Repeat poll at new head: stateless since_seq still reports the 1 active drift (never duplicated)
+            let p_rep = s.project(ProjectRequest { space: sp.clone(), query: "svc.endpoint", since_seq: .Some(s.head_seq()), now_ms: .Some(2_800i64) })?
+            assert count_substr(p_rep.delta_since_block, "^ DRIFTED") == 1u64
+            // Clean space with no expired lease returns unchanged=true and 0 ^ DRIFTED
+            let _ = s.claim(ClaimRequest {
+                space: "${sp}_clean", slot: "svc.ok",
+                payload: .Fact { value: "steady", value_type: .Text, cardinality: .Single },
+                now_ms: .Some(2_700i64),
+            })?
+            let p_clean = s.project(ProjectRequest { space: "${sp}_clean", query: "svc.ok", since_seq: .Some(s.head_seq()), now_ms: .Some(2_800i64) })?
+            assert std.text.contains(p_clean.delta_since_block, "unchanged=true")
+            assert count_substr(p_clean.delta_since_block, "^ DRIFTED") == 0u64
+        }
+
+        // (2) Real FileDigest anchor change in both orders; warm handle == cold Store.open_ro
+        for first_drifts in [true, false] {
+            let ws = if first_drifts { "/r68f-ws-0" } else { "/r68f-ws-1" }
+            let d = if first_drifts { "/r68f-file-0" } else { "/r68f-file-1" }
+            std.sys.Fs.create_dir_mode(ws, 0o700u32)?
+            let fp = std.path.join(ws, "cfg.txt")
+            write_atomic_durable(fp, b"v1-content\n", 0o600u32, .Stable)?
+            let h_v1 = hash_file_anchor("cfg.txt", .Some(ws.clone()))?
+            let (h, drifted_id, warm_delta) = {
+                let s = Store.open(d, StoreConfig {})?
+                defer Store.close(move s)
+                let c1 = s.claim(ClaimRequest {
+                    slot: "cfg.mode",
+                    payload: .Fact { value: "anc_drift_v1", value_type: .Text, cardinality: .Single },
+                    session: "s1",
+                    anchors: if first_drifts { [.FileDigest { path: "cfg.txt", blake3_hex: h_v1.clone() }] } else { [] },
+                    now_ms: .Some(1_000i64),
+                })?.claim
+                let c2 = s.claim(ClaimRequest {
+                    slot: "cfg.mode",
+                    payload: .Fact { value: "anc_keep_v2", value_type: .Text, cardinality: .Single },
+                    session: "s2",
+                    anchors: if first_drifts { [] } else { [.FileDigest { path: "cfg.txt", blake3_hex: h_v1.clone() }] },
+                    now_ms: .Some(1_100i64),
+                })?.claim
+                let head = s.head_seq()
+                let p_ok = s.project(ProjectRequest {
+                    query: "cfg.mode", since_seq: .Some(head), check_anchors: true, workspace_dir: .Some(ws.clone()), now_ms: .Some(1_500i64),
+                })?
+                assert std.text.contains(p_ok.delta_since_block, "unchanged=true")
+                write_atomic_durable(fp, b"v2-changed\n", 0o600u32, .Stable)?
+                let p_warm = s.project(ProjectRequest {
+                    query: "cfg.mode", since_seq: .Some(head), check_anchors: true, workspace_dir: .Some(ws.clone()), now_ms: .Some(1_600i64),
+                })?
+                let did = if first_drifts { c1.short_id() } else { c2.short_id() }
+                assert count_substr(p_warm.delta_since_block, "^ DRIFTED") == 1u64
+                assert std.text.contains(p_warm.delta_since_block, "^ DRIFTED [$did] cfg.mode")
+                assert !std.text.contains(p_warm.delta_since_block, if first_drifts { "anc_drift_v1" } else { "anc_keep_v2" })
+                (head, did, p_warm.delta_since_block)
+            }
+            let ro = Store.open_ro(d)?
+            defer Store.close(move ro)
+            let p_cold = ro.project(ProjectRequest {
+                query: "cfg.mode", since_seq: .Some(h), check_anchors: true, workspace_dir: .Some(ws), now_ms: .Some(1_600i64),
+            })?
+            assert p_cold.delta_since_block == warm_delta
+            assert std.text.contains(p_cold.delta_since_block, drifted_id)
+        }
+
+        // (3) Controls: 1-tip full drift, 3->2 contested, historical superseded/retracted, as_of_ms, cross-space/scope
+        {
+            let s = Store.open("/r68f-ctrl", StoreConfig {})?
+            defer Store.close(move s)
+            // 1-tip full drift
+            let solo = s.claim(ClaimRequest {
+                slot: "ctrl.solo", payload: .Fact { value: "solo_v", value_type: .Text, cardinality: .Single },
+                anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }], now_ms: .Some(1_000i64),
+            })?.claim
+            // 3->2 contested
+            let _ = s.claim(ClaimRequest {
+                slot: "ctrl.c3", payload: .Fact { value: "a", value_type: .Text, cardinality: .Single },
+                session: "s1", now_ms: .Some(1_000i64),
+            })?
+            let _ = s.claim(ClaimRequest {
+                slot: "ctrl.c3", payload: .Fact { value: "b", value_type: .Text, cardinality: .Single },
+                session: "s2", now_ms: .Some(1_050i64),
+            })?
+            let c3d = s.claim(ClaimRequest {
+                slot: "ctrl.c3", payload: .Fact { value: "c_exp", value_type: .Text, cardinality: .Single },
+                session: "s3", anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }], now_ms: .Some(1_100i64),
+            })?.claim
+            // Historical superseded leased claim (must NOT leak)
+            let old_l = s.claim(ClaimRequest {
+                slot: "ctrl.sup", payload: .Fact { value: "old_l", value_type: .Text, cardinality: .Single },
+                anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }], now_ms: .Some(1_000i64),
+            })?.claim
+            let _ = s.claim(ClaimRequest {
+                slot: "ctrl.sup", payload: .Fact { value: "new_ok", value_type: .Text, cardinality: .Single },
+                causes: [old_l.id.clone()], now_ms: .Some(1_500i64),
+            })?
+            // Retracted leased claim (must NOT leak)
+            let ret_l = s.claim(ClaimRequest {
+                slot: "ctrl.ret", payload: .Fact { value: "ret_l", value_type: .Text, cardinality: .Single },
+                anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }], now_ms: .Some(1_000i64),
+            })?.claim
+            let _ = s.claim(ClaimRequest {
+                slot: "ctrl.ret", payload: .Retract { reason: "done" },
+                causes: [ret_l.id.clone()], now_ms: .Some(1_200i64),
+            })?
+            // Cross-space drifted claim (must NOT leak into default)
+            let xs = s.claim(ClaimRequest {
+                space: "other_sp", slot: "ctrl.xs", payload: .Fact { value: "xs_exp", value_type: .Text, cardinality: .Single },
+                anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }], now_ms: .Some(1_000i64),
+            })?.claim
+            // Cross-scope drifted claim (must NOT leak into workspace="w1")
+            let sc_other = s.claim(ClaimRequest {
+                scope: norma_core.Scope { workspace: .Some("w2") }, slot: "ctrl.sc",
+                payload: .Fact { value: "sc_exp", value_type: .Text, cardinality: .Single },
+                anchors: [.LeaseUntilMs { unix_ms: 2_000i64 }], now_ms: .Some(1_000i64),
+            })?.claim
+            let h = s.head_seq()
+            // Future superseding claim at created_ms=3_000 (invisible at as_of_ms=2_500)
+            let _ = s.claim(ClaimRequest {
+                slot: "ctrl.solo", payload: .Fact { value: "future_ok", value_type: .Text, cardinality: .Single },
+                causes: [solo.id.clone()], now_ms: .Some(3_000i64),
+            })?
+
+            let p_now = s.project(ProjectRequest {
+                space: "default", target_scope: norma_core.Scope { workspace: .Some("w1") },
+                query: "ctrl", since_seq: .Some(h), now_ms: .Some(2_500i64), as_of_ms: .Some(2_500i64),
+            })?
+            assert std.text.contains(p_now.delta_since_block, "^ DRIFTED [${solo.short_id()}] ctrl.solo")
+            assert !std.text.contains(p_now.delta_since_block, "~ ")
+            assert std.text.contains(p_now.delta_since_block, "! ")
+            assert std.text.contains(p_now.delta_since_block, "^ DRIFTED [${c3d.short_id()}] ctrl.c3")
+            assert !std.text.contains(p_now.delta_since_block, old_l.short_id())
+            assert !std.text.contains(p_now.delta_since_block, ret_l.short_id())
+            assert !std.text.contains(p_now.delta_since_block, xs.short_id())
+            assert !std.text.contains(p_now.delta_since_block, sc_other.short_id())
+            assert !std.text.contains(p_now.delta_since_block, "future_ok")
+        }
+    }
+}

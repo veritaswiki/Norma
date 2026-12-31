@@ -351,6 +351,30 @@ priv fn build_cached_space_as_of(s: Store, space: str, now_ms: i64, as_of_ms: Op
     CachedSpace { head_seq: s.head, check_files: check_anchors, anchors_sig: asig.clone(), built_now_ms: now_ms, valid_from_ms: vf, valid_until_ms: vu, counts: tot, index: move idx, prefix_cache: Map.new(), frontier_hash_cache: Map.new() }
 }
 
+priv fn push_slot_drifted_deltas(
+    space: str,
+    scope: norma_core.Scope,
+    slot: str,
+    eff_as_of: Option<i64>,
+    post_slice: [norma_core.Claim],
+    drifted_ids: Set<str>,
+    mut deltas: Vec<norma_core.FrontierDelta>,
+) {
+    if drifted_ids.is_empty() { return }
+    let emitted_drifted: Set<str> = Set.new()
+    for c in post_slice {
+        if c.space == space
+            && c.scope == scope
+            && c.slot == slot
+            && !(eff_as_of is .Some(cut) && c.created_ms > cut)
+            && drifted_ids.contains_str(c.id)
+            && emitted_drifted.insert(c.id.clone())
+        {
+            deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(c.clone()) })
+        }
+    }
+}
+
 priv fn compute_frontier_deltas(
     s: Store, req: ProjectRequest, base_seq: u64, now_ms: i64, eff_as_of: Option<i64>,
     intact: Map<str, bool>, shadowed: [norma_core.SlotScopeEntry], drifted_indices: [u32],
@@ -454,16 +478,11 @@ priv fn compute_frontier_deltas(
         }
         match post_fr {
             .Active { tips } => if !tips.is_empty() {
+                push_slot_drifted_deltas(req.space, scope, slot, eff_as_of, post_slice.view_of(), post_fl.drifted_ids, mut deltas)
                 if is_claim_set_fact(tips[0]) {
                     let pre_tip_ids: Set<str> = Set.new()
                     if pre_opt is .Some(.Active { tips: ptips }) {
                         for pt in ptips { let _ = pre_tip_ids.insert(pt.id.clone()) }
-                    }
-                    let emitted_drifted: Set<str> = Set.new()
-                    for c in post_slice {
-                        if c.scope == scope && c.slot == slot && !(eff_as_of is .Some(cut) && c.created_ms > cut) && post_fl.drifted_ids.contains_str(c.id) && emitted_drifted.insert(c.id.clone()) {
-                            deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(c.clone()) })
-                        }
                     }
                     for tip in tips {
                         if tip.seq > base_seq || !pre_tip_ids.contains_str(tip.id) {
@@ -479,12 +498,7 @@ priv fn compute_frontier_deltas(
                 }
             }
             .Contested { conflict_id, tips } => if !tips.is_empty() {
-                let emitted_drifted: Set<str> = Set.new()
-                for c in post_slice {
-                    if c.scope == scope && c.slot == slot && !(eff_as_of is .Some(cut) && c.created_ms > cut) && post_fl.drifted_ids.contains_str(c.id) && emitted_drifted.insert(c.id.clone()) {
-                        deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(c.clone()) })
-                    }
-                }
+                push_slot_drifted_deltas(req.space, scope, slot, eff_as_of, post_slice.view_of(), post_fl.drifted_ids, mut deltas)
                 deltas.push(norma_core.FrontierDelta { kind: .Contested, slot: slot.clone(), conflict: .Some(norma_core.ContestedNotice { slot: slot.clone(), conflict_id: conflict_id.clone(), count: tips.len(), tips: tips.clone() }) })
             }
             .Drifted { tips } => for tip in tips { deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(tip.clone()) }) }
