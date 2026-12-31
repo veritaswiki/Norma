@@ -1790,7 +1790,7 @@ class NormaAmbAdapterTests(unittest.TestCase):
         trimmed_rule_claim = {
             "id": cid_rule,
             "slot": "session:s:user.doc_rule",
-            "payload": {"rule": {"forbid": True, "rule": "short...[truncated]", "redirect": "use safe api", "pin": False}},
+            "payload": {"rule": {"forbid": True, "rule": "full rule...[truncated]", "redirect": "use safe api", "pin": False}},
         }
         rule_deref_calls: list[list[str]] = []
 
@@ -1849,6 +1849,429 @@ class NormaAmbAdapterTests(unittest.TestCase):
         self.assertNotIn("truncated", res_rule.metadata)
         self.assertEqual([d.doc_id for d in res_rule.documents], ["rule"])
         self.assertEqual(res_rule.documents[0].content, "full rule text => USE use safe api")
+
+    def test_deref_protocol_batch_budget_markers_empty_fields_and_single_truncation(self) -> None:
+        """Deref hydration handles un-trimmed short rules, markers, emptied fields, and single-ID truncation."""
+
+        def run_case(
+            hits: list[dict[str, object]],
+            deref_handler: object,
+        ) -> tuple[object, list[list[str]]]:
+            calls: list[list[str]] = []
+
+            class CaseProc:
+                def start(self) -> object:
+                    return self
+
+                def initialize(self) -> dict[str, object]:
+                    return {}
+
+                def is_alive(self) -> bool:
+                    return True
+
+                def close(self) -> int:
+                    return 0
+
+                def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                    if name == "mem_project":
+                        return {"full_text": "", "hits": hits}
+                    if name == "mem_deref":
+                        req_ids = list(arguments["ids"])
+                        calls.append(req_ids)
+                        return deref_handler(req_ids)  # type: ignore[operator]
+                    raise AssertionError(f"unexpected tool {name}")
+
+            with tempfile.TemporaryDirectory(prefix="norma-amb-proto-") as tmp:
+                prov = NormaMemoryProvider(
+                    NormaProviderConfig(data_dir=Path(tmp), max_tokens=4096),
+                    process_factory=lambda _cmd, _wd, _to: CaseProc(),  # type: ignore[arg-type,return-value]
+                )
+                try:
+                    res = prov.search("q")
+                finally:
+                    prov.close()
+            return res, calls
+
+        cid_rule = "c3:" + "1" * 64
+        cid_other = "c3:" + "2" * 64
+        other_claim = {
+            "id": cid_other,
+            "slot": "session:s:user.doc_other",
+            "payload": {"fact": {"value": "second doc body"}},
+        }
+        rule_hits = [
+            {"id": cid_rule, "slot": "session:s:user.doc_rule", "score_milli": 9000},
+            {"id": cid_other, "slot": "session:s:user.doc_other", "score_milli": 5000},
+        ]
+
+        # 1. Short un-trimmed Rule in truncated multi-ID batch: NO false single re-fetch.
+        short_rule = {
+            "id": cid_rule,
+            "slot": "session:s:user.doc_rule",
+            "payload": {"rule": {"forbid": True, "rule": "partial", "redirect": "use safe api", "pin": False}},
+        }
+
+        def short_rule_handler(req_ids: list[str]) -> dict[str, object]:
+            if req_ids == [cid_rule, cid_other]:
+                return {"claims": [short_rule], "not_found": [], "truncated": True}
+            if req_ids == [cid_other]:
+                return {"claims": [other_claim], "not_found": [], "truncated": False}
+            raise AssertionError(f"unexpected deref {req_ids}")
+
+        res1, calls1 = run_case(rule_hits, short_rule_handler)
+        self.assertEqual(calls1, [[cid_rule, cid_other], [cid_other]])
+        self.assertNotIn("truncated", res1.metadata)  # type: ignore[attr-defined]
+        self.assertEqual([d.doc_id for d in res1.documents], ["rule", "other"])  # type: ignore[attr-defined]
+        self.assertEqual(
+            [d.content for d in res1.documents],  # type: ignore[attr-defined]
+            ["partial => USE use safe api", "second doc body"],
+        )
+
+        # 2. Rule with explicit ...[truncated] marker (consistent prefix) + missing 2nd ID (not in not_found).
+        marker_rule = {
+            "id": cid_rule,
+            "slot": "session:s:user.doc_rule",
+            "payload": {
+                "rule": {
+                    "forbid": False,
+                    "rule": "Use deterministic...[truncated]",
+                    "redirect": None,
+                    "pin": False,
+                }
+            },
+        }
+        full_rule = {
+            "id": cid_rule,
+            "slot": "session:s:user.doc_rule",
+            "payload": {
+                "rule": {
+                    "forbid": False,
+                    "rule": "Use deterministic replay for all audits",
+                    "redirect": None,
+                    "pin": False,
+                }
+            },
+        }
+
+        def marker_handler(req_ids: list[str]) -> dict[str, object]:
+            if req_ids == [cid_rule, cid_other]:
+                return {"claims": [marker_rule], "not_found": [], "truncated": True}
+            if req_ids == [cid_rule]:
+                return {"claims": [full_rule], "not_found": [], "truncated": False}
+            if req_ids == [cid_other]:
+                return {"claims": [other_claim], "not_found": [], "truncated": False}
+            raise AssertionError(f"unexpected deref {req_ids}")
+
+        res2, calls2 = run_case(rule_hits, marker_handler)
+        self.assertEqual(calls2, [[cid_rule, cid_other], [cid_rule], [cid_other]])
+        self.assertNotIn("truncated", res2.metadata)  # type: ignore[attr-defined]
+        self.assertEqual([d.doc_id for d in res2.documents], ["rule", "other"])  # type: ignore[attr-defined]
+        self.assertEqual(
+            [d.content for d in res2.documents],  # type: ignore[attr-defined]
+            ["Use deterministic replay for all audits", "second doc body"],
+        )
+
+        # 3(a). Emptied fields (rule="", fact.value="", evidence="...[truncated]") recover on single-ID re-fetch.
+        cid_a = "c3:" + "3" * 64
+        cid_b = "c3:" + "4" * 64
+        ab_hits = [
+            {"id": cid_a, "slot": "session:s:user.doc_a", "score_milli": 9000},
+            {"id": cid_b, "slot": "session:s:user.doc_b", "score_milli": 5000},
+        ]
+        claim_b = {
+            "id": cid_b,
+            "slot": "session:s:user.doc_b",
+            "payload": {"fact": {"value": "sibling b body"}},
+        }
+        recovery_variants = [
+            (
+                {"id": cid_a, "slot": "session:s:user.doc_a", "payload": {"rule": {"forbid": False, "rule": "", "redirect": None, "pin": False}}},
+                {"id": cid_a, "slot": "session:s:user.doc_a", "payload": {"rule": {"forbid": False, "rule": "recovered rule text", "redirect": None, "pin": False}}},
+                "recovered rule text",
+            ),
+            (
+                {"id": cid_a, "slot": "session:s:user.doc_a", "payload": {"fact": {"value": ""}}},
+                {"id": cid_a, "slot": "session:s:user.doc_a", "payload": {"fact": {"value": "recovered fact value"}}},
+                "recovered fact value",
+            ),
+            (
+                {"id": cid_a, "slot": "session:s:user.doc_a", "evidence": "audit-ev...[truncated]", "payload": {"fact": {"value": "fact with clipped evidence"}}},
+                {"id": cid_a, "slot": "session:s:user.doc_a", "evidence": "audit-evidence-full", "payload": {"fact": {"value": "fact with clipped evidence"}}},
+                "fact with clipped evidence",
+            ),
+        ]
+        for shrunk_a, full_a, expected_a in recovery_variants:
+            def rec_handler(
+                req_ids: list[str],
+                _shrunk: dict[str, object] = shrunk_a,
+                _full: dict[str, object] = full_a,
+            ) -> dict[str, object]:
+                if req_ids == [cid_a, cid_b]:
+                    return {"claims": [_shrunk], "not_found": [], "truncated": True}
+                if req_ids == [cid_a]:
+                    return {"claims": [_full], "not_found": [], "truncated": False}
+                if req_ids == [cid_b]:
+                    return {"claims": [claim_b], "not_found": [], "truncated": False}
+                raise AssertionError(f"unexpected deref {req_ids}")
+
+            res_r, calls_r = run_case(ab_hits, rec_handler)
+            self.assertEqual(calls_r, [[cid_a, cid_b], [cid_a], [cid_b]])
+            self.assertNotIn("truncated", res_r.metadata)  # type: ignore[attr-defined]
+            self.assertEqual([d.doc_id for d in res_r.documents], ["a", "b"])  # type: ignore[attr-defined]
+            self.assertEqual([d.content for d in res_r.documents], [expected_a, "sibling b body"])  # type: ignore[attr-defined]
+
+        # 3(b1). Single-ID deref still truncated with empty claims=[] (exceeds MAX_DEREF_BYTES): terminates, propagates truncated, fetches sibling.
+        def empty_single_handler(req_ids: list[str]) -> dict[str, object]:
+            if req_ids == [cid_a, cid_b]:
+                return {
+                    "claims": [{"id": cid_a, "slot": "session:s:user.doc_a", "payload": {"fact": {"value": ""}}}],
+                    "not_found": [],
+                    "truncated": True,
+                }
+            if req_ids == [cid_a]:
+                return {"claims": [], "not_found": [], "truncated": True}
+            if req_ids == [cid_b]:
+                return {"claims": [claim_b], "not_found": [], "truncated": False}
+            raise AssertionError(f"unexpected deref {req_ids}")
+
+        res_b1, calls_b1 = run_case(ab_hits, empty_single_handler)
+        self.assertEqual(calls_b1, [[cid_a, cid_b], [cid_a], [cid_b]])
+        self.assertTrue(res_b1.metadata.get("truncated"))  # type: ignore[attr-defined]
+        self.assertEqual([d.doc_id for d in res_b1.documents], ["b"])  # type: ignore[attr-defined]
+        self.assertEqual(res_b1.documents[0].content, "sibling b body")  # type: ignore[attr-defined]
+
+        # 3(b2). Single-ID deref still truncated with shrunk claim: terminates, propagates truncated, fetches sibling.
+        shrunk_still = {
+            "id": cid_a,
+            "slot": "session:s:user.doc_a",
+            "payload": {"rule": {"forbid": False, "rule": "still clipped...[truncated]", "redirect": None, "pin": False}},
+        }
+
+        def shrunk_single_handler(req_ids: list[str]) -> dict[str, object]:
+            if req_ids == [cid_a, cid_b]:
+                return {"claims": [shrunk_still], "not_found": [], "truncated": True}
+            if req_ids == [cid_a]:
+                return {"claims": [shrunk_still], "not_found": [], "truncated": True}
+            if req_ids == [cid_b]:
+                return {"claims": [claim_b], "not_found": [], "truncated": False}
+            raise AssertionError(f"unexpected deref {req_ids}")
+
+        res_b2, calls_b2 = run_case(ab_hits, shrunk_single_handler)
+        self.assertEqual(calls_b2, [[cid_a, cid_b], [cid_a], [cid_b]])
+        self.assertTrue(res_b2.metadata.get("truncated"))  # type: ignore[attr-defined]
+        self.assertEqual([d.doc_id for d in res_b2.documents], ["a", "b"])  # type: ignore[attr-defined]
+        self.assertEqual(
+            [d.content for d in res_b2.documents],  # type: ignore[attr-defined]
+            ["still clipped...[truncated]", "sibling b body"],
+        )
+
+    def test_live_mcp_deref_short_rule_and_oversized_claims(self) -> None:
+        """Live `norma mcp` wire test for short-rule batch truncation and >16 KiB Rule/Procedure claims."""
+        live_bin = _find_live_norma_bin()
+        if live_bin is None:
+            self.skipTest("live Norma v2 binary not built")
+
+        class DeterministicProjectLiveProxy:
+            """Fixes mem_project hit order while forwarding mem_deref to the real NormaMcpProcess."""
+
+            def __init__(
+                self,
+                real_proc: NormaMcpProcess,
+                hits: list[dict[str, object]],
+                recorded_derefs: list[list[str]],
+            ) -> None:
+                self._real = real_proc
+                self._hits = hits
+                self._recorded = recorded_derefs
+
+            def start(self) -> object:
+                return self
+
+            def initialize(self) -> dict[str, object]:
+                return {}
+
+            def is_alive(self) -> bool:
+                return self._real.is_alive()
+
+            def close(self) -> int:
+                return 0
+
+            def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                if name == "mem_project":
+                    return {"full_text": "", "hits": self._hits}
+                if name == "mem_deref":
+                    self._recorded.append(list(arguments.get("ids") or []))
+                return self._real.call_tool(name, arguments)
+
+        with tempfile.TemporaryDirectory(prefix="norma-amb-live-deref-") as tmp:
+            store_dir = Path(tmp) / "store"
+            store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            real_proc = NormaMcpProcess(
+                [str(live_bin), "--data-dir", str(store_dir), "mcp", "--durability", "bulk"],
+                work_dir=store_dir,
+                timeout_s=30.0,
+            )
+            real_proc.start()
+            try:
+                real_proc.initialize()
+
+                # 1. Short rule ("partial") + large-evidence 2nd claim -> batch deref truncated=True,
+                #    returns identical rule as single deref, search() returns both docs without truncated.
+                sp1 = "live_short_rule"
+                c_r0 = real_proc.call_tool(
+                    "mem_claim",
+                    {
+                        "space": sp1,
+                        "slot": "session:s:user.doc_r0",
+                        "kind": "rule",
+                        "rule": "partial",
+                        "trust": "verified",
+                        "evidence": "amb:r0",
+                    },
+                )
+                id_r0 = c_r0["claim"]["id"]
+                c_f1 = real_proc.call_tool(
+                    "mem_claim",
+                    {
+                        "space": sp1,
+                        "slot": "session:s:user.doc_f1",
+                        "kind": "fact",
+                        "value": "second doc value",
+                        "trust": "verified",
+                        "evidence": "e" * 15500,
+                    },
+                )
+                id_f1 = c_f1["claim"]["id"]
+
+                batch_r = real_proc.call_tool("mem_deref", {"space": sp1, "ids": [id_r0, id_f1]})
+                single_r = real_proc.call_tool("mem_deref", {"space": sp1, "ids": [id_r0]})
+                self.assertTrue(batch_r.get("truncated"))
+                self.assertEqual(len(batch_r.get("claims") or []), 1)
+                self.assertFalse(single_r.get("truncated"))
+                self.assertEqual(batch_r["claims"][0], single_r["claims"][0])
+
+                deref_calls_1: list[list[str]] = []
+                hits_1 = [
+                    {"id": id_r0, "slot": "session:s:user.doc_r0", "score_milli": 9000},
+                    {"id": id_f1, "slot": "session:s:user.doc_f1", "score_milli": 5000},
+                ]
+                prov1 = NormaMemoryProvider(
+                    NormaProviderConfig(data_dir=store_dir, space_id=sp1, max_tokens=4096),
+                    process_factory=lambda _c, _w, _t: DeterministicProjectLiveProxy(real_proc, hits_1, deref_calls_1),  # type: ignore[arg-type,return-value]
+                )
+                try:
+                    res1 = prov1.search("partial")
+                finally:
+                    prov1.close()
+
+                self.assertEqual(deref_calls_1, [[id_r0, id_f1], [id_f1]])
+                self.assertNotIn("truncated", res1.metadata)
+                self.assertEqual([d.doc_id for d in res1.documents], ["r0", "f1"])
+                self.assertEqual([d.content for d in res1.documents], ["partial", "second doc value"])
+
+                # 2. Oversized rule (>16 KiB) + 2nd claim -> single deref returns claims=[], truncated=True;
+                #    search() sets metadata["truncated"]=True and still returns 2nd doc.
+                sp2 = "live_big_rule"
+                c_br = real_proc.call_tool(
+                    "mem_claim",
+                    {
+                        "space": sp2,
+                        "slot": "session:s:user.doc_bigrule",
+                        "kind": "rule",
+                        "rule": "R" * 17000,
+                        "trust": "verified",
+                        "evidence": "amb:br",
+                    },
+                )
+                id_br = c_br["claim"]["id"]
+                c_sib1 = real_proc.call_tool(
+                    "mem_claim",
+                    {
+                        "space": sp2,
+                        "slot": "session:s:user.doc_sib1",
+                        "kind": "fact",
+                        "value": "sibling after big rule",
+                        "trust": "verified",
+                        "evidence": "amb:sib1",
+                    },
+                )
+                id_sib1 = c_sib1["claim"]["id"]
+
+                single_br = real_proc.call_tool("mem_deref", {"space": sp2, "ids": [id_br]})
+                self.assertEqual(single_br.get("claims"), [])
+                self.assertTrue(single_br.get("truncated"))
+
+                deref_calls_2: list[list[str]] = []
+                hits_2 = [
+                    {"id": id_br, "slot": "session:s:user.doc_bigrule", "score_milli": 9000},
+                    {"id": id_sib1, "slot": "session:s:user.doc_sib1", "score_milli": 5000},
+                ]
+                prov2 = NormaMemoryProvider(
+                    NormaProviderConfig(data_dir=store_dir, space_id=sp2, max_tokens=4096),
+                    process_factory=lambda _c, _w, _t: DeterministicProjectLiveProxy(real_proc, hits_2, deref_calls_2),  # type: ignore[arg-type,return-value]
+                )
+                try:
+                    res2 = prov2.search("sibling")
+                finally:
+                    prov2.close()
+
+                self.assertTrue(res2.metadata.get("truncated"))
+                self.assertEqual([d.doc_id for d in res2.documents], ["sib1"])
+                self.assertEqual(res2.documents[0].content, "sibling after big rule")
+
+                # 3. Oversized procedure (>16 KiB) + 2nd claim -> single deref returns claims=[], truncated=True;
+                #    search() sets metadata["truncated"]=True and still returns 2nd doc.
+                sp3 = "live_big_proc"
+                c_bp = real_proc.call_tool(
+                    "mem_claim",
+                    {
+                        "space": sp3,
+                        "slot": "session:s:user.doc_bigproc",
+                        "kind": "procedure",
+                        "triggers": ["run"],
+                        "steps": ["S" * 9000, "T" * 9000],
+                        "expect": "green",
+                        "trust": "verified",
+                        "evidence": "amb:bp",
+                    },
+                )
+                id_bp = c_bp["claim"]["id"]
+                c_sib2 = real_proc.call_tool(
+                    "mem_claim",
+                    {
+                        "space": sp3,
+                        "slot": "session:s:user.doc_sib2",
+                        "kind": "fact",
+                        "value": "sibling after big proc",
+                        "trust": "verified",
+                        "evidence": "amb:sib2",
+                    },
+                )
+                id_sib2 = c_sib2["claim"]["id"]
+
+                single_bp = real_proc.call_tool("mem_deref", {"space": sp3, "ids": [id_bp]})
+                self.assertEqual(single_bp.get("claims"), [])
+                self.assertTrue(single_bp.get("truncated"))
+
+                deref_calls_3: list[list[str]] = []
+                hits_3 = [
+                    {"id": id_bp, "slot": "session:s:user.doc_bigproc", "score_milli": 9000},
+                    {"id": id_sib2, "slot": "session:s:user.doc_sib2", "score_milli": 5000},
+                ]
+                prov3 = NormaMemoryProvider(
+                    NormaProviderConfig(data_dir=store_dir, space_id=sp3, max_tokens=4096),
+                    process_factory=lambda _c, _w, _t: DeterministicProjectLiveProxy(real_proc, hits_3, deref_calls_3),  # type: ignore[arg-type,return-value]
+                )
+                try:
+                    res3 = prov3.search("sibling")
+                finally:
+                    prov3.close()
+
+                self.assertTrue(res3.metadata.get("truncated"))
+                self.assertEqual([d.doc_id for d in res3.documents], ["sib2"])
+                self.assertEqual(res3.documents[0].content, "sibling after big proc")
+            finally:
+                real_proc.close()
 
 
 if __name__ == "__main__":
