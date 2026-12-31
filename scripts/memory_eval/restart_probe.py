@@ -41,7 +41,8 @@ def write_batch(writer, tips, rng, batch):
             causes = tips[slot]
         elif rng.random() < 0.05 and tips and slot not in tips:
             causes = [rng.choice(list(tips.values()))[0]]
-        claim = call(writer, "mem_claim", slot=slot, value=value, causes=causes)["claim"]
+        claim = call(writer, "mem_claim", slot=slot, value=value, causes=causes,
+                     trust="verified", source_role="observation", evidence="test:restart")["claim"]
         tips[slot] = [x for x in tips.get(slot, []) if x not in causes] + [claim["id"]]
 
 

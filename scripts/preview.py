@@ -34,7 +34,7 @@ def demo(binary, store, step):
     def write(i, value, **args):
         print('mem_claim', value, *[f'{k}={v}' for k, v in args.items()])
         return call(i, 'mem_claim', kind='fact', slot='svc:api.port',
-                    trust='verified', evidence='demo:' + value, value=value, **args)
+                    trust='verified', source_role='observation', evidence='demo:' + value, value=value, **args)
 
     def project_port(i):
         text = call(i, 'mem_project', query='svc:api port', max_tokens=256)['full_text']

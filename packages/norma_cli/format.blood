@@ -87,7 +87,11 @@ Options:
   --value VAL             Fact value, fallback for rule/retract, or literal UTF-8 for --kind blob
   --value-type TYPE       text|int|bool|sym|blob_ref (metadata only)
   --cardinality MODE      single|set (default: single)
-  --trust TIER            hypothesis|corroborated|verified|axiom (default: verified)
+  --trust TIER            hypothesis|corroborated|verified|axiom (attributed default is hypothesis)
+  --source-role ROLE      observation, user_instruction, user_preference, user_opinion, web, tool, assistant
+  --context TEXT          Original context, with --counterpoint TEXT for opinions
+  --temporary             Bind to a task or session with a lease (at most one day)
+  --persistent            Explicit approval for a durable user instruction
   --rule TEXT             Rule text; --forbid requires --redirect TEXT; --pin pins in prefix
   --triggers CSV          Procedure trigger keywords; --steps CSV (1..4); --expect TEXT
   --blob-file PATH        Attach regular file (--kind blob only); pick one of --blob-file, --blob-data, --value; --blob-kind KIND; --hint STR
@@ -113,7 +117,8 @@ Options:
   --as-of-ms MS|ISO       Point-in-time causal cutoff (unix ms or YYYY-MM-DD)
   --entity CSV            Boosted active entity tokens
   --scope SPEC            Target scope (--workspace/--repo/--task/--session/--frame-id)
-  --check-anchors         Verify file/region/lease anchors live (--workspace-dir DIR)
+  --check-anchors         Check files with --workspace-dir DIR (default), allow local paths if explicit
+  --no-check-anchors      Skip file checks for diagnosis. Leases still expire
   --include-tentative     Include uncorroborated E0 claims; --reveal-contested
   --evidence              Include sufficiency report; --explain for scoring breakdown
 """
@@ -134,7 +139,8 @@ Options:
   --contested             List contested slots requiring arbitration
   --tentative             List uncorroborated E0 claims
   --drifted               List drifted claims
-  --check-anchors         Verify file/region/lease anchors live (--workspace-dir DIR)
+  --check-anchors         Check files with --workspace-dir DIR (default), allow local paths if explicit
+  --no-check-anchors      Skip file checks for diagnosis. Leases still expire
   --as-of-ms MS|ISO       Point-in-time causal cutoff (unix ms or YYYY-MM-DD)
   --doctor                Run store integrity, permissions, and redactor health checks
   --limit N               Max items per section (default: 50)
@@ -161,6 +167,7 @@ Options:
   --session ID            Default MCP session ID (env: NORMA_SESSION)
   --durability MODE       normal|full|bulk (default: normal)
   --workspace-dir PATH    Confine all MCP file/region anchor operations under PATH
+  --source-role ROLE      Restrict all MCP writes to web, tool or assistant hypotheses
   --read-only             Open store strictly read-only (zero mutations)
   --strict-secrets        Reject secret-bearing inputs instead of redacting
 """

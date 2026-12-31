@@ -2,6 +2,7 @@ namespace norma_store
 
 @derive(Eq, Show)
 pub struct ClaimRequest {
+    pub source: Option<norma_core.ClaimSource> = .None,
     pub space: str = "default", pub scope: norma_core.Scope = norma_core.Scope.global(), pub slot: str, pub payload: norma_core.Payload,
     pub trust: norma_core.Trust = .Verified, pub session: str = "default", pub evidence: str = "", pub causes: Vec<str> = [],
     pub read_cut_seq: Option<u64> = .None, pub anchors: Vec<norma_core.Anchor> = [], pub blobs: Vec<str> = [],
@@ -41,6 +42,7 @@ pub struct DerefResponse {
 
 @derive(Eq, Show)
 pub struct InspectRequest {
+    pub require_anchor_root: bool = false,
     pub space: Option<str> = .None, pub slot: Option<str> = .None, pub list_contested: bool = false, pub list_tentative: bool = false,
     pub list_drifted: bool = false, pub check_anchors: bool = false, pub workspace_dir: Option<str> = .None, pub limit: u64 = 50u64, pub now_ms: Option<i64> = .None,
     pub as_of_ms: Option<i64> = .None,

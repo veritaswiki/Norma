@@ -140,7 +140,7 @@ def write_events(session, space, stream):
         if rel == 'replace':
             extra['causes'] = [last[(s, k)]]
         result = call(session, 'mem_claim', space=space, slot=f'{s}.{k}', value=v,
-                      trust='verified', evidence='run:check', **extra)
+                      trust='verified', source_role='observation', evidence='run:check', **extra)
         last[(s, k)] = result['claim']['id']
 
 
@@ -233,7 +233,7 @@ def check_phrasings(binary, home, env):
     labels = {}
     with McpStdioClient(binary, store, env, 30) as session:
         for i, (slot, _, _) in enumerate(CONTROLS):
-            data = call(session, 'mem_claim', space='control', slot=slot, trust='verified', value=f'value{i}')
+            data = call(session, 'mem_claim', space='control', slot=slot, trust='verified', source_role='observation', evidence='synthetic:control', value=f'value{i}')
             labels[slot] = data['claim']['id']
     rows = []
     with McpStdioClient(binary, store, env, 30, read_only=True) as session:

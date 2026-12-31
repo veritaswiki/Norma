@@ -22,8 +22,8 @@ def call(proc, request_id, method, **params):
 
 
 def exercise_v2_tools(invoke):
-    first = invoke(4, 'mem_claim', slot='svc:codex.port', value='8111', evidence='demo:8111')['claim']
-    update = invoke(5, 'mem_claim', slot='svc:codex.port', value='8222', evidence='demo:8222',
+    first = invoke(4, 'mem_claim', slot='svc:codex.port', trust='verified', source_role='observation', value='8111', evidence='demo:8111')['claim']
+    update = invoke(5, 'mem_claim', slot='svc:codex.port', trust='verified', source_role='observation', value='8222', evidence='demo:8222',
                     causes=[first['id']])
     if update['superseded_ids'] != [first['id']]:
         raise SystemExit('Missing explicit replacement')
@@ -34,7 +34,7 @@ def exercise_v2_tools(invoke):
     if [c['id'] for c in read['provenance']] != [first['id']]:
         raise SystemExit('Missing previous port in provenance')
     blob = invoke(8, 'mem_claim', slot='doc:codex.build', kind='blob', blob_kind='log',
-                  hint='build', blob_data='synthetic check passed')['claim']
+                  trust='verified', source_role='observation', evidence='demo:log', hint='build', blob_data='synthetic check passed')['claim']
     blob_id, = blob['blobs']
     read = invoke(9, 'mem_deref', ids=[blob['id'], blob_id])
     if read['claims'][0]['id'] != blob['id'] or read['blobs'][0]['text_utf8'] != 'synthetic check passed':
@@ -86,7 +86,7 @@ def main():
         write = sys.argv[1] == '--write-test'
         if V2:
             if write:
-                invoke(4, 'mem_claim', slot='svc:codex.port', value='8222', evidence='demo:8222')
+                invoke(4, 'mem_claim', slot='svc:codex.port', trust='verified', source_role='observation', value='8222', evidence='demo:8222')
             text = invoke(5, 'mem_project', query='svc:codex port', max_tokens=256)['full_text']
         else:
             text = codex_legacy.check_legacy_port(invoke, write)

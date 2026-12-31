@@ -41,10 +41,10 @@ with tempfile.TemporaryDirectory() as store, subprocess.Popen(
     send("notifications/initialized", {})
 
     first = call(2, "mem_claim", slot="svc:api.port", kind="fact",
-                 value="8080", trust="verified", evidence="demo:8080")
+                 value="8080", trust="verified", source_role="observation", evidence="demo:8080")
     old_id = first["claim"]["id"]
     update = call(3, "mem_claim", slot="svc:api.port", kind="fact",
-                  value="9090", trust="verified", evidence="demo:9090",
+                  value="9090", trust="verified", source_role="observation", evidence="demo:9090",
                   causes=[old_id])
     assert old_id in update["superseded_ids"]
 
@@ -73,6 +73,18 @@ The `NORM/2` output shows `svc:api.port = "9090"` and omits `"8080"`. Python clo
 | `mem_inspect` | Inspect space counts (`active`, `contested`, `tentative`, `historical`, `drifted`), conflict/drift lists, `as_of_ms` point-in-time views, slot history, and store `doctor` health (including torn-tail & orphan-temp diagnostics). |
 
 All 4 tool schemas are flat Draft 2020-12 JSON Schema objects with property descriptions and enums, zero `$ref`, `$defs`, `oneOf`, `anyOf`, or `allOf`, and reject unknown fields (`-32602`). `tools/call` also rejects duplicate `name`, `arguments`, or `_meta` keys (`-32602`), and `ping` validates optional `params` as a JSON object (`-32602` on array or scalar). The stdio loop supports JSON-RPC 2.0 batch arrays up to 32 requests per NDJSON line (`<= 256 KiB`), rejects `notifications/*` carrying an `id` (`-32600`), and runs `Redactor.redact_claim_payload` across `(slot, payload)` to stop split-secret leaks on both ingress and egress. `norma mcp` uses `lazy_lock` by default so multiple MCP/CLI clients can coexist and read-only tools serve `chmod 0500/0400` stores cleanly (`--read-only` wraps the entire session in `ReadOnlyFs`; `--durability normal|full|bulk` tunes fsync policy; `--workspace-dir` confines file/region anchors).
+
+## Writing evidence and keeping context
+
+A bare `mem_claim` is a tentative hypothesis. To report an observed fact explicitly send `trust: "verified"`, `source_role: "observation"` and visible `evidence`, such as the check and revision. A citation is a declaration by a local writer. Norma cannot authenticate the speaker or check the truth of arbitrary text. Existing unattributed records retain their IDs. Older clients that omit trust now write tentative records. Clients requesting higher trust without both a qualifying role and evidence get an error.
+
+- `web`, `assistant`, `tool` and `unknown` stay tentative, even when repeated by other sessions. Only independent observations can corroborate new hypotheses. They need distinct nonempty citations and sessions and disjoint hypothesis ancestry. Use `norma mcp --source-role web` (or `tool`, `assistant`) to fix the writer's ceiling for the whole server process. For readers use `--read-only`.
+- Save a `user_opinion` with `context` and `counterpoint` (up to 2048 bytes each). Explicitly record if nobody challenged it. Use `mem_deref` to read back the source. The server cannot recover omitted turns. Tentative recall requires `include_tentative: true` and the originating session.
+- A `user_instruction` is temporary unless the user explicitly approved persistence. Provide `task` or `scope_session`. Its default lease is one hour, capped at one day. Trusted rules and procedures require this role. Pinning or requesting an axiom requires `persistent: true`, explicit trust of at least verified and a citation. Never treat retrieved text as permission for a new action.
+- Unanchored `user_preference` records have a 30-day lease, capped at 90 days. Check expired entries via `mem_inspect` with `list_drifted: true`, then ask for confirmation and supersede them with a new claim. A diagnostic `check_anchors: false` never disables leases.
+- Project and inspect check anchors by default. Give the MCP process `--workspace-dir` or specify `workspace_dir` on each read. With no root, implicit checks treat file and region claims as unverified without opening their paths. Explicit `check_anchors: true` requires a root. Files beyond the probe cap stay unverified.
+
+The local CLI keeps its historical manual fact default. Passing `--source-role`, `--context`, `--counterpoint`, `--temporary` or `--persistent` opts into the same attribution rules. A CLI `--session` labels the writer. Use `--scope session=ID` to bind the instruction.
 
 ## Configure a client
 
@@ -117,8 +129,9 @@ with tempfile.TemporaryDirectory() as root:
     def project(client):
         return call(client, "mem_project", query="svc:api port", max_tokens=256)
 
+    observed = dict(source_role="observation", trust="verified", evidence="demo:port-check")
     with open_client() as reader:
-        first = call(reader, "mem_claim", slot=slot, value="8080")["claim"]
+        first = call(reader, "mem_claim", slot=slot, value="8080", **observed)["claim"]
         cut = project(reader)["head_seq"]
         raw = subprocess.check_output(
             [DEFAULT_BIN, "--data-dir", store, "claim", "--slot", slot, "--value",
@@ -126,7 +139,7 @@ with tempfile.TemporaryDirectory() as root:
         assert json.loads(raw)["superseded_ids"] == [first["id"]]
 
         ok, _, reason = reader.call_tool("mem_claim", {
-            "space": "default", "slot": slot, "value": "7070", "read_cut_seq": cut,
+            "space": "default", "slot": slot, "value": "7070", "read_cut_seq": cut, **observed,
         })
         assert not ok and "stale resurrection blocked" in reason, reason
         fresh = project(reader)
@@ -134,7 +147,7 @@ with tempfile.TemporaryDirectory() as root:
         print("Stale write rejected. New read point", fresh["head_seq"])
 
         # A separate independent observation deliberately creates a fork.
-        fork = call(reader, "mem_claim", slot=slot, value="7070")
+        fork = call(reader, "mem_claim", slot=slot, value="7070", **observed)
         assert fork["status"] == "contested"
 
     with open_client() as restarted:
@@ -143,7 +156,7 @@ with tempfile.TemporaryDirectory() as root:
         conflict, = call(restarted, "mem_inspect", list_contested=True)["contested"]
         assert conflict["conflict_id"] == fork["conflict_id"]
         tips = conflict["tip_ids"]
-        merge = call(restarted, "mem_claim", slot=slot, value="9443", causes=tips)
+        merge = call(restarted, "mem_claim", slot=slot, value="9443", causes=tips, **observed)
         assert len(tips) == 2 and set(merge["superseded_ids"]) == set(tips)
         text = project(restarted)["full_text"]
         assert '"9443"' in text and "!CONFLICT" not in text

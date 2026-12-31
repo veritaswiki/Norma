@@ -157,6 +157,8 @@ blood build --frozen --release norma_cli.main -o target/release/norma
 
 在本地 stdio MCP 客户端中将命令指向 `target/release/norma`，参数设为 `["--data-dir", "/abs/path/to/store", "mcp"]`（支持 32 项 JSON-RPC 2.0 批处理、`lazy_lock` 多客户端共存、`--read-only` / `chmod 0500` 只读库、`--durability normal|full|bulk` 以及 `--workspace-dir` 锚点边界限制）。Norma v2 仅暴露 **4 个带字段说明与枚举的扁平 Schema 原生工具**：`mem_claim`、`mem_project`、`mem_deref`、`mem_inspect`。详见[可运行 Python 示例](docs/mcp.md)。
 
+源码版客户端请先阅读 [v2 记忆策略](docs/mcp.md#writing-evidence-and-keeping-context)。MCP 写入默认为待核验，可信观察需要明确来源角色与证据。普通查询无匹配时返回空正文，完整作用域内容需要显式请求快照。
+
 ## 已发布的二进制预览版（v0.4.4）
 
 **[Linux x86-64 预览版 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [官网交互演示与实拍](https://norma.wiki/?lang=zh) · [安装、接入 Codex 或卸载](docs/linux-preview.md) · [MCP 客户端实测](docs/clients.md)

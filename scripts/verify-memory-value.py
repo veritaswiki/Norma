@@ -225,7 +225,7 @@ def mem_claim(session, space, subject, key, value, causes=None, *, allow_reject=
         "slot": f"{subject}.{key}",
         "kind": "fact",
         "value": value,
-        "trust": "verified",
+        "trust": "verified", "source_role": "observation",
         "evidence": "run:check",
     }
     if causes:

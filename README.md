@@ -157,6 +157,8 @@ Other native v2 verbs: `norma deref <id> --provenance --json`, `norma inspect --
 
 Configure any local stdio MCP client to run `target/release/norma` with `["--data-dir", "/abs/path/to/store", "mcp"]` (supports 32-item JSON-RPC 2.0 batching, `lazy_lock` multi-client coexistence, `--read-only` / `chmod 0500` stores, `--durability normal|full|bulk`, and `--workspace-dir` anchor confinement). Norma v2 exposes **4 flat-schema native tools** with property descriptions and enums: `mem_claim`, `mem_project`, `mem_deref`, and `mem_inspect`. See the [runnable Python MCP walkthrough](docs/mcp.md).
 
+Source clients should read the [v2 memory policy](docs/mcp.md#writing-evidence-and-keeping-context). MCP writes default to tentative. Trusted observations require a source role and evidence. Ordinary lookups return empty text on a miss. Use an explicit snapshot for whole-scope context.
+
 ## Published Binary Preview (v0.4.4)
 
 **[Linux x86-64 Preview 0.4.4](https://github.com/veritaswiki/Norma/releases/tag/v0.4.4)** · [Interactive demo and video](https://norma.wiki/) · [Install, connect Codex or uninstall](docs/linux-preview.md) · [MCP client checks](docs/clients.md)

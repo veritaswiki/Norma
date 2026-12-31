@@ -54,6 +54,16 @@ class ClientConsistency(unittest.TestCase):
         return json.loads(proc.stdout)
 
     def call(self, client, name, *, error=None, **args):
+        # These fixtures describe observed facts, except for explicit E0 inputs.
+        # The default, untrusted wire requests are covered by test_memory_policy.
+        if name == "mem_claim" and args.get("trust") != "hypothesis":
+            args.setdefault("trust", "verified")
+            args.setdefault("evidence", "test:fixture")
+            if args.get("kind") in ("rule", "procedure"):
+                args.setdefault("source_role", "user_instruction")
+                args.setdefault("persistent", True)
+            else:
+                args.setdefault("source_role", "observation")
         ok, payload, message = client.call_tool(name, {"space": "default", **args})
         if error is not None:
             self.assertFalse(ok)
@@ -1001,10 +1011,11 @@ class ClientConsistency(unittest.TestCase):
         with self.mcp() as client:
             self.call(client, "mem_project", since_seq=head + 1, error="since_seq")
             # Mismatched known_prefix_hash with since_seq must emit ACTIVE_TRUTHS.
-            mismatch = self.call(client, "mem_project", since_seq=head,
+            mismatch = self.call(client, "mem_project", since_seq=head, workspace_dir=str(ws),
                                  known_prefix_hash="b3:0000000000000000")
             self.assertFalse(mismatch["prefix_unchanged"])
             self.assertIn("[ACTIVE_TRUTHS]", mismatch["full_text"])
+            self.assertIn('cfg.file = "ok"', mismatch["full_text"])
             # Expired lease surfaces ^ DRIFTED even when since_seq == head.
             lease_delta = self.call(client, "mem_project", since_seq=head, verbose=True)
             self.assertIn("^ DRIFTED", lease_delta["delta_since_block"])

@@ -21,6 +21,7 @@ pub struct EvidenceReport { pub sufficient: bool, pub contested_count: u64, pub 
 pub struct ProjectRequest {
     // The library also supports a whole-scope snapshot with a stable KV prefix.
     pub relevant_only: bool = false, pub min_score_milli: u64 = MIN_RELEVANCE,
+    pub require_anchor_root: bool = false,
     pub space: str = "default", pub session: str = "default", pub target_scope: norma_core.Scope = norma_core.Scope.global(),
     pub query: str = "", pub active_entities: Vec<str> = [], pub max_tokens: u32 = norma_core.DEFAULT_BUDGET_TOKENS, pub limit: u64 = 12u64,
     pub known_prefix_hash: Option<str> = .None, pub since_seq: Option<u64> = .None, pub as_of_ms: Option<i64> = .None,
@@ -345,7 +346,7 @@ priv fn run_recall(
     }
     for di in cs.index.drifted_indices {
         let dc = claims[di.to_u64()]
-        if dc.scope.subsumes(req.target_scope) && slot_scope_wins(winners, dc.slot, dc.scope) { drifted_count += 1u64 }
+        if dc.scope.subsumes(req.target_scope) && slot_scope_wins(winners, dc.slot, dc.scope) && drift_visible(dc, req) { drifted_count += 1u64 }
     }
 
     let scored: Vec<ScoredDoc> = []; let excl_exp: Vec<ExplainCandidate> = []; let total_cands: u64 = 0u64

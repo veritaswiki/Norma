@@ -118,7 +118,7 @@ class MockOpenAIServer:
                                     "slot": "svc:api.port",
                                     "kind": "fact",
                                     "value": "8080",
-                                    "trust": "verified",
+                                    "trust": "verified", "source_role": "observation",
                                     "evidence": "synth:8080",
                                 }
                             ),
@@ -142,7 +142,7 @@ class MockOpenAIServer:
                                     "slot": "svc:api.port",
                                     "kind": "fact",
                                     "value": "9090",
-                                    "trust": "verified",
+                                    "trust": "verified", "source_role": "observation",
                                     "evidence": "synth:9090",
                                     "causes": [self.claim_8080],
                                 }
@@ -177,7 +177,7 @@ class MockOpenAIServer:
                                     "slot": "svc:api.port",
                                     "kind": "fact",
                                     "value": "7070",
-                                    "trust": "verified",
+                                    "trust": "verified", "source_role": "observation",
                                     "evidence": "synth:7070",
                                 }
                             ),

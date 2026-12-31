@@ -172,7 +172,7 @@ class V2Index:
                         slot = f'{sid}.t{turn}.p{part}'
                         ok, result, _ = client.call_tool('mem_claim', {
                             'space': 'bench', 'session': sid, 'slot': slot, 'value': prefix + body,
-                            'trust': 'verified', 'evidence': 'transcript',
+                            'trust': 'verified', 'source_role': 'observation', 'evidence': 'transcript',
                         })
                         require(ok, 'transcript write failed')
                         claim = result['claim']

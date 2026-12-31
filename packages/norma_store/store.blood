@@ -38,6 +38,10 @@ priv fn multi_add_u32(mut f: Map<u32, u64>, mut r: Map<u32, Vec<u64>>, k: u32, v
 priv fn has_file_or_region_anchor(c: norma_core.Claim) -> bool { for a in c.anchors { if norma_core.anchor_path(a).is_some() { return true } }; false }
 priv fn has_lease_anchor(c: norma_core.Claim) -> bool { for a in c.anchors { if a is .LeaseUntilMs { .. } { return true } }; false }
 
+pub fn Store.has_file_anchors(s: Store, space: str) -> bool {
+    match s.anchored_slot_rep.get_view_str(space) { .Some(m) => !m.is_empty(), .None => false }
+}
+
 priv fn slot_was_anchored(s: Store, space: str, scope: norma_core.Scope, slot: str) -> bool {
     if s.anchored_slot_rep.get_view_str(space) is .Some(smap) {
         return smap.contains_str(norma_core.slot_key(scope, slot))
@@ -467,6 +471,11 @@ priv fn is_claim_drifted_local(c: norma_core.Claim, now_ms: i64, check_files: bo
     false
 }
 
+priv fn drift_shadows_parent(tips: [norma_core.Claim], fl: norma_core.FoldedSpace) -> bool {
+    for tip in tips { if tip.trust != .Hypothesis || fl.corroborated_ids.contains_str(tip.id) { return true } }
+    false
+}
+
 priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: norma_core.Claim, new_cidx: u32, touches_file_anchors: bool) -> bool {
     if cs.check_files && touches_file_anchors { return false }
     for a in claim.anchors {
@@ -478,13 +487,13 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
     let sk = norma_core.slot_key(claim.scope, claim.slot); let hist = slot_hist_indices(s, claim.space, claim.scope, claim.slot)
     if hist.len() == 1u64 && claim.causes.is_empty() {
         if claim.payload is .Retract { .. } { cs.counts.historical += 1u64; add_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope, .Retracted) }
-        else if claim.trust == .Hypothesis {
-            cs.counts.tentative += 1u64
-            let did = index_single_doc(mut cs.index, claim, new_cidx, true, false); cs.index.pending_truth_ids.push(did)
-        } else if is_claim_drifted_local(claim, cs.built_now_ms, false, Map.new()) {
+        else if is_claim_drifted_local(claim, cs.built_now_ms, false, Map.new()) {
             cs.counts.drifted += 1u64; cs.index.drifted_indices.push(new_cidx)
             if claim.scope.specificity() == 0u8 { xor_frontier_item(mut cs.index.global_frontier_xor, "D", claim.slot, claim.scope, claim.id) }
-            add_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope, .Drifted)
+            if claim.trust != .Hypothesis { add_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope, .Drifted) }
+        } else if claim.trust == .Hypothesis {
+            cs.counts.tentative += 1u64
+            let did = index_single_doc(mut cs.index, claim, new_cidx, true, false); cs.index.pending_truth_ids.push(did)
         } else {
             cs.counts.active += 1u64
             let did = index_single_doc(mut cs.index, claim, new_cidx, false, false); cs.index.pending_truth_ids.push(did)
@@ -607,21 +616,19 @@ priv fn patch_cached_space_incremental(s: Store, mut cs: CachedSpace, claim: nor
                         add_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope, .Contested)
                     }
                 }
-                .Drifted { tips } => {
-                    for tc in tips {
-                        if claim_idx_of(s, tc.id) is .Some(ci) {
-                            cs.index.drifted_indices.push(ci.to_u32())
-                            if claim.scope.specificity() == 0u8 { xor_frontier_item(mut cs.index.global_frontier_xor, "D", tc.slot, tc.scope, tc.id) }
-                        }
-                    }
+                .Drifted { tips } => if drift_shadows_parent(tips.view_of(), post_fl) {
                     add_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope, .Drifted)
                 }
                 .Retracted => add_slot_scope_entry(mut cs.index.slot_scopes, claim.slot, claim.scope, .Retracted)
             }
         }
-        if !is_tent_frontier && post_fl.history_by_slot.get_view_str(sk) is .Some(hids) {
+        if post_fl.history_by_slot.get_view_str(sk) is .Some(hids) {
             for hid in hids {
-                if post_fl.status_by_id.get_view_str(hid) is .Some(.Tentative) && claim_idx_of(s, hid) is .Some(ci) {
+                if post_fl.drifted_ids.contains_str(hid) && claim_idx_of(s, hid) is .Some(ci) {
+                    cs.index.drifted_indices.push(ci.to_u32())
+                    if claim.scope.specificity() == 0u8 { xor_frontier_item(mut cs.index.global_frontier_xor, "D", claim.slot, claim.scope, hid) }
+                }
+                if !is_tent_frontier && post_fl.status_by_id.get_view_str(hid) is .Some(.Tentative) && claim_idx_of(s, hid) is .Some(ci) {
                     cs.index.extra_tentative_indices.push(ci.to_u32())
                 }
             }

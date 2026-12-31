@@ -398,6 +398,7 @@ class NormaUdsAmbProvider(_BaseMemoryProvider):
                         "kind": "fact",
                         "value": indexed_value,
                         "trust": "verified",
+                        "source_role": "observation",
                         "evidence": f"amb:{doc_idx}",
                     }
 

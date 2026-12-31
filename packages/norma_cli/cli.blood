@@ -152,7 +152,9 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
 {
     let req = norma_store.ClaimRequest { slot: "", payload: .Retract { reason: "" }, session: default_session() }
     let value: Option<str> = .None; let kind = "fact"; let value_type: Option<str> = .None; let cardinality: Option<str> = .None
-    let trust_raw = "verified"; let anchor_file: Option<str> = .None; let anchor_digest: Option<str> = .None; let workspace_dir: Option<str> = .None
+    let trust_raw = "verified"; let explicit_trust = false
+    let src = norma_core.ClaimSource {}; let attributed = false
+    let anchor_file: Option<str> = .None; let anchor_digest: Option<str> = .None; let workspace_dir: Option<str> = .None
     let region_start: Option<str> = .None; let region_end: Option<str> = .None
     let lease_seconds: Option<u64> = .None; let forbid = false; let rule_text: Option<str> = .None; let redirect: Option<str> = .None
     let pin = false; let triggers: Vec<str> = []; let steps: Vec<str> = []; let expect_text = ""
@@ -168,7 +170,15 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
         else if flag == "--kind" { kind = take_val(args, mut i, flag, inline)? }
         else if flag == "--value-type" { value_type = .Some(take_val(args, mut i, flag, inline)?) }
         else if flag == "--cardinality" { cardinality = .Some(take_val(args, mut i, flag, inline)?) }
-        else if flag == "--trust" { trust_raw = take_val(args, mut i, flag, inline)? }
+        else if flag == "--trust" { trust_raw = take_val(args, mut i, flag, inline)?; explicit_trust = true }
+        else if flag == "--source-role" {
+            let raw = take_val(args, mut i, flag, inline)?
+            src.role = map_core(move (try norma_core.parse_source_role(raw)))?; attributed = true
+        }
+        else if flag == "--context" { src.context = take_val(args, mut i, flag, inline)?; attributed = true }
+        else if flag == "--counterpoint" { src.counterpoint = take_val(args, mut i, flag, inline)?; attributed = true }
+        else if flag == "--temporary" { no_inline(flag, inline)?; src.temporary = true; attributed = true }
+        else if flag == "--persistent" { no_inline(flag, inline)?; src.persistent = true; attributed = true }
         else if flag == "--session" { req.session = take_val(args, mut i, flag, inline)? }
         else if flag == "--evidence" { req.evidence = take_val(args, mut i, flag, inline)? }
         else if flag == "--causes" { push_csv(mut req.causes, take_val(args, mut i, flag, inline)?) }
@@ -241,6 +251,12 @@ priv fn cmd_claim(args: [str], mut g: GlobalOpts)
     } else if !rs_str.is_empty() {
         fail CliError.InvalidArgument { msg: "--region-start requires --anchor-file" }
     }
+    if attributed {
+        if !explicit_trust { req.trust = .Hypothesis }
+        if src.role == .UserInstruction && !src.persistent && kind_l != "retract" { src.temporary = true }
+        lease_seconds = norma_core.source_lease(src, !req.anchors.is_empty(), lease_seconds)
+        req.source = .Some(move src)
+    }
     if lease_seconds is .Some(secs) {
         if secs > MAX_LEASE_SECONDS { fail CliError.InvalidArgument { msg: "--lease-seconds exceeds maximum" } }
         req.anchors.push(.LeaseUntilMs { unix_ms: (std.time.wall_ns() / 1_000_000i64) + (secs * 1000u64).to_i64() })
@@ -306,7 +322,7 @@ priv fn cmd_project(args: [str], mut g: GlobalOpts)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
     fails { CliError, norma_store.StoreError }
 {
-    let req = norma_store.ProjectRequest { session: default_session() }
+    let req = norma_store.ProjectRequest { session: default_session(), check_anchors: true, require_anchor_root: true }
     let snapshot = false
     let frame_id: Option<str> = .None
     let i: u64 = 0u64
@@ -339,7 +355,8 @@ priv fn cmd_project(args: [str], mut g: GlobalOpts)
             }
             else if flag == "--entity" || flag == "--active-entities" { push_csv(mut req.active_entities, take_val(args, mut i, flag, inline)?) }
             else if flag == "--include-tentative" { no_inline(flag, inline)?; req.include_tentative = true }
-            else if flag == "--check-anchors" { no_inline(flag, inline)?; req.check_anchors = true }
+            else if flag == "--check-anchors" { no_inline(flag, inline)?; req.check_anchors = true; req.require_anchor_root = false }
+            else if flag == "--no-check-anchors" { no_inline(flag, inline)?; req.check_anchors = false }
             else if flag == "--workspace-dir" { req.workspace_dir = .Some(take_val(args, mut i, flag, inline)?) }
             else if flag == "--reveal-contested" { no_inline(flag, inline)?; req.reveal_contested = true }
             else { fail CliError.InvalidArgument { msg: "unknown flag for project (see 'norma project --help')" } }
@@ -397,7 +414,7 @@ priv fn cmd_inspect(args: [str], mut g: GlobalOpts)
     fails { CliError, norma_store.StoreError }
 {
     let doctor = false
-    let req = norma_store.InspectRequest {}
+    let req = norma_store.InspectRequest { check_anchors: true, require_anchor_root: true }
     let i: u64 = 0u64
     while i < args.len {
         let (flag, inline) = split_flag(args[i])
@@ -408,7 +425,8 @@ priv fn cmd_inspect(args: [str], mut g: GlobalOpts)
         else if flag == "--contested" || flag == "--list-contested" { no_inline(flag, inline)?; req.list_contested = true }
         else if flag == "--tentative" || flag == "--list-tentative" { no_inline(flag, inline)?; req.list_tentative = true }
         else if flag == "--drifted" || flag == "--list-drifted" { no_inline(flag, inline)?; req.list_drifted = true }
-        else if flag == "--check-anchors" { no_inline(flag, inline)?; req.check_anchors = true }
+        else if flag == "--check-anchors" { no_inline(flag, inline)?; req.check_anchors = true; req.require_anchor_root = false }
+        else if flag == "--no-check-anchors" { no_inline(flag, inline)?; req.check_anchors = false }
         else if flag == "--workspace-dir" { req.workspace_dir = .Some(take_val(args, mut i, flag, inline)?) }
         else if flag == "--as-of-ms" {
             let ts = parse_as_of_ms(take_val(args, mut i, flag, inline)?)?
@@ -444,6 +462,7 @@ priv fn cmd_mcp(args: [str], mut g: GlobalOpts)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { CliError, norma_store.StoreError }
 {
     let session = default_session(); let strict_secrets = false; let durability = norma_store.Durability.Normal
+    let source_role: Option<norma_core.SourceRole> = .None
     let workspace_dir: Option<str> = .None; let read_only = false; let i: u64 = 0u64
     while i < args.len {
         let (flag, inline) = split_flag(args[i])
@@ -451,6 +470,14 @@ priv fn cmd_mcp(args: [str], mut g: GlobalOpts)
         if flag == "--session" { session = take_val(args, mut i, flag, inline)? }
         else if flag == "--strict-secrets" { no_inline(flag, inline)?; strict_secrets = true }
         else if flag == "--workspace-dir" { workspace_dir = .Some(take_val(args, mut i, flag, inline)?) }
+        else if flag == "--source-role" {
+            let raw = take_val(args, mut i, flag, inline)?
+            let role = map_core(move (try norma_core.parse_source_role(raw)))?
+            if role != .Web && role != .Tool && role != .Assistant {
+                fail CliError.InvalidArgument { msg: "--source-role for mcp must be web, tool or assistant" }
+            }
+            source_role = .Some(role)
+        }
         else if flag == "--read-only" { no_inline(flag, inline)?; read_only = true }
         else if flag == "--durability" {
             durability = match std.text.ascii_lower_str(take_val(args, mut i, flag, inline)?) {
@@ -468,14 +495,14 @@ priv fn cmd_mcp(args: [str], mut g: GlobalOpts)
     if read_only {
         provide { norma_store.ReadOnlyFs } {
             let store = norma_store.Store.open(data_dir, norma_store.StoreConfig { durability: durability, redact_mode: redact_mode, read_only: true, lazy_lock: false })?
-            let sess = norma_mcp.McpSession.new(move store, norma_mcp.McpConfig { session: session, redact_mode: redact_mode, workspace_dir: eff_ws })
+            let sess = norma_mcp.McpSession.new(move store, norma_mcp.McpConfig { source_role: source_role, session: session, redact_mode: redact_mode, workspace_dir: eff_ws })
             defer norma_mcp.McpSession.close(move sess)
             try { norma_mcp.serve_stdio(mut sess)? } catch { std.sys.IoError { kind, .. } => { if kind != .BrokenPipe { fail CliError.Io { msg: "mcp stdio error" } } } }
         }
         return
     }
     let store = norma_store.Store.open(data_dir, norma_store.StoreConfig { durability: durability, redact_mode: redact_mode, read_only: false, lazy_lock: true })?
-    let sess = norma_mcp.McpSession.new(move store, norma_mcp.McpConfig { session: session, redact_mode: redact_mode, workspace_dir: eff_ws })
+    let sess = norma_mcp.McpSession.new(move store, norma_mcp.McpConfig { source_role: source_role, session: session, redact_mode: redact_mode, workspace_dir: eff_ws })
     defer norma_mcp.McpSession.close(move sess)
     try { norma_mcp.serve_stdio(mut sess)? } catch { std.sys.IoError { kind, .. } => { if kind != .BrokenPipe { fail CliError.Io { msg: "mcp stdio error" } } } }
 }

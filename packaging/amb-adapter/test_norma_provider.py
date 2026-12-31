@@ -1977,6 +1977,10 @@ class NormaAmbAdapterTests(unittest.TestCase):
                         def claim(name, **fields):
                             args = {"space": space, "slot": f"session:s:user.doc_{name}",
                                     "trust": "verified", **fields}
+                            if args.get("kind") in ("rule", "procedure"):
+                                args.update(source_role="user_instruction", persistent=True)
+                            else:
+                                args.update(source_role="observation")
                             return proc.call_tool("mem_claim", args)["claim"]
 
                         def deref(ids):

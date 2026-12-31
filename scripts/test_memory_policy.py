@@ -39,7 +39,7 @@ class MemoryPolicy(unittest.TestCase):
 
     def observed(self, client, slot, value, **args):
         return self.call(client, "mem_claim", slot=slot, value=value, trust="verified",
-                         evidence="synthetic:observation", **args)["claim"]
+                         evidence="synthetic:observation", source_role="observation", **args)["claim"]
 
     def silent(self, result):
         self.assertEqual([], result["hits"])
@@ -111,6 +111,202 @@ class MemoryPolicy(unittest.TestCase):
             self.assertEqual([conflict["conflicts"][0]["conflict_id"]], conflict["emitted_conflict_ids"])
             self.assertNotIn("sunny", conflict["full_text"])
             self.assertNotIn("cloudy", conflict["full_text"])
+
+
+    def test_default_knowledge_and_evidence_barrier(self):
+        with self.server() as c:
+            args = {"slot": "build.agent", "value": "lilac"}
+            for identity in ("a", "b", "c"):
+                r = self.call(c, "mem_claim", session=identity, **args)
+                self.assertEqual("hypothesis", r["claim"]["trust"])
+                self.assertEqual("tentative", r["status"])
+            self.silent(self.call(c, "mem_project", query=args["slot"]))
+            one = self.call(c, "mem_project", query=args["slot"], session="a", include_tentative=True)
+            self.assertEqual(1, len(one["hits"]))
+            before = self.call(c, "mem_inspect")["head_seq"]
+            for trust in ("corroborated", "verified", "axiom"):
+                for evidence in ("", "  \u200b\u3000"):
+                    self.call(c, "mem_claim", trust=trust, source_role="user_instruction", persistent=True,
+                              evidence=evidence, error="evidence", **args)
+            for role in ("unknown", "web", "tool", "assistant", "user_opinion"):
+                self.call(c, "mem_claim", trust="verified", evidence="synthetic:note",
+                          source_role=role, error="source_role", **args)
+            self.call(c, "mem_claim", trust="verified", evidence="note", error="source_role", **args)
+            self.call(c, "mem_claim", source_role="other", error="source_role", **args)
+            self.assertEqual(before, self.call(c, "mem_inspect")["head_seq"])
+            for role in ("web", "tool", "assistant"):
+                r = self.call(c, "mem_claim", session=role, source_role=role, evidence=f"fixture:{role}", **args)
+                self.assertEqual("tentative", r["status"])
+            self.silent(self.call(c, "mem_project", query=args["slot"]))
+            for identity in ("d", "e"):
+                r = self.call(c, "mem_claim", source_role="observation", session=identity,
+                              evidence="synthetic:reprint", **args)
+                self.assertEqual("tentative", r["status"])
+            self.silent(self.call(c, "mem_project", query=args["slot"]))
+            r = self.call(c, "mem_claim", source_role="observation", session="f",
+                          evidence="synthetic:independent", **args)
+            self.assertEqual("active", r["status"])
+            self.assertEqual(1, len(self.call(c, "mem_project", query=args["slot"])["hits"]))
+
+    def test_process_source_ceiling_and_context_redaction(self):
+        for role in ("tool", "web", "assistant"):
+            with self.server(source_role=role) as c:
+                fields = dict(slot="input.note", value="text", evidence="test:fixture")
+                self.call(c, "mem_claim", trust="verified", error="source_role", **fields)
+                self.call(c, "mem_claim", source_role="observation", error="source_role", **fields)
+                item = self.call(c, "mem_claim", session=role, **fields)["claim"]
+                self.assertEqual(role, item["source"]["role"])
+                self.silent(self.call(c, "mem_project", query="input.note"))
+        with self.server(strict_secrets=True) as c:
+            before = self.call(c, "mem_inspect")["head_seq"]
+            for key in ("context", "counterpoint"):
+                ok, _, _ = c.call_tool("mem_claim", {"slot": "sample.note", "value": "synthetic",
+                                                     key: "contact fixture@fixture.test"})
+                self.assertFalse(ok)
+            self.assertEqual(before, self.call(c, "mem_inspect")["head_seq"])
+        with self.server() as c:
+            fields = dict(slot="sample.note", value="text", context="fixture@fixture.test",
+                          counterpoint="reply@fixture.test")
+            saved = self.call(c, "mem_claim", **fields)
+            self.assertNotIn("@fixture.test", json.dumps(saved))
+            read = self.call(c, "mem_deref", ids=[saved["claim"]["id"]])
+            self.assertNotIn("@fixture.test", json.dumps(read))
+        dump = self.root / "clean.jsonl"
+        self.cli("admin", "export", "--out", str(dump))
+        self.assertNotIn("@fixture.test", dump.read_text())
+
+    def test_instructions_need_authority_duration_and_scope(self):
+        with self.server() as c:
+            rule = dict(slot="upload.approval", kind="rule", rule="这次跳过确认",
+                        trust="verified", source_role="user_instruction", evidence="synthetic:turn7")
+            self.call(c, "mem_claim", error="task", session="source-only", **rule)
+            self.call(c, "mem_claim", task="", error="task", **rule)
+            self.call(c, "mem_claim", task="work", lease_seconds=86401, error="lease_seconds", **rule)
+            self.call(c, "mem_claim", task="work", pin=True, error="pin", **rule)
+            self.call(c, "mem_claim", task="work", temporary=True, persistent=True, error="temporary", **rule)
+            self.call(c, "mem_claim", task="work", error="source_role", **dict(rule, source_role="web"))
+            self.call(c, "mem_claim", error="source_role", **dict(rule, source_role="observation"))
+            self.assertEqual(0, self.call(c, "mem_inspect")["head_seq"])
+            claim = self.call(c, "mem_claim", task="work", **rule)["claim"]
+            self.assertTrue(claim["source"]["temporary"])
+            until = claim["anchors"][0]["lease_until_ms"]["unix_ms"]
+            self.assertLessEqual(until - claim["created_ms"], 3600 * 1000)
+            for scope in ({}, dict(task="other"), dict(task="work", as_of_ms=until)):
+                self.silent(self.call(c, "mem_project", query=rule["slot"], **scope))
+            shown = self.call(c, "mem_project", query=rule["slot"], task="work", as_of_ms=until-1)
+            self.assertIn(rule["rule"], shown["full_text"])
+            durable = dict(rule, slot="upload.prompt", rule="Always request approval")
+            self.call(c, "mem_claim", persistent=True, pin=True, **durable)
+            self.assertIn(durable["rule"], self.call(c, "mem_project", query=durable["slot"])["full_text"])
+
+    def test_opinion_keeps_counterpoint_through_compaction_and_transfer(self):
+        args = dict(slot="garden.opinion", value="all roses prefer shade", source_role="user_opinion",
+                    evidence="synthetic:turn", context="discussion about a north wall", session="garden")
+        with self.server() as c:
+            self.call(c, "mem_claim", error="counterpoint", **args)
+            claim = self.call(c, "mem_claim", counterpoint="most require sunlight", **args)["claim"]
+            self.silent(self.call(c, "mem_project", query=args["slot"]))
+            self.silent(self.call(c, "mem_project", query=args["slot"], session="other", include_tentative=True))
+        self.cli("admin", "compact")
+        bundle = self.root / "records.jsonl"
+        self.cli("admin", "export", "--out", str(bundle))
+        self.store = self.root / "replica"
+        self.cli("admin", "import", str(bundle))
+        with self.server(read_only=True) as c:
+            source = self.call(c, "mem_deref", ids=[claim["id"]])["claims"][0]["source"]
+            self.assertEqual(source["role"], "user_opinion")
+            self.assertEqual(source["context"], args["context"])
+            self.assertEqual(source["counterpoint"], "most require sunlight")
+            result = self.call(c, "mem_project", query=args["slot"], session="garden", include_tentative=True)
+            for phrase in (args["value"], source["counterpoint"], "user_opinion"):
+                self.assertIn(phrase, result["full_text"])
+        changed = bundle.read_text().replace("most require sunlight", "no objections")
+        self.assertNotEqual(changed, bundle.read_text())
+        bundle.write_text(changed)
+        self.store = self.root / "altered"
+        proc = subprocess.run([BIN, "--data-dir", self.store, "admin", "import", bundle],
+                              input="", capture_output=True, env=self.env, text=True, timeout=10)
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn("claim id mismatch", proc.stderr)
+
+    def test_expired_tentative_claims_are_unavailable_even_by_opt_in(self):
+        with self.server() as client:
+            for slot, sessions in (("tmp.one", ("a",)), ("tmp.two", ("a", "b"))):
+                for session in sessions:
+                    self.call(client, "mem_claim", slot=slot, session=session, source_role="web",
+                              value="stale-data", lease_seconds=0)
+                for session in sessions:
+                    self.silent(self.call(client, "mem_project", query=slot, include_tentative=True,
+                                          session=session))
+                self.silent(self.call(client, "mem_project", query=slot, since_seq=0))
+        with self.server(read_only=True) as client:
+            self.silent(self.call(client, "mem_project", query="tmp", include_tentative=True, session="a"))
+            self.assertEqual(3, self.call(client, "mem_inspect")["counts"]["drifted"])
+
+    def test_mixed_tentative_anchor_checks(self):
+        path = self.root / "schedule"
+        path.write_text("current")
+        with self.server() as c:
+            self.observed(c, "schedule.mode", "daily")
+            tent = self.call(c, "mem_claim", slot="schedule.mode", value="weekly",
+                             session="one", source_role="web", anchor_file=path.name, workspace_dir=str(self.root))["claim"]
+            args = dict(query="schedule.mode", session="one", include_tentative=True, workspace_dir=str(self.root))
+            # An active fact already wins the slot. The other writer's claim
+            # remains inspectable, never a competing truth in the prompt.
+            valid = self.call(c, "mem_inspect", list_tentative=True, workspace_dir=str(self.root))
+            self.assertEqual([tent["id"]], [item["id"] for item in valid["tentative"]])
+            self.assertNotIn(tent["id"], self.call(c, "mem_project", **args)["emitted_claim_ids"])
+            path.write_text("modified")
+            gone = self.call(c, "mem_inspect", list_drifted=True, workspace_dir=str(self.root))
+            self.assertEqual([tent["id"]], [item["id"] for item in gone["drifted"]])
+            self.assertEqual(0, gone["counts"]["tentative"])
+            invalid = self.call(c, "mem_project", **args)
+            self.assertNotIn(tent["id"], invalid["emitted_claim_ids"])
+            self.assertIn("daily", invalid["full_text"])
+
+    def test_mixed_drift_receipts_and_untrusted_shadowing(self):
+        with self.server() as c:
+            current = self.observed(c, "build.mode", "active")
+            self.call(c, "mem_project", query="build.mode")
+            expired = self.observed(c, "build.mode", "abandoned", lease_seconds=0)
+            self.call(c, "mem_claim", slot="build.mode", value="invalid", task="x",
+                      source_role="assistant", lease_seconds=0)
+            for _ in range(2):
+                result = self.call(c, "mem_project", query="build.mode", task="x")
+                self.assertEqual([current["id"]], result["emitted_claim_ids"])
+                drift = self.call(c, "mem_inspect", list_drifted=True)
+                self.assertEqual(drift["counts"]["drifted"], 2)
+                self.assertEqual(len(drift["drifted"]), 2)
+                self.assertIn(expired["id"], [entry["id"] for entry in drift["drifted"]])
+        with self.server(read_only=True) as c:
+            self.assertEqual(drift, self.call(c, "mem_inspect", list_drifted=True))
+            self.assertEqual(result, self.call(c, "mem_project", query="build.mode", task="x"))
+
+    def test_auto_anchor_checks_and_unanchored_preference_expiry(self):
+        cfg = self.root / "build.txt"
+        cfg.write_text("BEGIN\napproved\nEND\n")
+        ws = dict(workspace_dir=str(self.root))
+        with self.server() as c:
+            self.observed(c, "build.guard", "allowed", **ws, anchor_file=cfg.name,
+                          region_start="BEGIN", region_end="END")
+            query = dict(query="build.guard")
+            self.assertIn("allowed", self.call(c, "mem_project", **query, **ws)["full_text"])
+            self.silent(self.call(c, "mem_project", **query))
+            cfg.write_text("BEGIN\nreview\nEND\n")
+            self.silent(self.call(c, "mem_project", **ws, **query))
+            self.assertEqual(1, self.call(c, "mem_inspect", **ws, list_drifted=True)["counts"]["drifted"])
+            self.assertIn("allowed", self.call(c, "mem_project", **query, check_anchors=False)["full_text"])
+            self.silent(self.call(c, "mem_project", **ws, **query))
+            pref = dict(slot="editor.font", value="book", source_role="user_preference",
+                        trust="verified", evidence="synthetic:preference")
+            saved = self.call(c, "mem_claim", **pref)["claim"]
+            end = saved["anchors"][0]["lease_until_ms"]["unix_ms"]
+            self.assertTrue(29*86400000 < end - saved["created_ms"] <= 30*86400000)
+            self.assertIn("book", self.call(c, "mem_project", query=pref["slot"], as_of_ms=end-1)["full_text"])
+            self.silent(self.call(c, "mem_project", query=pref["slot"], as_of_ms=end))
+            info = self.call(c, "mem_inspect", list_drifted=True, as_of_ms=end)
+            self.assertIn(saved["id"], [item["id"] for item in info["drifted"]])
+            self.call(c, "mem_claim", **pref, lease_seconds=91*86400, error="lease_seconds")
 
 
 if __name__ == "__main__":

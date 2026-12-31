@@ -74,6 +74,13 @@ priv fn collect_active_space_anchors_fresh(s: Store, space: str, now_ms: i64, as
                 let tips: Vec<norma_core.Claim> = match fr { .Active { tips } => tips.clone(), .Contested { tips, .. } => tips.clone(), .Tentative { tips } => tips.clone(), .Drifted { tips } => tips.clone(), .Retracted => [] }
                 for tc in tips { for a in tc.anchors { if norma_core.anchor_check_key(a) is .Some(ak) && seen.insert(ak) { out.push(a.clone()) } } }
             }
+            // A trusted frontier can coexist with independent E0 observations.
+            // Check their files too, without probing superseded history.
+            for tc in sl {
+                if tc.slot == rep.slot && tc.scope == rep.scope && fl.status_by_id.get_view_str(tc.id) is .Some(.Tentative) {
+                    for a in tc.anchors { if norma_core.anchor_check_key(a) is .Some(ak) && seen.insert(ak) { out.push(a.clone()) } }
+                }
+            }
         }
     }
     out.sort_by { a, b => cmp_anchor_canonical(a, b) }
@@ -120,7 +127,7 @@ priv fn restore_anchor_caches(mut c: StoreCache, space: str, move anc: SpaceAnch
     }
 }
 
-priv fn verify_space_anchors_fast(s: Store, space: str, now_ms: i64, as_of_ms: Option<i64>, ws: Option<str>) -> SpaceAnchorCheck needs { std.sys.Fs } {
+priv fn verify_space_anchors_fast(s: Store, space: str, now_ms: i64, as_of_ms: Option<i64>, ws: Option<str>, require_root: bool) -> SpaceAnchorCheck needs { std.sys.Fs } {
     let (hit_opt, local_cache) = s.cache.with_mutex { mut c =>
         let hit: Option<ActiveAnchorsCache> = if as_of_ms.is_none() {
             let valid = match c.active_anchors.get_view_str(space) {
@@ -146,6 +153,15 @@ priv fn verify_space_anchors_fast(s: Store, space: str, now_ms: i64, as_of_ms: O
     }
     let n = anchors.len()
     let sig_b = std.text.Builder.with_capacity(n)
+    // The caller supplied no root. Never resolve a stored path against the
+    // server's working directory or assume an unchecked file is intact.
+    if require_root && ws.is_none() {
+        return SpaceAnchorCheck {
+            asig: std.text.repeat("0", n), capped: false, skipped: n, anchors: move anchors,
+            cache_eligible: cache_eligible, valid_from_ms: vf, valid_until_ms: vu,
+            had_cache: true, stat_cache: move local_cache,
+        }
+    }
     let verified_dirs: Map<str, str> = Map.new()
     let verified_dirs_seeded = false
     let ws_clean: Option<str> = match ws {
@@ -171,7 +187,7 @@ priv fn verify_space_anchors_fast(s: Store, space: str, now_ms: i64, as_of_ms: O
             .FileDigest { path, .. } | .RegionDigest { path, .. } => {
                 if probes >= MAX_FILE_ANCHOR_PROBES {
                     capped = true; skipped += 1u64
-                    for _ in run_lo..run_hi { sig_b.push_byte('1') }
+                    for _ in run_lo..run_hi { sig_b.push_byte('0') }
                     run_lo = run_hi; continue
                 }
                 probes += 1u64
@@ -279,6 +295,7 @@ priv fn frame_cache_key(req: ProjectRequest, eff_as_of: Option<i64>) -> str {
     for e in req.active_entities { push_len_str(mut b, e); b.push_byte(',') }
     b.push_byte('|'); b.push_u64(req.max_tokens.to_u64()); b.push_byte('|'); b.push_u64(req.limit)
     b.push_byte('|'); b.push_bool(req.relevant_only); b.push_byte('|'); b.push_u64(req.min_score_milli)
+    b.push_byte('|'); b.push_bool(req.require_anchor_root)
     b.push_byte('|'); b.push_bool(req.include_tentative); b.push_byte('|'); b.push_bool(req.check_anchors); b.push_byte('|'); b.push_bool(req.reveal_contested)
     b.push_byte('|'); b.push_bool(req.include_evidence); b.push_byte('|'); b.push_bool(req.explain); b.push_byte('|')
     if req.known_prefix_hash is .Some(kh) { push_len_str(mut b, kh) }; b.push_byte('|')
@@ -299,8 +316,12 @@ priv fn build_cached_space_as_of(s: Store, space: str, now_ms: i64, as_of_ms: Op
                 if c.space != space || (as_of_ms is .Some(cut) && c.created_ms > cut) { return }
                 if c.causes.is_empty() {
                     if c.payload is .Retract { .. } { tot.historical += 1u64; add_slot_scope_entry(mut slot_scopes, c.slot, c.scope, .Retracted); return }
+                    if is_claim_drifted_local(c, now_ms, check_anchors, intact) {
+                        tot.drifted += 1u64; drifted_indices.push(i0.to_u32())
+                        if c.trust != .Hypothesis { add_slot_scope_entry(mut slot_scopes, c.slot, c.scope, .Drifted) }
+                        return
+                    }
                     if c.trust == .Hypothesis { tot.tentative += 1u64; raw_items.push((i0.to_u32(), true)); return }
-                    if is_claim_drifted_local(c, now_ms, check_anchors, intact) { tot.drifted += 1u64; drifted_indices.push(i0.to_u32()); add_slot_scope_entry(mut slot_scopes, c.slot, c.scope, .Drifted); return }
                     tot.active += 1u64; raw_items.push((i0.to_u32(), false)); if !is_claim_set_fact(c) { add_slot_scope_entry(mut slot_scopes, c.slot, c.scope, .Active) }
                 } else { multi_idxs.push(i0) }
             }
@@ -335,13 +356,14 @@ priv fn build_cached_space_as_of(s: Store, space: str, now_ms: i64, as_of_ms: Op
                     let tids: Vec<u32> = Vec.with_capacity(tips.len()); for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { tids.push(ci.to_u32()) } }
                     if !tids.is_empty() { contested.push(make_contested_entry(conflict_id.clone(), tips[0].slot.clone(), c0.scope, move tids)); add_slot_scope_entry(mut slot_scopes, tips[0].slot, c0.scope, .Contested) }
                 }
-                .Drifted { tips } => { for c in tips { if claim_idx_of(s, c.id) is .Some(ci) { drifted_indices.push(ci.to_u32()) } }; add_slot_scope_entry(mut slot_scopes, c0.slot, c0.scope, .Drifted) }
+                .Drifted { tips } => if drift_shadows_parent(tips.view_of(), fl) { add_slot_scope_entry(mut slot_scopes, c0.slot, c0.scope, .Drifted) }
                 .Retracted => add_slot_scope_entry(mut slot_scopes, c0.slot, c0.scope, .Retracted)
             }
         }
-        if !is_tent_frontier && sc.tentative > 0u64 && fl.history_by_slot.get_view_str(sk) is .Some(hids) {
+        if (sc.drifted > 0u64 || (!is_tent_frontier && sc.tentative > 0u64)) && fl.history_by_slot.get_view_str(sk) is .Some(hids) {
             for hid in hids {
-                if fl.status_by_id.get_view_str(hid) is .Some(.Tentative) && claim_idx_of(s, hid) is .Some(ci) {
+                if fl.drifted_ids.contains_str(hid) && claim_idx_of(s, hid) is .Some(ci) { drifted_indices.push(ci.to_u32()) }
+                if !is_tent_frontier && fl.status_by_id.get_view_str(hid) is .Some(.Tentative) && claim_idx_of(s, hid) is .Some(ci) {
                     extra_tentative_indices.push(ci.to_u32())
                 }
             }
@@ -352,7 +374,14 @@ priv fn build_cached_space_as_of(s: Store, space: str, now_ms: i64, as_of_ms: Op
     CachedSpace { head_seq: s.head, check_files: check_anchors, anchors_sig: asig.clone(), built_now_ms: now_ms, valid_from_ms: vf, valid_until_ms: vu, counts: tot, index: move idx, prefix_cache: Map.new(), frontier_hash_cache: Map.new() }
 }
 
+// Non-witness E0 claims can never enter a default projection. Avoid
+// introducing them as stale slot notices on unrelated readers' cursors.
+priv fn drift_visible(c: norma_core.Claim, req: ProjectRequest) -> bool {
+    c.trust != .Hypothesis || norma_core.eligible_witness(c) || (req.include_tentative && c.session == req.session)
+}
+
 priv fn push_slot_drifted_deltas(
+    req: ProjectRequest,
     space: str,
     scope: norma_core.Scope,
     slot: str,
@@ -369,6 +398,7 @@ priv fn push_slot_drifted_deltas(
             && c.slot == slot
             && !(eff_as_of is .Some(cut) && c.created_ms > cut)
             && drifted_ids.contains_str(c.id)
+            && drift_visible(c, req)
             && emitted_drifted.insert(c.id.clone())
         {
             deltas.push(norma_core.FrontierDelta { kind: .Drifted, slot: slot.clone(), claim: .Some(c.clone()) })
@@ -447,7 +477,7 @@ priv fn compute_frontier_deltas(
         if !post_is_set && !scope_wins { continue }
         // Drift belongs to individual causal tips, even when the only remaining
         // live tip retracts a different branch. The fold excludes dominated tips.
-        push_slot_drifted_deltas(req.space, scope, slot, eff_as_of, post_slice.view_of(), post_fl.drifted_ids, mut deltas)
+        push_slot_drifted_deltas(req, req.space, scope, slot, eff_as_of, post_slice.view_of(), post_fl.drifted_ids, mut deltas)
         if post_fr is .Drifted { .. } { continue }
         let has_new_seq = for c in post_slice { if c.seq > base_seq && !(eff_as_of is .Some(cut) && c.created_ms > cut) { break true } } else { false }
         let pre_opt: Option<norma_core.SlotFrontier> = if has_new_seq {
@@ -574,7 +604,7 @@ pub fn Store.project_with_expiry(s: Store, req: ProjectRequest) -> (ProjectRespo
         .None => .None
     }
     let recency_q = has_recency_cue(std.text.ascii_lower_str(std.text.trim(req.query)))
-    let anc = if req.check_anchors { verify_space_anchors_fast(s, req.space, now_ms, eff_as_of, req.workspace_dir) } else { empty_space_anchor_check() }
+    let anc = if req.check_anchors { verify_space_anchors_fast(s, req.space, now_ms, eff_as_of, req.workspace_dir, req.require_anchor_root) } else { empty_space_anchor_check() }
     let asig = anc.asig.clone(); let anc_capped = anc.capped; let anc_skipped = anc.skipped
     let fkey = frame_cache_key(req, eff_as_of)
     let (rec_out, vf_ms, vu_ms, delta_intact, delta_drifted) = if eff_as_of.is_some() {
@@ -903,7 +933,7 @@ pub fn Store.inspect(s: Store, req: InspectRequest) -> InspectResponse needs { s
     let tot = SpaceCounts { active: 0u64, contested: 0u64, tentative: 0u64, historical: 0u64, drifted: 0u64 }
     let contested: Vec<ConflictSummary> = []; let tentative: Vec<norma_core.Claim> = []; let drifted: Vec<norma_core.Claim> = []; let history: Vec<norma_core.Claim> = []
     for sp in targets {
-        let anc = if req.check_anchors { verify_space_anchors_fast(s, sp, now_ms, req.as_of_ms, req.workspace_dir) } else { empty_space_anchor_check() }
+        let anc = if req.check_anchors { verify_space_anchors_fast(s, sp, now_ms, req.as_of_ms, req.workspace_dir, req.require_anchor_root) } else { empty_space_anchor_check() }
         let asig = anc.asig.clone()
         if req.as_of_ms.is_some() {
             if anc.had_cache { s.cache.with_mutex { mut c => c.anchor_cache = move anc.stat_cache; anc.had_cache = false } }

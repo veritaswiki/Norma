@@ -416,9 +416,11 @@ priv fn parse_jsonl_bundle(in_path: str, space: Option<str>) -> TransferBundle n
         try {
             norma_core.validate_payload(c.slot, c.payload)?
             norma_core.validate_anchors(c.anchors.view_of())?
+            if c.source is .Some(src) { norma_core.validate_source(src, c.scope, c.payload, c.trust, c.evidence, c.anchors.view_of(), c.created_ms)? }
         } catch { e => fail core_err(e) }
         if norma_core.compute_payload_hash(c.payload) != c.payload_hash { fail StoreError.InvalidInput { field: "jsonl", reason: "claim payload_hash mismatch" } }
-        if c.id != norma_core.compute_claim_id(c.space, c.scope, c.slot, c.payload_hash, c.trust, c.session, c.causes.view_of(), c.anchors.view_of(), c.created_ms) { fail StoreError.InvalidInput { field: "jsonl", reason: "claim id mismatch" } }
+        let base_id = norma_core.compute_claim_id(c.space, c.scope, c.slot, c.payload_hash, c.trust, c.session, c.causes.view_of(), c.anchors.view_of(), c.created_ms)
+        if c.id != norma_core.attributed_id(base_id, c.source, c.evidence) { fail StoreError.InvalidInput { field: "jsonl", reason: "claim id mismatch" } }
         check_claim_frame_size_for_seq(c, c.seq)?
         if space is .Some(sp) && c.space != sp { continue }
         claims.push(move c)
@@ -534,7 +536,8 @@ pub fn Store.merge_claims(mut s: Store, remote_claims: Vec<norma_core.Claim>) ->
             let added: u64 = 0u64
             for c in move merged {
                 if claim_idx_of(s, c.id) is .Some(_) { continue }
-                let assigned = norma_core.Claim { id: c.id, seq: s.head + 1u64, space: c.space, scope: c.scope, slot: c.slot, payload: c.payload, payload_hash: c.payload_hash, trust: c.trust, session: c.session, evidence: c.evidence, causes: c.causes, anchors: c.anchors, blobs: c.blobs, created_ms: c.created_ms }
+                let assigned = move c
+                assigned.seq = s.head + 1u64
                 append_claim_to_log(mut s, assigned, .None, s.cfg.durability == .Full)?; added += 1u64
             }
             added

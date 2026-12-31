@@ -21,6 +21,11 @@ pub struct MemClaimArgs {
     pub hint: Option<str> = .None
     pub reason: Option<str> = .None
     pub trust: Option<str> = .None
+    pub source_role: Option<str> = .None
+    pub context: str = ""
+    pub counterpoint: str = ""
+    pub temporary: bool = false
+    pub persistent: bool = false
     pub session: Option<str> = .None
     pub evidence: str = ""
     pub causes: Vec<str> = []
@@ -54,7 +59,7 @@ pub struct MemProjectArgs {
     pub as_of_ms: Option<i64> = .None
     pub verbose: bool = false
     pub include_tentative: bool = false
-    pub check_anchors: bool = false
+    pub check_anchors: Option<bool> = .None
     pub workspace_dir: Option<str> = .None
     pub reveal_contested: bool = false
     pub include_evidence: bool = false
@@ -83,7 +88,7 @@ pub struct MemInspectArgs {
     pub list_contested: bool = false
     pub list_tentative: bool = false
     pub list_drifted: bool = false
-    pub check_anchors: bool = false
+    pub check_anchors: Option<bool> = .None
     pub workspace_dir: Option<str> = .None
     pub include_doctor: bool = false
     pub limit: u64 = 50u64
@@ -124,7 +129,12 @@ priv fn prop_desc(k: str) -> str {
         "blob_kind" => "Blob media classification"
         "hint" => "Short searchable blob hint"
         "reason" => "Retraction rationale"
-        "trust" => "Epistemic trust tier"
+        "trust" => "Default hypothesis. Higher trust needs role and evidence"
+        "source_role" => "Declared origin"
+        "context" => "Original context"
+        "counterpoint" => "Objection or explicit absence for opinions"
+        "temporary" => "Requires task or scope_session"
+        "persistent" => "Explicitly approved durable instruction"
         "session" => "Caller session ID"
         "evidence" => "Source citation or proof"
         "causes" => "Parent claim IDs to supersede/merge"
@@ -152,7 +162,7 @@ priv fn prop_desc(k: str) -> str {
         "as_of_ms" => "Point-in-time cutoff (unix ms)"
         "verbose" => "Include full legacy JSON fields"
         "include_tentative" => "Include uncorroborated E0 claims"
-        "check_anchors" => "Verify file/region/lease anchors live"
+        "check_anchors" => "Verify anchors (default on)"
         "reveal_contested" => "Show contested tip values"
         "include_evidence" => "Include sufficiency evidence report"
         "explain" => "Include scoring explanation"
@@ -172,6 +182,7 @@ priv fn prop_enum(k: str) -> Vec<str> {
     match k {
         "kind" => ["fact", "rule", "procedure", "blob", "retract"]
         "trust" => ["hypothesis", "corroborated", "verified", "axiom"]
+        "source_role" => ["unknown", "observation", "user_instruction", "user_preference", "user_opinion", "web", "tool", "assistant"]
         "cardinality" => ["single", "set"]
         "value_type" => ["text", "int", "bool", "sym", "blob_ref"]
         "blob_kind" => ["json", "diff", "code", "log", "script", "text"]
@@ -259,8 +270,8 @@ priv fn make_tool_def<T: std.JsonSchema>(name: str, desc: str) -> std.json.Value
 
 pub fn tool_definitions_json() -> Vec<std.json.Value> {
     [
-        make_tool_def<MemClaimArgs>(TOOL_MEM_CLAIM, "Assert, supersede, retract, or attach a blob claim in the Causal-DAG store."),
-        make_tool_def<MemProjectArgs>(TOOL_MEM_PROJECT, "Compile KV-cached active truth table, causal delta, and hybrid ranked memory within a token budget."),
+        make_tool_def<MemClaimArgs>(TOOL_MEM_CLAIM, "Record a sourced claim. Instructions default to temporary. Keep both sides of opinions."),
+        make_tool_def<MemProjectArgs>(TOOL_MEM_PROJECT, "Recall relevant memory. Empty text means abstain. Ask once on conflict."),
         make_tool_def<MemDerefArgs>(TOOL_MEM_DEREF, "Fetch bounded claim or blob payloads by ID with optional causal provenance chain."),
         make_tool_def<MemInspectArgs>(TOOL_MEM_INSPECT, "Inspect store frontier counts, contested/tentative/drifted slots, history, or doctor health."),
     ]

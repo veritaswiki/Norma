@@ -15,6 +15,9 @@ Norma v2 is a local pure-Blood memory engine for AI agents that must know when a
 
 ## Client and transfer guarantees
 
+- A default MCP lookup projects only qualifying matches. A miss returns empty text and zero context tokens. Full snapshots and queryless cursor synchronization are explicit choices. The response lists the claim and conflict IDs actually emitted. Truncated wire text makes its audit incomplete.
+- New MCP writes default to hypotheses. Elevated trust requires an eligible declared source and visible evidence. Keep an opinion and counterpoint together. Temporary instructions need an explicit task or session scope and a bounded lease. Unanchored preferences expire for review. See the [source policy](mcp.md#writing-evidence-and-keeping-context).
+- Check region and file anchors by default. An MCP client without a workspace root gets no unverifiable file facts. Opting out of file checks for diagnostics leaves leases in force.
 - Use observed claim IDs or an observed head sequence to update a single slot. An independent observation can fork the slot. Stale replacements and future read points must fail without committing an inline blob. A partial merge cannot silently retire other tips.
 - Cached replies must respect the requested space, scope, entities, head sequence, anchor state and lease window. Keep retired documents out of ranking statistics. If a compact MCP response clips the ranked list or context, signal truncation.
 - JSONL includes selected claims and reachable blobs. File and stdout exports agree. Validate selected blob references before applying a bundle. A backup covers the full store and requires a new destination. Space selection is a filter. Separate trust boundaries require separate stores and filesystem permissions.

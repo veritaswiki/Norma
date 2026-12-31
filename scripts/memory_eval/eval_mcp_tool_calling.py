@@ -96,12 +96,13 @@ class McpStdioClient:
 
     def __init__(
         self, binary: str, data_dir: str, env: dict[str, str], timeout: float, *,
-        read_only: bool = False, strict_secrets: bool = False,
+        read_only: bool = False, strict_secrets: bool = False, source_role: str | None = None,
     ) -> None:
         self.binary = binary
         self.data_dir = data_dir
         self.read_only = read_only
         self.strict_secrets = strict_secrets
+        self.source_role = source_role
         self.env = env
         self.timeout = timeout
         self.proc: subprocess.Popen[str] | None = None
@@ -110,6 +111,8 @@ class McpStdioClient:
 
     def __enter__(self) -> McpStdioClient:
         command = [self.binary, "--data-dir", self.data_dir, "mcp"]
+        if self.source_role:
+            command.extend(["--source-role", self.source_role])
         if self.read_only:
             command.append("--read-only")
         if self.strict_secrets:
@@ -337,7 +340,7 @@ def build_replay_trajectory() -> list[dict[str, object]]:
                             "slot": "svc:api.port",
                             "kind": "fact",
                             "value": "8080",
-                            "trust": "verified",
+                            "trust": "verified", "source_role": "observation",
                             "evidence": "synth:port-8080",
                         }
                     ),
@@ -358,7 +361,7 @@ def build_replay_trajectory() -> list[dict[str, object]]:
                         "slot": "svc:api.port",
                         "kind": "fact",
                         "value": "9090",
-                        "trust": "verified",
+                        "trust": "verified", "source_role": "observation",
                         "evidence": "synth:port-9090",
                         "causes": [{"$from": "claim_8080", "path": "claim.id"}],
                     },
@@ -410,7 +413,7 @@ def build_replay_trajectory() -> list[dict[str, object]]:
                             "slot": "svc:api.port",
                             "kind": "fact",
                             "value": "8080",
-                            "trust": "verified",
+                            "trust": "verified", "source_role": "observation",
                             "evidence": "synth:stale-8080",
                         }
                     ),
@@ -475,7 +478,7 @@ def build_replay_trajectory() -> list[dict[str, object]]:
                             "slot": "svc:api.port",
                             "kind": "fact",
                             "value": "7070",
-                            "trust": "verified",
+                            "trust": "verified", "source_role": "observation",
                             "evidence": "synth:port-7070",
                         }
                     ),
@@ -797,7 +800,7 @@ def run_live(args: argparse.Namespace) -> dict[str, object]:
                 "role": "system",
                 "content": (
                     "You are evaluating Norma v2 MCP tools on synthetic data in space='default'. "
-                    "Use only mem_claim, mem_project, mem_deref, and mem_inspect. "
+                    "Use only mem_claim, mem_project, mem_deref, and mem_inspect. All port reports are observed test fixtures. Use source_role=observation, trust=verified and cite the test step in evidence. "
                     "When replacing an existing port value, pass causes=[prior_claim_id]. "
                     "When recording an independent conflicting report, omit causes and read_cut_seq."
                 ),

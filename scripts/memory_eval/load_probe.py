@@ -58,7 +58,7 @@ def rpc(n, write, due):
     try:
         if write:
             slot = f'stream.entry{n}'
-            result = call(LOCAL.client, 'mem_claim', slot=slot, value='ready')
+            result = call(LOCAL.client, 'mem_claim', slot=slot, value='ready', trust='verified', source_role='observation', evidence='test:load')
             require(result['claim']['slot'] == slot, 'write mismatch')
         else:
             read_service(LOCAL.client, n)
@@ -92,7 +92,7 @@ def one(binary, env, home, mode, rate, repeat, seconds, clients):
     store = str(Path(home) / 'store')
     with McpStdioClient(binary, store, env, 10) as seed:
         for i in range(100):
-            call(seed, 'mem_claim', slot=f'service{i}.location', value=f'zone{i}')
+            call(seed, 'mem_claim', slot=f'service{i}.location', value=f'zone{i}', trust='verified', source_role='observation', evidence='test:seed')
     with ExitStack() as stack:
         available = queue.SimpleQueue()
         sessions = []

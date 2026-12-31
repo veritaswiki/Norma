@@ -231,20 +231,22 @@ priv fn sorted_disjoint(a: [str], b: [str]) -> bool {
 
 priv fn group_corroborated(gids: [str], claims_by_id: Map<str, Claim>, anc_e0: Map<str, Vec<str>>) -> bool {
     if gids.len() < 2u64 { return false }
-    let norm_entries: Vec<(str, str)> = Vec.with_capacity(gids.len())
+    let norm_entries: Vec<(str, str, str)> = Vec.with_capacity(gids.len())
     for gid in gids {
         let .Some(c) = claims_by_id.get_view_str(gid) else { continue }
+        if !eligible_witness(c) { continue }
         let s = std.text.ascii_lower_str(std.text.trim(c.session))
-        if !s.is_empty() { norm_entries.push((move s, c.id.clone())) }
+        let ev = if c.source.is_some() { std.text.ascii_lower_str(std.text.trim(c.evidence)) } else { "" }
+        if !s.is_empty() { norm_entries.push((move s, c.id.clone(), move ev)) }
     }
     if norm_entries.len() < 2u64 { return false }
     let empty: Vec<str> = []
     for i in 0u64..norm_entries.len() {
-        let (si, idi) = norm_entries[i]
+        let (si, idi, ei) = norm_entries[i]
         let ai = match anc_e0.get_view_str(idi) { .Some(v) => v.view_of(), .None => empty.view_of() }
         for j in (i + 1u64)..norm_entries.len() {
-            let (sj, idj) = norm_entries[j]
-            if si == sj { continue }
+            let (sj, idj, ej) = norm_entries[j]
+            if si == sj || (!ei.is_empty() && ei == ej) { continue }
             let aj = match anc_e0.get_view_str(idj) { .Some(v) => v.view_of(), .None => empty.view_of() }
             if sorted_disjoint(ai, aj) { return true }
         }
@@ -306,7 +308,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
         let raw_slot_name = raw_list[0].slot.clone()
         for c in raw_list {
             hist.push(c.id.clone()); let _ = slot_set.insert(c.id.clone())
-            by_hash.push_entry(corroboration_hash(c), c.id.clone())
+            if eligible_witness(c) && !is_claim_drifted(c, reality) { by_hash.push_entry(corroboration_hash(c), c.id.clone()) }
         }
         history_by_slot.insert(sk.clone(), move hist)
 
@@ -325,7 +327,7 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
                 .Verified | .Axiom => false
             }
             let ch = corroboration_hash(c)
-            let is_corr = corr_hashes.contains_str(ch)
+            let is_corr = corr_hashes.contains_str(ch) && eligible_witness(c)
             if !needs_corr || is_corr {
                 let _ = trusted_set.insert(c.id.clone())
                 if c.trust == .Hypothesis && is_corr { let _ = corroborated_ids.insert(c.id.clone()) }
@@ -340,15 +342,23 @@ pub fn fold_space(space: str, claims: [Claim], reality: RealityCheck) -> FoldedS
         if trusted_tips.is_empty() {
             let dom_e0 = dominated_in_slot(tent_set, slot_set, claims_by_id)
             let tent_tips: Vec<Claim> = []
+            let expired: Vec<Claim> = []
             for c in raw_list {
                 if dom_e0.contains_str(c.id) { status_by_id.insert(c.id.clone(), .Historical) }
+                else if is_claim_drifted(c, reality) {
+                    status_by_id.insert(c.id.clone(), .Drifted); let _ = drifted_ids.insert(c.id.clone()); expired.push(c.clone())
+                }
                 else { status_by_id.insert(c.id.clone(), .Tentative); tent_tips.push(c.clone()) }
             }
-            frontiers.insert(sk.clone(), SlotFrontier.Tentative { tips: move tent_tips })
+            if tent_tips.is_empty() && !expired.is_empty() { frontiers.insert(sk.clone(), SlotFrontier.Drifted { tips: move expired }) }
+            else { frontiers.insert(sk.clone(), SlotFrontier.Tentative { tips: move tent_tips }) }
             continue
         }
         for c in raw_list {
-            if tent_set.contains_str(c.id) && !dom_t.contains_str(c.id) { status_by_id.insert(c.id.clone(), .Tentative) }
+            if tent_set.contains_str(c.id) && !dom_t.contains_str(c.id) {
+                if is_claim_drifted(c, reality) { status_by_id.insert(c.id.clone(), .Drifted); let _ = drifted_ids.insert(c.id.clone()) }
+                else { status_by_id.insert(c.id.clone(), .Tentative) }
+            }
         }
         let all_ret = true
         for t in trusted_tips { if !is_retract(t) { all_ret = false } }

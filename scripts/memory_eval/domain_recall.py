@@ -98,6 +98,10 @@ def call(client, tool, **args):
 
 def load_corpus(client, language, seed):
     targets = {}
+    # Older baselines predate the source field. Discover the contract before
+    # writing, never retry failed writes with weaker trust requirements.
+    schema = next(t["inputSchema"] for t in client.list_tools() if t["name"] == "mem_claim")
+    role = {"source_role": "observation"} if "source_role" in schema["properties"] else {}
     corpus = []
     for i, case in enumerate(CASES):
         if language == "en":
@@ -108,7 +112,8 @@ def load_corpus(client, language, seed):
     corpus.extend((f"widget{i}.option{i}", f"marker{500+i}", None) for i in range(NOISE_COUNT))
     random.Random(seed).shuffle(corpus)
     for slot, value, key in corpus:
-        claim = call(client, "mem_claim", space=language, slot=slot, value=value)["claim"]
+        claim = call(client, "mem_claim", space=language, slot=slot, value=value,
+                     trust="verified", evidence="test:domain", **role)["claim"]
         if key is not None:
             targets[key] = (slot, claim["id"])
     return targets

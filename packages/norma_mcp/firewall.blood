@@ -137,6 +137,12 @@ priv fn scrub_claim_cached(mut r: norma_core.Redactor, mut c: norma_core.Claim, 
     let hs3 = scrub_opt_str_hit(mut r, mut c.scope.task); let hs4 = scrub_opt_str_hit(mut r, mut c.scope.session)
     let hc = scrub_handle_vec(mut r, mut c.causes); let hb = scrub_handle_vec(mut r, mut c.blobs)
     let hm = hs1 || hs2 || hs3 || hs4 || hc || hb
+    if c.source is .Some(src) {
+        let copy = src.clone()
+        if redact_in_place_hit(mut r, mut copy.context) { hm = true }
+        if redact_in_place_hit(mut r, mut copy.counterpoint) { hm = true }
+        c.source = .Some(move copy)
+    }
     for i in 0u64..c.anchors.len() { if scrub_anchor_hit(mut r, mut c.anchors[i]) { hm = true } }
     let comb = norma_core.format_claim_line(c)
     let comb_rule: Option<str> = if comb.len() >= 5u64 {

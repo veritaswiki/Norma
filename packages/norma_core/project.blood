@@ -61,6 +61,19 @@ priv fn sanitize_inline(raw: str, max_bytes: u64) -> str {
 pub fn format_claim_line(claim: Claim) -> str { format_claim_line_trust(claim, claim.trust) }
 
 pub fn format_claim_line_trust(claim: Claim, eff_trust: Trust) -> str {
+    let line = format_payload_line(claim, eff_trust)
+    let .Some(src) = claim.source else { return line }
+    if src.role == .UserOpinion {
+        return "$line [user_opinion context=\"${sanitize_inline(src.context, 160u64)}\" counterpoint=\"${sanitize_inline(src.counterpoint, 240u64)}\"]"
+    }
+    if src.temporary { return "$line [temporary]" }
+    if src.role == .UserPreference { return "$line [user_preference]" }
+    if src.role == .UserInstruction { return "$line [user_instruction]" }
+    if eff_trust == .Hypothesis { return "$line [unverified source=${src.role}]" }
+    line
+}
+
+priv fn format_payload_line(claim: Claim, eff_trust: Trust) -> str {
     let sid = claim.short_id(); let et = trust_tag(eff_trust)
     match claim.payload {
         .Fact { value, .. } => "[$sid $et] ${claim.slot} = \"${sanitize_inline(value, 320u64)}\""

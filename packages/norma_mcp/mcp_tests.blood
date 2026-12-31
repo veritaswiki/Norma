@@ -271,7 +271,7 @@ test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadO
         defer McpSession.close(move sess)
 
         // 1. mem_claim with idempotency_key
-        let c1_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"app\",\"slot\":\"svc:api.port\",\"value\":\"8080\",\"idempotency_key\":\"k1\"}}}"
+        let c1_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"app\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"svc:api.port\",\"value\":\"8080\",\"idempotency_key\":\"k1\"}}}"
         let .Some(c1_b) = sess.handle_line_bytes(c1_req) else { assert false; return }
         let c1_p = assert_tool_ok_payload(assert_valid_json(c1_b)?)?
         let .Some(c1_claim) = c1_p.get_view("claim") else { assert false; return }
@@ -284,7 +284,7 @@ test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadO
         assert c1_dup_p == c1_p
 
         // Same idempotency_key in different space creates an independent non-merged claim in space "other"
-        let c_other_req = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"other\",\"slot\":\"svc:api.port\",\"value\":\"7070\",\"idempotency_key\":\"k1\"}}}"
+        let c_other_req = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"other\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"svc:api.port\",\"value\":\"7070\",\"idempotency_key\":\"k1\"}}}"
         let .Some(c_other_b) = sess.handle_line_bytes(c_other_req) else { assert false; return }
         let c_other_p = assert_tool_ok_payload(assert_valid_json(c_other_b)?)?
         assert c_other_p != c1_p
@@ -296,7 +296,7 @@ test "MCP 4 tools end-to-end: claim, idempotency, project, deref, inspect, ReadO
         assert std.text.contains(std.json.Value.encode(c_other_claim.clone()), "7070")
 
         // 2. Supersede 8080 -> 9090 via causes
-        let sup_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"app\",\"slot\":\"svc:api.port\",\"value\":\"9090\",\"causes\":[\"$c1_id\"]}}}"
+        let sup_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"app\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"svc:api.port\",\"value\":\"9090\",\"causes\":[\"$c1_id\"]}}}"
         let .Some(sup_b) = sess.handle_line_bytes(std.bytes.of_str(sup_req)) else { assert false; return }
         let sup_p = assert_tool_ok_payload(assert_valid_json(sup_b)?)?
         let .Some(sup_claim) = sup_p.get_view("claim") else { assert false; return }
@@ -388,7 +388,7 @@ test "v2.1 MCP handle bypass, since_seq delta, compact wire cache, and 16K struc
         // Seed 60 claims with realistic payloads to exercise overflow_handles + large 16K project
         for i in 0u64..60u64 {
             let v = "service-config-entry-$i-alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi"
-            let req = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"w\",\"slot\":\"svc.cfg.$i\",\"value\":\"$v\",\"scope_session\":\"w1\"}}}"
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"w\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"svc.cfg.$i\",\"value\":\"$v\",\"scope_session\":\"w1\"}}}"
             let .Some(rb) = sess.handle_line_bytes(std.bytes.of_str(req)) else { assert false; return }
             let _ = assert_tool_ok_payload(assert_valid_json(rb)?)?
         }
@@ -409,7 +409,7 @@ test "v2.1 MCP handle bypass, since_seq delta, compact wire cache, and 16K struc
         assert pb2 == pb1
 
         // Mutate one slot -> wire cache invalidates; since_seq emits [DELTA_SINCE ...]
-        let m_req = b"{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"w\",\"slot\":\"svc.new\",\"value\":\"fresh-delta-val\"}}}"
+        let m_req = b"{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"w\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"svc.new\",\"value\":\"fresh-delta-val\"}}}"
         let .Some(mb) = sess.handle_line_bytes(m_req) else { assert false; return }
         let _ = assert_tool_ok_payload(assert_valid_json(mb)?)?
 
@@ -533,7 +533,7 @@ test "v2.1 MCP workspace_dir confinement, RegionDigest anchors, as_of_ms time tr
         assert std.text.contains(sq_ft, "from-concurrent-cli")
 
         // RegionDigest anchor via MCP: unrelated trailing edit -> 0 drift; edit inside region -> drifts!
-        let reg_c = b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"t\",\"slot\":\"cfg.max_conn\",\"value\":\"64\",\"anchor_file\":\"cfg.toml\",\"region_start\":\"MAX_CONN\"}}}"
+        let reg_c = b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"t\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"cfg.max_conn\",\"value\":\"64\",\"anchor_file\":\"cfg.toml\",\"region_start\":\"MAX_CONN\"}}}"
         let .Some(rc_b) = sess.handle_line_bytes(reg_c) else { assert false; return }
         let _ = assert_tool_ok_payload(assert_valid_json(rc_b)?)?
 
@@ -573,7 +573,7 @@ test "v2.1 MCP audit P1-1 split-secret clean_ids bypass and P1-2 metadata egress
 
         // Fill [ACTIVE_TRUTHS] prefix at budget=128 so the split-secret claim lands in [SCOPED_DELTA]
         for i in 0u64..12u64 {
-            let fill = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sec\",\"slot\":\"a.pad.$i\",\"value\":\"padding-entry-$i-for-prefix-cap-fill\"}}}"
+            let fill = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sec\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"a.pad.$i\",\"value\":\"padding-entry-$i-for-prefix-cap-fill\"}}}"
             let .Some(fb) = sess.handle_line_bytes(std.bytes.of_str(fill)) else { assert false; return }
             let _ = assert_tool_ok_payload(assert_valid_json(fb)?)?
         }
@@ -581,7 +581,7 @@ test "v2.1 MCP audit P1-1 split-secret clean_ids bypass and P1-2 metadata egress
         // P1-1: split secret across slot="api_key" and value="Ab12Cd34Ef56Gh78"
         let split_val = "Ab12Cd34"
         split_val.push("Ef56Gh78")
-        let sc_req = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sec\",\"slot\":\"api_key\",\"value\":\"$split_val\"}}}"
+        let sc_req = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sec\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"api_key\",\"value\":\"$split_val\"}}}"
         let .Some(sc_b) = sess.handle_line_bytes(std.bytes.of_str(sc_req)) else { assert false; return }
         let _ = assert_tool_ok_payload(assert_valid_json(sc_b)?)?
 
@@ -600,7 +600,7 @@ test "v2.1 MCP audit P1-1 split-secret clean_ids bypass and P1-2 metadata egress
         // P1-2: secret canaries in scope.workspace & causes across mem_claim and mem_inspect
         let aws = synthetic_aws_canary()
         let gh = synthetic_gh_canary()
-        let meta_req = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sec\",\"slot\":\"meta.test\",\"value\":\"ok\",\"workspace\":\"$aws\",\"causes\":[\"$gh\"]}}}"
+        let meta_req = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sec\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"meta.test\",\"value\":\"ok\",\"workspace\":\"$aws\",\"causes\":[\"$gh\"]}}}"
         let .Some(mr_b) = sess.handle_line_bytes(std.bytes.of_str(meta_req)) else { assert false; return }
         let mr_str = std.text.from_utf8_slice(mr_b)?
         assert !std.text.contains(mr_str, aws)
@@ -673,7 +673,7 @@ test "v2.2 MCP blob auto-hint, b3 blob ref check, notification id -32600, defaul
         assert std.text.contains(std.json.Value.encode(or_p), ab_id)
 
         // 4. McpConfig.session == "w1" defaults target_scope.session on mem_project when session arg is omitted
-        let sc_claim = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"scoped\",\"slot\":\"sess.only\",\"value\":\"visible-in-w1\",\"scope_session\":\"w1\"}}}"
+        let sc_claim = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"scoped\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"sess.only\",\"value\":\"visible-in-w1\",\"scope_session\":\"w1\"}}}"
         let .Some(scc_b) = sess.handle_line_bytes(sc_claim) else { assert false; return }
         let _ = assert_tool_ok_payload(assert_valid_json(scc_b)?)?
         let sc_proj = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"space\":\"scoped\",\"query\":\"sess only\"}}}"
@@ -688,19 +688,19 @@ test "v2.2 MCP blob auto-hint, b3 blob ref check, notification id -32600, defaul
         let sv_blob = "Bl12Ob34"; sv_blob.push("Ef56Gh78")
         let sv_ret = "Re12Tr34"; sv_ret.push("Ef56Gh78")
 
-        let r_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"slot\":\"api_key\",\"kind\":\"rule\",\"rule\":\"$sv_rule\"}}}"
+        let r_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"source_role\":\"user_instruction\",\"persistent\":true,\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"api_key\",\"kind\":\"rule\",\"rule\":\"$sv_rule\"}}}"
         let .Some(rb) = sess.handle_line_bytes(std.bytes.of_str(r_req)) else { assert false; return }
         assert !std.text.contains(std.text.from_utf8_slice(rb)?, sv_rule)
 
-        let pr_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"slot\":\"secret_token\",\"kind\":\"procedure\",\"triggers\":[\"auth\"],\"steps\":[\"$sv_proc\"],\"expect\":\"ok\"}}}"
+        let pr_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"source_role\":\"user_instruction\",\"persistent\":true,\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"secret_token\",\"kind\":\"procedure\",\"triggers\":[\"auth\"],\"steps\":[\"$sv_proc\"],\"expect\":\"ok\"}}}"
         let .Some(prb) = sess.handle_line_bytes(std.bytes.of_str(pr_req)) else { assert false; return }
         assert !std.text.contains(std.text.from_utf8_slice(prb)?, sv_proc)
 
-        let bl_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"slot\":\"client_secret\",\"kind\":\"blob\",\"blob_data\":\"safe body\",\"hint\":\"$sv_blob\"}}}"
+        let bl_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"client_secret\",\"kind\":\"blob\",\"blob_data\":\"safe body\",\"hint\":\"$sv_blob\"}}}"
         let .Some(blb) = sess.handle_line_bytes(std.bytes.of_str(bl_req)) else { assert false; return }
         assert !std.text.contains(std.text.from_utf8_slice(blb)?, sv_blob)
 
-        let rt_req = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"slot\":\"access_token\",\"kind\":\"retract\",\"reason\":\"$sv_ret\"}}}"
+        let rt_req = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"sp\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"access_token\",\"kind\":\"retract\",\"reason\":\"$sv_ret\"}}}"
         let .Some(rtb) = sess.handle_line_bytes(std.bytes.of_str(rt_req)) else { assert false; return }
         assert !std.text.contains(std.text.from_utf8_slice(rtb)?, sv_ret)
 
@@ -782,7 +782,7 @@ test "MCP cached projection expires exactly at a lease boundary" {
         let store = norma_store.Store.open("/mcp-lease", norma_store.StoreConfig {})?
         let sess = McpSession.new(move store, McpConfig {})
         defer McpSession.close(move sess)
-        let write = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"api.lease\",\"value\":\"temporary-value\",\"lease_seconds\":1}}}"
+        let write = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"api.lease\",\"value\":\"temporary-value\",\"lease_seconds\":1}}}"
         let project = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"query\":\"api lease\"}}}"
         let .Some(w) = sess.handle_line_bytes(write) else { assert false; return }
         let _ = assert_tool_ok_payload(assert_valid_json(w)?)?
@@ -1050,7 +1050,7 @@ test "compaction preserves idemp_cache while replacement, rollback, and divergen
         let st_cmp = norma_store.Store.open(dir_cmp, norma_store.StoreConfig { lazy_lock: true })?
         let sess_cmp = McpSession.new(move st_cmp, McpConfig {})
         defer McpSession.close(move sess_cmp)
-        let k_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k\",\"value\":\"kept-val\",\"idempotency_key\":\"ik1\"}}}"
+        let k_req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"k\",\"value\":\"kept-val\",\"idempotency_key\":\"ik1\"}}}"
         let .Some(k1_b) = sess_cmp.handle_line_bytes(k_req) else { assert false; return }
         let k1_p = assert_tool_ok_payload(assert_valid_json(k1_b)?)?
         {
@@ -1106,7 +1106,7 @@ test "compaction preserves idemp_cache while replacement, rollback, and divergen
         defer McpSession.close(move sess)
 
         // Write claim with idempotency_key -> head_seq == 1
-        let c1 = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k\",\"value\":\"old-val\",\"idempotency_key\":\"ik1\"}}}"
+        let c1 = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"k\",\"value\":\"old-val\",\"idempotency_key\":\"ik1\"}}}"
         let .Some(c1_b) = sess.handle_line_bytes(c1) else { assert false; return }
         let c1_p = assert_tool_ok_payload(assert_valid_json(c1_b)?)?
         assert std.text.contains(std.json.Value.encode(c1_p), "old-val")
@@ -1134,7 +1134,7 @@ test "compaction preserves idemp_cache while replacement, rollback, and divergen
         assert !std.text.contains(p2_s, "old-val")
 
         // Repeat claim with same idempotency_key MUST NOT return stale cached old-val
-        let c2 = b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k2\",\"value\":\"fresh-after-replace\",\"idempotency_key\":\"ik1\"}}}"
+        let c2 = b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"k2\",\"value\":\"fresh-after-replace\",\"idempotency_key\":\"ik1\"}}}"
         let .Some(c2_b) = sess.handle_line_bytes(c2) else { assert false; return }
         let c2_p = assert_tool_ok_payload(assert_valid_json(c2_b)?)?
         let c2_s = std.json.Value.encode(c2_p)
@@ -1152,7 +1152,7 @@ test "compaction preserves idemp_cache while replacement, rollback, and divergen
             })?
         }
         replace_store_files(dir_c, dir_a)?
-        let c3 = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k3\",\"value\":\"direct-after-replace\",\"idempotency_key\":\"ik1\"}}}"
+        let c3 = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"k3\",\"value\":\"direct-after-replace\",\"idempotency_key\":\"ik1\"}}}"
         let .Some(c3_b) = sess.handle_line_bytes(c3) else { assert false; return }
         let c3_p = assert_tool_ok_payload(assert_valid_json(c3_b)?)?
         let c3_s = std.json.Value.encode(c3_p)
@@ -1167,7 +1167,7 @@ test "compaction preserves idemp_cache while replacement, rollback, and divergen
             defer norma_store.Store.close(move st_e)
         }
         replace_store_files(dir_empty, dir_a)?
-        let c4 = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k4\",\"value\":\"after-rollback\",\"idempotency_key\":\"ik1\"}}}"
+        let c4 = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"k4\",\"value\":\"after-rollback\",\"idempotency_key\":\"ik1\"}}}"
         let .Some(c4_b) = sess.handle_line_bytes(c4) else { assert false; return }
         let c4_p = assert_tool_ok_payload(assert_valid_json(c4_b)?)?
         let c4_s = std.json.Value.encode(c4_p)
@@ -1197,7 +1197,7 @@ test "compaction preserves idemp_cache while replacement, rollback, and divergen
         let pd_s = std.text.from_utf8_slice(pd_b)?
         assert std.text.contains(pd_s, "divergent-val-3")
         assert !std.text.contains(pd_s, "after-rollback")
-        let c5 = b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"slot\":\"k5\",\"value\":\"after-divergent\",\"idempotency_key\":\"ik1\"}}}"
+        let c5 = b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"rep\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"k5\",\"value\":\"after-divergent\",\"idempotency_key\":\"ik1\"}}}"
         let .Some(c5_b) = sess.handle_line_bytes(c5) else { assert false; return }
         let c5_p = assert_tool_ok_payload(assert_valid_json(c5_b)?)?
         let c5_s = std.json.Value.encode(c5_p)
@@ -1269,7 +1269,7 @@ test "NEW-P2-3 & NEW-P3-9: MCP rejects blob_data on non-blob kinds and empty reg
         let or_p = assert_tool_ok_payload(assert_valid_json(or_b)?)?
         assert std.text.contains(std.json.Value.encode(or_p), "fallback rule text")
 
-        let ok_ret = b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"slot\":\"s.rfb\",\"kind\":\"retract\",\"value\":\"fallback retract reason\"}}}"
+        let ok_ret = b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"space\":\"p23\",\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"s.rfb\",\"kind\":\"retract\",\"value\":\"fallback retract reason\"}}}"
         let .Some(ort_b) = sess.handle_line_bytes(ok_ret) else { assert false; return }
         let ort_p = assert_tool_ok_payload(assert_valid_json(ort_b)?)?
         assert std.text.contains(std.json.Value.encode(ort_p), "fallback retract reason")

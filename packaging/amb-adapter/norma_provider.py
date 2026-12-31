@@ -718,7 +718,7 @@ class NormaMemoryProvider:
                         "slot": slot,
                         "kind": "fact",
                         "value": formatted,
-                        "trust": "verified",
+                        "trust": "verified", "source_role": "observation",
                         "evidence": f"amb:{doc_tag}",
                     },
                 )

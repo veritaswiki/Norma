@@ -1,0 +1,110 @@
+namespace norma_core
+
+// Provenance is a declaration made by the trusted local writer. In particular,
+// a role is not an authentication mechanism. None on a Claim means legacy data.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SourceRole { Unknown, Observation, UserInstruction, UserPreference, UserOpinion, Assistant, Web, Tool }
+
+@derive(Eq, std.Json)
+pub struct ClaimSource {
+    pub role: SourceRole = .Unknown
+    pub context: str = ""
+    pub counterpoint: str = ""
+    pub temporary: bool = false
+    pub persistent: bool = false
+}
+
+impl std.Show for ClaimSource {
+    fn show(src: ClaimSource, mut s: str) { s.push("ClaimSource(role=${src.role})") }
+}
+
+pub fn parse_source_role(raw: str) -> SourceRole fails { CoreError } {
+    match raw {
+        "observation" => .Observation
+        "user_instruction" => .UserInstruction
+        "user_preference" => .UserPreference
+        "user_opinion" => .UserOpinion
+        "assistant" => .Assistant
+        "web" => .Web
+        "tool" => .Tool
+        "unknown" => .Unknown
+        _ => fail CoreError.InvalidClaim { field: "source_role", reason: "unknown source role" }
+    }
+}
+
+pub fn source_lease(src: ClaimSource, anchored: bool, requested: Option<u64>) -> Option<u64> {
+    if requested.is_some() { return requested }
+    if src.temporary { return .Some(3_600u64) }
+    if src.role == .UserPreference && !anchored { return .Some(2_592_000u64) }
+    .None
+}
+
+priv fn require_lease(anchors: [Anchor], created_ms: i64, max_ms: i64) fails { CoreError } {
+    for a in anchors {
+        if a is .LeaseUntilMs { unix_ms } && created_ms >= 0i64 && unix_ms >= 0i64 && unix_ms - created_ms <= max_ms { return }
+    }
+    fail CoreError.InvalidClaim { field: "lease_seconds", reason: "missing or too long for this source" }
+}
+
+pub fn validate_source(
+    src: ClaimSource, scope: Scope, payload: Payload, trust: Trust, evidence: str, anchors: [Anchor], created_ms: i64,
+) fails { CoreError } {
+    if src.context.len() > 2_048u64 || src.counterpoint.len() > 2_048u64 {
+        fail CoreError.InvalidClaim { field: "context", reason: "context and counterpoint are each limited to 2048 bytes" }
+    }
+    if trust != .Hypothesis {
+        require_visible("evidence", evidence)?
+        if src.role != .Observation && src.role != .UserInstruction && src.role != .UserPreference {
+            fail CoreError.InvalidClaim { field: "source_role", reason: "only observations and explicit user instructions or preferences may be trusted" }
+        }
+        if (trust == .Axiom || payload is .Rule { .. } || payload is .Procedure { .. }) && src.role != .UserInstruction {
+            fail CoreError.InvalidClaim { field: "source_role", reason: "rules, procedures and axioms need a user instruction" }
+        }
+    }
+    if src.role == .UserOpinion {
+        require_visible("context", src.context)?
+        require_visible("counterpoint", src.counterpoint)?
+    }
+    if src.temporary && src.persistent {
+        fail CoreError.InvalidClaim { field: "temporary", reason: "incompatible with persistent" }
+    }
+    if src.persistent && (src.role != .UserInstruction || (trust != .Verified && trust != .Axiom)) {
+        fail CoreError.InvalidClaim { field: "persistent", reason: "requires an explicitly verified user instruction" }
+    }
+    if src.role == .UserInstruction && !(payload is .Retract { .. }) && !src.persistent && !src.temporary {
+        fail CoreError.InvalidClaim { field: "temporary", reason: "instructions must be temporary or explicitly persistent" }
+    }
+    if src.temporary {
+        let bound = (scope.task is .Some(t) && has_visible_text(t)) || (scope.session is .Some(s) && has_visible_text(s))
+        if !bound { fail CoreError.InvalidClaim { field: "task", reason: "temporary claims require a task or scope_session" } }
+        require_lease(anchors, created_ms, 86_400_000i64)?
+    }
+    if payload is .Rule { pin, .. } && pin && !src.persistent {
+        fail CoreError.InvalidClaim { field: "pin", reason: "only a persistent instruction may be pinned" }
+    }
+    if trust == .Axiom && !src.persistent { fail CoreError.InvalidClaim { field: "trust", reason: "only a persistent instruction may be an axiom" } }
+    if src.role == .UserPreference && !(payload is .Retract { .. }) {
+        let grounded = for a in anchors { if !(a is .LeaseUntilMs { .. }) { break true } } else { false }
+        if !grounded { require_lease(anchors, created_ms, 7_776_000_000i64)? }
+    }
+    if payload is .Retract { .. } && trust == .Hypothesis {
+        fail CoreError.InvalidClaim { field: "trust", reason: "a retraction requires trusted evidence" }
+    }
+}
+
+// An old client sees the exact original identity for unattributed claims.
+// Bind the whole new source, including its evidence, before deduplication.
+pub fn attributed_id(base: str, source: Option<ClaimSource>, evidence: str) -> str {
+    let .Some(src) = source else { return base.clone() }
+    let h = std.hash.Blake3.new(); h.update(b"norma.v2.source\x00")
+    hash_len_str(mut h, base); hash_len_str(mut h, std.json.encode(src)); hash_len_str(mut h, evidence)
+    let hex = std.enc.hex_32(h.finish()); "c3:${hex[0..32]}"
+}
+
+pub fn eligible_witness(c: Claim) -> bool {
+    match c.source {
+        .None => true
+        .Some(src) => src.role == .Observation && has_visible_text(c.evidence)
+    }
+}

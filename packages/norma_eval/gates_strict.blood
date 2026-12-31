@@ -752,22 +752,24 @@ priv fn gate_g25(root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
             let sess = norma_mcp.McpSession.new(move st, norma_mcp.McpConfig {})
             defer norma_mcp.McpSession.close(move sess)
             let reqs: [str; 5] = [
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"api_key\",\"value\":\"$sv_fact\"}}}",
-                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"jwt_secret\",\"kind\":\"rule\",\"rule\":\"$sv_rule\"}}}",
-                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"secret_token\",\"kind\":\"procedure\",\"triggers\":[\"auth\"],\"steps\":[\"$sv_proc\"],\"expect\":\"ok\"}}}",
-                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"client_secret\",\"kind\":\"blob\",\"blob_data\":\"safe blob body\",\"hint\":\"$sv_blob\"}}}",
-                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"slot\":\"access_token\",\"kind\":\"retract\",\"reason\":\"$sv_ret\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"api_key\",\"value\":\"$sv_fact\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"source_role\":\"user_instruction\",\"persistent\":true,\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"jwt_secret\",\"kind\":\"rule\",\"rule\":\"$sv_rule\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"source_role\":\"user_instruction\",\"persistent\":true,\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"secret_token\",\"kind\":\"procedure\",\"triggers\":[\"auth\"],\"steps\":[\"$sv_proc\"],\"expect\":\"ok\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"client_secret\",\"kind\":\"blob\",\"blob_data\":\"safe blob body\",\"hint\":\"$sv_blob\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_claim\",\"arguments\":{\"source_role\":\"observation\",\"trust\":\"verified\",\"evidence\":\"test:fixture\",\"slot\":\"access_token\",\"kind\":\"retract\",\"reason\":\"$sv_ret\"}}}",
             ]
             let all_ok = true
             for rq in reqs {
                 let rs = opt_bytes_str(sess.handle_line_bytes(std.bytes.of_str(rq)))
-                if std.text.contains(rs, sv_fact) || std.text.contains(rs, sv_rule) || std.text.contains(rs, sv_proc) || std.text.contains(rs, sv_blob) || std.text.contains(rs, sv_ret) {
+                if mcp_success_payload(rs).get_view("claim").is_none()
+                    || std.text.contains(rs, sv_fact) || std.text.contains(rs, sv_rule) || std.text.contains(rs, sv_proc) || std.text.contains(rs, sv_blob) || std.text.contains(rs, sv_ret) {
                     all_ok = false
                 }
             }
             let pr = opt_bytes_str(sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_project\",\"arguments\":{\"query\":\"api_key jwt_secret secret_token client_secret\",\"verbose\":true}}}"))
             let ir = opt_bytes_str(sess.handle_line_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_inspect\",\"arguments\":{\"include_doctor\":true}}}"))
-            if std.text.contains(pr, sv_fact) || std.text.contains(pr, sv_rule) || std.text.contains(pr, sv_proc) || std.text.contains(pr, sv_blob)
+            if !mcp_project_valid_json(pr) || mcp_success_payload(ir).get_view("counts").is_none()
+                || std.text.contains(pr, sv_fact) || std.text.contains(pr, sv_rule) || std.text.contains(pr, sv_proc) || std.text.contains(pr, sv_blob)
                 || std.text.contains(ir, sv_fact) || std.text.contains(ir, sv_ret) {
                 all_ok = false
             }

@@ -414,7 +414,7 @@ priv fn verify_anchors_cached(anchors: [norma_core.Anchor], workspace_dir: Optio
     for path in paths {
         let .Some(alist_v) = by_path.get_view_str(path) else { continue }
         let alist = alist_v.to_owned()
-        if probes >= MAX_FILE_ANCHOR_PROBES { capped = true; skipped += 1u64; mark_anchors_status(mut intact, alist.view_of(), true); continue }
+        if probes >= MAX_FILE_ANCHOR_PROBES { capped = true; skipped += 1u64; mark_anchors_status(mut intact, alist.view_of(), false); continue }
         probes += 1u64
         let full_opt: Option<str> = match try resolve_parent_cached(ws_clean, path, mut verified_dirs) { .Ok(f) => .Some(f), .Err(_) => .None }
         let .Some(full) = full_opt else { mark_anchors_status(mut intact, alist.view_of(), false); continue }

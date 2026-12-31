@@ -50,7 +50,25 @@ priv fn put_idempotency_bounded(mut idx: Map<str, u64>, key: str, val: u64) {
     idx.insert(key.clone(), val)
 }
 
-priv struct CleanIngress { pub space: str, pub scope: norma_core.Scope, pub slot: str, pub session: str, pub evidence: str, pub payload: norma_core.Payload, pub causes: Vec<str>, pub anchors: Vec<norma_core.Anchor>, pub blobs: Vec<str>, pub hits: Vec<norma_core.RedactHit> }
+priv struct CleanIngress {
+    pub space: str, pub scope: norma_core.Scope, pub slot: str, pub session: str, pub evidence: str,
+    pub source: Option<norma_core.ClaimSource>, pub payload: norma_core.Payload, pub causes: Vec<str>,
+    pub anchors: Vec<norma_core.Anchor>, pub blobs: Vec<str>, pub hits: Vec<norma_core.RedactHit>,
+}
+
+priv fn clean_source(mut r: norma_core.Redactor, slot: str, source: Option<norma_core.ClaimSource>, mode: norma_core.RedactMode, mut hits: Vec<norma_core.RedactHit>) -> Option<norma_core.ClaimSource> fails { norma_core.CoreError } {
+    let .Some(orig) = source else { return .None }
+    let src = orig.clone()
+    if !src.context.is_empty() {
+        let (value, found) = r.redact_field(slot, src.context, mode)?
+        src.context = move value; for h in move found { hits.push(move h) }
+    }
+    if !src.counterpoint.is_empty() {
+        let (value, found) = r.redact_field(slot, src.counterpoint, mode)?
+        src.counterpoint = move value; for h in move found { hits.push(move h) }
+    }
+    .Some(move src)
+}
 
 priv fn redact_str_acc(mut r: norma_core.Redactor, v: str, mode: norma_core.RedactMode, mut hits: Vec<norma_core.RedactHit>) -> str fails { norma_core.CoreError } {
     let (cl, hs) = r.redact_text(v, mode)?; for h in move hs { hits.push(move h) }; cl
@@ -68,6 +86,7 @@ priv fn redact_claim_ingress_cached(cache: view std.sync.Shared<std.sync.Mutex<S
             let (payload, p_hits) = r.redact_claim_payload(clean_slot, req.payload, mode)?
             for ph in move p_hits { hits.push(move ph) }
             let clean_sess = redact_str_acc(mut r, req.session, mode, mut hits)?; let clean_ev = redact_str_acc(mut r, req.evidence, mode, mut hits)?
+            let source = clean_source(mut r, clean_slot, req.source, mode, mut hits)?
             let clean_scope = norma_core.Scope { workspace: redact_opt_r(mut r, req.scope.workspace, mode, mut hits)?, repo: redact_opt_r(mut r, req.scope.repo, mode, mut hits)?, task: redact_opt_r(mut r, req.scope.task, mode, mut hits)?, session: redact_opt_r(mut r, req.scope.session, mode, mut hits)? }
             let clean_causes: Vec<str> = Vec.with_capacity(req.causes.len()); for cid in req.causes { clean_causes.push(redact_str_acc(mut r, cid, mode, mut hits)?) }
             let clean_blobs: Vec<str> = Vec.with_capacity(req.blobs.len()); for bid in req.blobs { clean_blobs.push(redact_str_acc(mut r, bid, mode, mut hits)?) }
@@ -79,7 +98,7 @@ priv fn redact_claim_ingress_cached(cache: view std.sync.Shared<std.sync.Mutex<S
                     .LeaseUntilMs { unix_ms } => norma_core.Anchor.LeaseUntilMs { unix_ms: unix_ms }
                 })
             }
-            CleanIngress { space: move clean_space, scope: move clean_scope, slot: move clean_slot, session: move clean_sess, evidence: move clean_ev, payload: move payload, causes: move clean_causes, anchors: move clean_anchors, blobs: move clean_blobs, hits: move hits }
+            CleanIngress { space: move clean_space, scope: move clean_scope, slot: move clean_slot, session: move clean_sess, evidence: move clean_ev, source: move source, payload: move payload, causes: move clean_causes, anchors: move clean_anchors, blobs: move clean_blobs, hits: move hits }
         }
         c.redactor = .Some(move r); out
     }
@@ -89,7 +108,7 @@ priv fn redact_claim_ingress_cached(cache: view std.sync.Shared<std.sync.Mutex<S
 priv fn verify_claim_strict_cached(cache: view std.sync.Shared<std.sync.Mutex<StoreCache>>, c: norma_core.Claim) fails { StoreError } {
     let _ = redact_claim_ingress_cached(cache, ClaimRequest {
         space: c.space.clone(), scope: c.scope.clone(), slot: c.slot.clone(), payload: c.payload.clone(),
-        trust: c.trust, session: c.session.clone(), evidence: c.evidence.clone(), causes: c.causes.clone(),
+        trust: c.trust, session: c.session.clone(), evidence: c.evidence.clone(), source: c.source.clone(), causes: c.causes.clone(),
         anchors: c.anchors.clone(), blobs: c.blobs.clone(),
     }, .StrictReject)?
 }
@@ -229,6 +248,7 @@ priv fn claim_one(mut s: Store, req: ClaimRequest, sync_now: bool) -> ClaimRespo
     try {
         norma_core.validate_payload(clean_slot, payload)?
         norma_core.validate_anchors(clean_anchors.view_of())?
+        if ing.source is .Some(src) { norma_core.validate_source(src, clean_scope, payload, req.trust, clean_ev, clean_anchors.view_of(), now_ms)? }
     } catch { e => fail core_err(e) }
     for bid in claim_blob_ids(payload, blobs_vec.view_of()) {
         if pending is .Some(blob) && bid == blob.meta.blob_id && !s.blobs.metas.contains_str(bid) { continue }
@@ -239,18 +259,19 @@ priv fn claim_one(mut s: Store, req: ClaimRequest, sync_now: bool) -> ClaimRespo
     for c_id in causes_raw { if !c_id.is_empty() && cset.insert(c_id.clone()) { causes.push(c_id.clone()) } }
     causes.sort()
     let phash = norma_core.compute_payload_hash(payload)
-    let cid = norma_core.compute_claim_id(clean_space, clean_scope, clean_slot, phash, req.trust, clean_sess, causes.view_of(), clean_anchors.view_of(), now_ms)
+    let base_id = norma_core.compute_claim_id(clean_space, clean_scope, clean_slot, phash, req.trust, clean_sess, causes.view_of(), clean_anchors.view_of(), now_ms)
+    let cid = norma_core.attributed_id(base_id, ing.source, clean_ev)
     let chash = norma_core.compute_corroboration_hash(payload, phash)
     let sh = slot_hash64(clean_space, clean_scope, clean_slot)
     if causes.is_empty() && !s.slot_hist_first.contains(sh) && claim_idx_of(s, cid) is .None {
         let nc = norma_core.Claim {
             id: move cid, seq: s.head + 1u64, space: move clean_space, scope: move clean_scope, slot: move clean_slot,
             payload: move payload, payload_hash: move phash, trust: req.trust, session: move clean_sess,
-            evidence: move clean_ev, causes: [], anchors: move clean_anchors, blobs: move blobs_vec, created_ms: now_ms,
+            evidence: move clean_ev, source: move ing.source, causes: [], anchors: move clean_anchors, blobs: move blobs_vec, created_ms: now_ms,
         }
         let st = if nc.payload is .Retract { .. } { norma_core.DerivedStatus.Historical }
-            else if nc.trust == .Hypothesis { norma_core.DerivedStatus.Tentative }
             else if is_claim_drifted_local(nc, now_ms, false, Map.new()) { norma_core.DerivedStatus.Drifted }
+            else if nc.trust == .Hypothesis { norma_core.DerivedStatus.Tentative }
             else { norma_core.DerivedStatus.Active }
         append_claim_to_log(mut s, nc, pending, sync_now)?
         if retry_key is .Some(ikey) { put_idempotency_bounded(mut s.idempotency_idx, ikey, s.claims.len() - 1u64) }
@@ -272,7 +293,7 @@ priv fn claim_one(mut s: Store, req: ClaimRequest, sync_now: bool) -> ClaimRespo
     let nc = norma_core.Claim {
         id: move cid, seq: s.head + 1u64, space: move clean_space, scope: move clean_scope, slot: move clean_slot,
         payload: move payload, payload_hash: move phash, trust: req.trust, session: move clean_sess,
-        evidence: move clean_ev, causes: move causes, anchors: move clean_anchors, blobs: move blobs_vec, created_ms: now_ms,
+        evidence: move clean_ev, source: move ing.source, causes: move causes, anchors: move clean_anchors, blobs: move blobs_vec, created_ms: now_ms,
     }
     append_claim_to_log(mut s, nc, pending, sync_now)?
     if retry_key is .Some(ikey) { put_idempotency_bounded(mut s.idempotency_idx, ikey, s.claims.len() - 1u64) }

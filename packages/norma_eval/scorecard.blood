@@ -98,14 +98,20 @@ priv fn hits_contain_val(hits: [norma_store.QueryHit], want: str) -> bool {
     false
 }
 
+priv fn mcp_success_payload(resp_str: str) -> std.json.Value {
+    let outer = try { std.json.Value.parse(resp_str)? } catch { std.json.Bad { .. } => return .Null }
+    let .Some(res) = outer.get_view("result") else { return .Null }
+    if outer.get_view("error").is_some() { return .Null }
+    if res.get_view("isError") is .Some(flag) && flag.as_bool() != .Some(false) { return .Null }
+    let .Some(content) = res.get_view("content") else { return .Null }
+    let .Some(first) = content.at_view(0u64) else { return .Null }
+    let .Some(txt_v) = first.get_view("text") else { return .Null }
+    let .Some(txt) = txt_v.as_str() else { return .Null }
+    try { std.json.Value.parse(txt)? } catch { std.json.Bad { .. } => return .Null }
+}
+
 priv fn mcp_project_valid_json(resp_str: str) -> bool {
-    let outer = try { std.json.Value.parse(resp_str)? } catch { std.json.Bad { .. } => return false }
-    let .Some(res) = outer.get_view("result") else { return false }
-    let .Some(content) = res.get_view("content") else { return false }
-    let .Some(first) = content.at_view(0u64) else { return false }
-    let .Some(txt_v) = first.get_view("text") else { return false }
-    let .Some(txt) = txt_v.as_str() else { return false }
-    let inner = try { std.json.Value.parse(txt)? } catch { std.json.Bad { .. } => return false }
+    let inner = mcp_success_payload(resp_str)
     inner.get_view("full_text").is_some()
         && inner.get_view("prefix_hash").is_some()
         && inner.get_view("frontier_hash").is_some()

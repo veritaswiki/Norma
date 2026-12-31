@@ -90,6 +90,8 @@ pub struct Claim {
     pub trust: Trust
     pub session: str
     pub evidence: str = ""
+    @std.Json(omit_empty: true)
+    pub source: Option<ClaimSource> = .None
     pub causes: Vec<str> = []
     pub anchors: Vec<Anchor> = []
     pub blobs: Vec<str> = []
